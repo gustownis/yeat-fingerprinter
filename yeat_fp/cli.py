@@ -13,12 +13,12 @@ from rich.table import Table
 
 from .api import YeatFingerprinter
 from .config import DEFAULT_CONCURRENCY, MAX_QUERY_SECONDS, get_db_path
-from .db import FingerprintDB
+from .db import FingerprintDB, import_snapshot
 from .sync import sync_sheet
 
 app = typer.Typer(
     name="yeat-fp",
-    help="Shazam-style audio fingerprinter for Yeat's unreleased tracker.",
+    help="Shazam-style audio fingerprinter for Yeat's unreleased & released tracker.",
     no_args_is_help=True,
 )
 console = Console()
@@ -35,11 +35,15 @@ def _fmt_pct(pct: float) -> str:
     return f"{pct:.1f}%"
 
 
-def _fmt_speed(speed: float) -> str:
-    if abs(speed - 1.0) < 0.01:
-        return ""
-    direction = "sped up" if speed > 1.0 else "slowed"
-    return f", ~{speed:.2f}x {direction}"
+def _fmt_modifiers(speed: float, pitch_st: float) -> str:
+    parts: list[str] = []
+    if abs(speed - 1.0) >= 0.01:
+        direction = "sped up" if speed > 1.0 else "slowed"
+        parts.append(f"~{speed:.2f}x {direction}")
+    if abs(pitch_st) >= 0.5:
+        sign = "+" if pitch_st > 0 else ""
+        parts.append(f"~{sign}{pitch_st:.0f} st pitched")
+    return (", " + ", ".join(parts)) if parts else ""
 
 
 def _is_url(value: str) -> bool:
@@ -56,12 +60,22 @@ def sync(
         None, "--sheet-id", help="Google Sheets document ID."
     ),
     gid: Optional[str] = typer.Option(
-        None, "--gid", help="Google Sheet tab GID (default: Unreleased)."
+        None, "--gid", help="Google Sheet tab GID."
+    ),
+    tab: str = typer.Option(
+        "unreleased",
+        "--tab",
+        help="Which tracker tab(s) to sync: unreleased, released, or all.",
     ),
     categories: Optional[str] = typer.Option(
         None,
         "--categories",
-        help="Comma-separated Available Length filter (default: Full,OG File,Edited,Partial,Snippet,Tagged).",
+        help="Comma-separated Available Length filter for Unreleased (default: Full,OG File,Edited,Partial,Snippet,Tagged).",
+    ),
+    include_ytdlp: bool = typer.Option(
+        True,
+        "--ytdlp/--no-ytdlp",
+        help="Allow yt-dlp fallback for SoundCloud/YouTube-only Released tracks.",
     ),
     limit: Optional[int] = typer.Option(
         None, "--limit", min=1, help="Index at most N new tracks."
@@ -83,8 +97,11 @@ def sync(
     keep_audio: Optional[Path] = typer.Option(
         None, "--keep-audio", help="Optional directory to keep downloaded audio files."
     ),
+    no_index: bool = typer.Option(
+        False, "--no-index", help="Skip rebuilding the fast memory-mapped NumPy index."
+    ),
 ) -> None:
-    """Fetch the Unreleased sheet and index Yeat tracks (Full, OG File, Edited, Partial, Snippet, Tagged)."""
+    """Fetch Yeat tracker tab(s) and incrementally build the fingerprint database."""
     parsed_cats = (
         frozenset(c.strip() for c in categories.split(",") if c.strip())
         if categories
@@ -96,13 +113,16 @@ def sync(
                 db_path=db,
                 sheet_id=sheet_id,
                 gid=gid,
+                tab=tab,
                 categories=parsed_cats,
+                include_ytdlp=include_ytdlp,
                 limit=limit,
                 concurrency=concurrency,
                 retry_failed=retry_failed,
                 force=force,
                 prefer_raw=raw,
                 keep_audio_dir=keep_audio,
+                rebuild_index=not no_index,
                 console=console,
             )
         )
@@ -127,7 +147,7 @@ def sync(
 @app.command()
 def identify(
     source: str = typer.Argument(
-        ..., help="Path to local audio/video file, pillows.su/imgur.gg link, or audio URL."
+        ..., help="Path to local audio/video file, pillows.su/imgur.gg link, or social/media URL."
     ),
     db: Optional[Path] = typer.Option(
         None, "--db", help="Path to SQLite fingerprint database."
@@ -137,22 +157,83 @@ def identify(
         MAX_QUERY_SECONDS,
         "--max-seconds",
         min=1.0,
-        help="Max seconds of query clip to analyze.",
+        help="Max seconds of query clip to analyze (ignored in --timeline mode, max 600s).",
     ),
     speed_search: bool = typer.Option(
         True,
         "--speed-search/--no-speed-search",
-        help="Fallback search across sped-up/slowed speeds (0.82x-1.24x) if normal speed fails.",
+        help="Fallback search across sped-up/slowed speeds (0.82x-1.24x).",
+    ),
+    pitch_search: bool = typer.Option(
+        True,
+        "--pitch-search/--no-pitch-search",
+        help="Fallback search across ±1..3 semitones at normal tempo.",
+    ),
+    timeline: bool = typer.Option(
+        False,
+        "--timeline",
+        help="Scan a long clip/IG Live (up to 10 min) and list every song with timestamps.",
     ),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
-    """Identify an audio/video snippet against the indexed fingerprint database."""
+    """Identify an audio/video snippet (or timeline) against the fingerprint database."""
     resolved_db = get_db_path(db)
     if not resolved_db.exists():
         console.print(f"[red]Database not found:[/red] {resolved_db}")
         raise typer.Exit(code=1)
 
     with YeatFingerprinter(resolved_db) as fp:
+        if timeline:
+            if _is_url(source):
+                tl = asyncio.run(
+                    fp.identify_timeline_url(
+                        source, speed_search=speed_search, pitch_search=pitch_search
+                    )
+                )
+            else:
+                p = Path(source)
+                if not p.is_file():
+                    console.print(f"[red]File not found:[/red] {p}")
+                    raise typer.Exit(code=1)
+                tl = fp.identify_timeline_file(
+                    p, speed_search=speed_search, pitch_search=pitch_search
+                )
+
+            if json_out:
+                typer.echo(json.dumps(tl.to_dict(), indent=2, ensure_ascii=False))
+                return
+
+            if not tl.segments:
+                console.print(
+                    f"[yellow]No confident matches found across {tl.duration_sec:.1f}s ({tl.elapsed_ms:.0f} ms).[/yellow]"
+                )
+                return
+
+            console.print(
+                f"[bold green]TIMELINE:[/bold green] {len(tl.segments)} song(s) found across "
+                f"{_fmt_mmss(tl.duration_sec)} ({tl.elapsed_ms:.0f} ms)"
+            )
+            table = Table(show_header=True)
+            table.add_column("Window")
+            table.add_column("Track")
+            table.add_column("Era")
+            table.add_column("Match", justify="right")
+            table.add_column("Tab / Row")
+            table.add_column("Sheet Link")
+            for seg in tl.segments:
+                m = seg.match
+                mods = _fmt_modifiers(seg.speed_factor, seg.pitch_semitones)
+                table.add_row(
+                    f"{_fmt_mmss(seg.start_sec)} – {_fmt_mmss(seg.end_sec)}",
+                    f"{m.name}{mods}",
+                    m.era or "-",
+                    _fmt_pct(m.accuracy_pct),
+                    f"{m.sheet_tab} #{m.sheet_row}",
+                    m.sheet_url or m.primary_url,
+                )
+            console.print(table)
+            return
+
         if _is_url(source):
             resp = asyncio.run(
                 fp.identify_url(
@@ -160,6 +241,7 @@ def identify(
                     top_k=top,
                     max_seconds=max_seconds,
                     speed_search=speed_search,
+                    pitch_search=pitch_search,
                 )
             )
         else:
@@ -172,6 +254,7 @@ def identify(
                 top_k=top,
                 max_seconds=max_seconds,
                 speed_search=speed_search,
+                pitch_search=pitch_search,
             )
 
     if json_out:
@@ -184,18 +267,19 @@ def identify(
 
     best = resp.best
     if resp.matched and best is not None:
-        speed_note = _fmt_speed(resp.speed_factor)
+        mod_note = _fmt_modifiers(resp.speed_factor, resp.pitch_semitones)
         clip_note = (
             f", clip {best.link_index}/{best.link_count}"
             if best.link_count > 1
             else ""
         )
+        tab_badge = f" [{best.sheet_tab}]" if best.sheet_tab != "Unreleased" else ""
         console.print(
             f"[bold green]MATCH:[/bold green] {best.name} "
-            f"([cyan]{best.era or 'Unknown Era'}[/cyan]) "
+            f"([cyan]{best.era or 'Unknown Era'}[/cyan]){tab_badge} "
             f"@ [bold]{_fmt_mmss(best.match_time_sec)}[/bold] "
             f"([bold]{_fmt_pct(best.accuracy_pct)}[/bold] match, "
-            f"{best.confidence} confidence{speed_note}{clip_note}, {resp.elapsed_ms:.1f} ms)"
+            f"{best.confidence} confidence{mod_note}{clip_note}, {resp.elapsed_ms:.1f} ms)"
         )
         if best.primary_url:
             console.print(f"  Audio: {best.primary_url}", soft_wrap=True)
@@ -242,7 +326,7 @@ def stats(
     ),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
-    """Show indexed track counts, landmark count, and database size."""
+    """Show indexed track counts, landmark count, fast index status, and DB size."""
     resolved_db = get_db_path(db)
     if not resolved_db.exists():
         console.print(f"[red]Database not found:[/red] {resolved_db}")
@@ -259,11 +343,14 @@ def stats(
     table.add_column("Metric", style="cyan")
     table.add_column("Value", justify="right", style="bold")
     table.add_row("DB Size", f"{data['db_size_mb']} MB")
+    table.add_row("Fast Mmap Index", "Ready" if data["fast_index_ready"] else "Not built")
     table.add_row("Unique Songs", str(data.get("unique_songs", data["indexed_tracks"])))
     table.add_row("Indexed Audio Clips", str(data["indexed_tracks"]))
     table.add_row("Failed Tracks", str(data["failed_tracks"]))
     table.add_row("Total Landmarks", f"{data['total_fingerprints']:,}")
     table.add_row("Last Sync", data["sync_meta"].get("last_sync_at", "Never"))
+    for k, v in sorted(data.get("by_sheet_tab", {}).items()):
+        table.add_row(f"Tab: {k}", str(v))
     for k, v in sorted(data["by_available_length"].items()):
         table.add_row(f"Available Length: {k}", str(v))
     for k, v in sorted(data["by_quality"].items()):
@@ -271,6 +358,83 @@ def stats(
     for k, v in sorted(data["by_download_source"].items()):
         table.add_row(f"Source: {k}", str(v))
     console.print(table)
+
+
+@app.command("build-index")
+def build_index(
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite fingerprint database."
+    ),
+) -> None:
+    """Build or rebuild the memory-mapped NumPy fast index from SQLite."""
+    resolved_db = get_db_path(db)
+    if not resolved_db.exists():
+        console.print(f"[red]Database not found:[/red] {resolved_db}")
+        raise typer.Exit(code=1)
+
+    with console.status("Building memory-mapped NumPy index..."):
+        with FingerprintDB(resolved_db) as fp_db:
+            meta = fp_db.build_fast_index()
+    console.print(
+        f"[green]Built fast mmap index:[/green] {meta['rows_written']:,} landmarks "
+        f"({meta['size_mb']} MB)"
+    )
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host."),
+    port: int = typer.Option(8787, "--port", min=1, max=65535, help="Bind port."),
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite fingerprint database."
+    ),
+    api_key: Optional[str] = typer.Option(
+        None, "--api-key", help="Optional X-API-Key header required on /identify & /stats."
+    ),
+) -> None:
+    """Start the FastAPI HTTP server for discord.js or external integrations."""
+    import uvicorn
+
+    from .server import create_app
+
+    fastapi_app = create_app(db_path=db, api_key=api_key)
+    uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command("export-db")
+def export_db(
+    out: Path = typer.Argument(..., help="Output path (.db.xz compressed or .db)."),
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Source SQLite fingerprint database."
+    ),
+) -> None:
+    """Export a clean compressed snapshot (.db.xz) to share with another bot host."""
+    resolved_db = get_db_path(db)
+    if not resolved_db.exists():
+        console.print(f"[red]Database not found:[/red] {resolved_db}")
+        raise typer.Exit(code=1)
+    with console.status(f"Exporting snapshot to {out}..."):
+        with FingerprintDB(resolved_db) as fp_db:
+            info = fp_db.export_snapshot(out)
+    console.print(f"[green]Exported snapshot:[/green] {info['out_path']} ({info['size_mb']} MB)")
+
+
+@app.command("import-db")
+def import_db(
+    source: str = typer.Argument(..., help="Local .db/.db.xz file or HTTP(S) URL."),
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Destination SQLite fingerprint database."
+    ),
+) -> None:
+    """Import a pre-built snapshot (.db or .db.xz) and build its fast mmap index."""
+    resolved_db = get_db_path(db)
+    with console.status(f"Importing snapshot into {resolved_db}..."):
+        info = import_snapshot(source, resolved_db)
+    console.print(
+        f"[green]Imported DB:[/green] {info['unique_songs']} songs, "
+        f"{info['indexed_tracks']} clips, {info['total_fingerprints']:,} landmarks "
+        f"(DB {info['db_size_mb']} MB + mmap {info['fast_index_size_mb']} MB)"
+    )
 
 
 @app.command()

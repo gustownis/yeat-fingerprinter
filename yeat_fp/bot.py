@@ -52,11 +52,19 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
             name="Timestamp", value=_fmt_mmss(best.match_time_sec), inline=True
         )
         acc_text = f"{_fmt_pct(best.accuracy_pct)} ({best.confidence.title()})"
+        mod_parts: list[str] = []
         if abs(response.speed_factor - 1.0) >= 0.01:
             direction = "sped up" if response.speed_factor > 1.0 else "slowed"
-            acc_text += f", ~{response.speed_factor:.2f}x {direction}"
+            mod_parts.append(f"~{response.speed_factor:.2f}x {direction}")
+        if abs(response.pitch_semitones) >= 0.5:
+            sign = "+" if response.pitch_semitones > 0 else ""
+            mod_parts.append(f"~{sign}{response.pitch_semitones:.0f} st pitched")
+        if mod_parts:
+            acc_text += ", " + ", ".join(mod_parts)
         embed.add_field(name="Accuracy", value=acc_text, inline=True)
         avail_text = f"{best.available_length or '-'} · {best.quality or '-'}"
+        if best.sheet_tab and best.sheet_tab != "Unreleased":
+            avail_text = f"[{best.sheet_tab}] {avail_text}"
         if best.link_count > 1:
             avail_text += f" (Clip {best.link_index}/{best.link_count})"
         embed.add_field(

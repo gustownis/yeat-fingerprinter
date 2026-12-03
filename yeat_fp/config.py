@@ -7,6 +7,7 @@ from pathlib import Path
 
 DEFAULT_SHEET_ID = "1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI"
 DEFAULT_SHEET_GID = "1241081326"
+RELEASED_SHEET_GID = "1617341558"
 ALLOWED_AVAILABLE_LENGTH = frozenset(
     {"Full", "OG File", "Edited", "Partial", "Snippet", "Tagged"}
 )
@@ -60,6 +61,7 @@ SPEED_SEARCH_GRID = (
     1.03,
     0.97,
 )
+PITCH_SEARCH_SEMITONES = (1.0, -1.0, 2.0, -2.0, 3.0, -3.0)
 
 
 def load_env(env_path: Path | None = None) -> None:

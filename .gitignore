@@ -7,6 +7,9 @@ audio_cache/
 *.db
 *.db-wal
 *.db-shm
+*.db.xz
+*.npy
+*.index.json
 *.sqlite
 *.sqlite3
 *.tmp

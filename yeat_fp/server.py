@@ -1,0 +1,142 @@
+"""Lightweight FastAPI HTTP API for non-Python bots (discord.js, Go, etc.)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+
+from .api import YeatFingerprinter
+from .config import MAX_DOWNLOAD_BYTES, MAX_QUERY_SECONDS, get_db_path, load_env
+
+
+def create_app(
+    db_path: Path | str | None = None,
+    api_key: str | None = None,
+) -> FastAPI:
+    """Build a FastAPI app exposing /health, /stats, and /identify."""
+    load_env()
+    resolved_db = get_db_path(db_path)
+    expected_key = (
+        api_key if api_key is not None else os.environ.get("YEAT_FP_API_KEY", "").strip()
+    )
+    state: dict[str, YeatFingerprinter] = {}
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        state["fp"] = YeatFingerprinter(resolved_db)
+        try:
+            yield
+        finally:
+            fp = state.pop("fp", None)
+            if fp is not None:
+                fp.close()
+
+    app = FastAPI(
+        title="Yeat Unreleased Fingerprinter API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    def _check_auth(x_api_key: str | None) -> None:
+        if expected_key and x_api_key != expected_key:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+    def _get_fp() -> YeatFingerprinter:
+        fp = state.get("fp")
+        if fp is None:
+            fp = YeatFingerprinter(resolved_db)
+            state["fp"] = fp
+        return fp
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        st = _get_fp().stats()
+        return {
+            "status": "ok",
+            "unique_songs": st["unique_songs"],
+            "indexed_clips": st["indexed_tracks"],
+            "fast_index_ready": st["fast_index_ready"],
+        }
+
+    @app.get("/stats")
+    def stats(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+        _check_auth(x_api_key)
+        return _get_fp().stats()
+
+    @app.post("/identify")
+    async def identify(
+        file: UploadFile | None = File(default=None),
+        url: str | None = Form(default=None),
+        top_k: int = Form(default=5),
+        speed_search: bool = Form(default=True),
+        pitch_search: bool = Form(default=True),
+        timeline: bool = Form(default=False),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(x_api_key)
+        if file is None and not (url and url.strip()):
+            raise HTTPException(
+                status_code=400, detail="Provide either 'file' upload or 'url' form field."
+            )
+
+        fp = _get_fp()
+        top_k = max(1, min(20, top_k))
+
+        if file is not None:
+            data = await file.read()
+            if len(data) > MAX_DOWNLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
+                )
+            suffix = Path(file.filename or "clip.bin").suffix or ".bin"
+            try:
+                if timeline:
+                    res = await asyncio.to_thread(
+                        fp.identify_timeline_bytes,
+                        data,
+                        suffix=suffix,
+                        speed_search=speed_search,
+                        pitch_search=pitch_search,
+                    )
+                else:
+                    res = await asyncio.to_thread(
+                        fp.identify_bytes,
+                        data,
+                        suffix=suffix,
+                        top_k=top_k,
+                        max_seconds=MAX_QUERY_SECONDS,
+                        speed_search=speed_search,
+                        pitch_search=pitch_search,
+                    )
+                return res.to_dict()
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        assert url is not None
+        clean_url = url.strip()
+        try:
+            if timeline:
+                res = await fp.identify_timeline_url(
+                    clean_url,
+                    speed_search=speed_search,
+                    pitch_search=pitch_search,
+                )
+            else:
+                res = await fp.identify_url(
+                    clean_url,
+                    top_k=top_k,
+                    max_seconds=MAX_QUERY_SECONDS,
+                    speed_search=speed_search,
+                    pitch_search=pitch_search,
+                )
+            return res.to_dict()
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return app

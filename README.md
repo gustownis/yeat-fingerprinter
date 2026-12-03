@@ -1,94 +1,87 @@
-# Yeat Unreleased Audio Fingerprinter (`yeat_fp`)
+# Yeat Unreleased & Released Audio Fingerprinter (`yeat_fp`)
 
-Shazam-style acoustic fingerprinting, CLI, library API, and Discord bot for the **Unreleased** tab of the Yeat Tracker Google Sheet.
+Shazam-style acoustic fingerprinting, CLI, HTTP API, Python library, and Discord bot for the **Unreleased** and **Released** tabs of the Yeat Tracker Google Sheet.
 
 ## Features
 
-- **Sheet filtering & snippet grouping**: fetches the `Unreleased` tab (`gid=1241081326`), keeps `Full`, `OG File`, `Edited`, `Partial`, `Snippet`, and `Tagged` tracks, excludes non-Yeat tracks (other artists' solo demos, reference tracks, and tracks where Yeat is only credited as producer), formats untitled `???` rows using their alt names (e.g. `??? (Eyes Closed)`), and groups multiple snippet/audio links on the same sheet row under one song while keeping separate versions (`[V1]`, `[V2]`) distinct.
-- **Direct API downloads**: resolves `pillows.su/f/<id>` via `https://api.pillows.su/api/get/<id>` (~1.0–1.7 MB Opus stream, ideal at the 11,025 Hz fingerprinting rate), with automatic fallback to `https://api.pillows.su/api/download/<id>` and `imgur.gg` mirrors. Pass `--raw` on `sync` to prefer `/api/download/<id>` first.
-- **Fast progressive + sliding-window search**: checks the first 14 seconds immediately, and scans 20-second sliding windows up to 90 seconds if a clip starts with silence or talking (e.g. IG Lives).
-- **Sped-up / slowed fallback**: automatically searches playback speeds (`0.82x–1.24x`) when normal speed finds no match.
-- **Social link support**: `identify` handles local audio/video files, `pillows.su`, `imgur.gg`, direct URLs, and social links (TikTok, X, YouTube, Instagram, SoundCloud) when `yt-dlp` is installed on `PATH`.
-- **Accuracy percentage & Sheet deep links**: every match includes a calibrated `0–100%` accuracy score and a direct Google Sheets URL jumping straight to the song's row.
+- **Tracker filtering & snippet grouping**: fetches `Unreleased` (`gid=1241081326`: `Full`, `OG File`, `Edited`, `Partial`, `Snippet`, `Tagged`) and optionally `Released` (`gid=1617341558`), excludes non-Yeat tracks (other artists' solo demos, reference tracks, and tracks only produced by Yeat), formats untitled `???` rows with alt names (`??? (Eyes Closed)`), and groups multiple links per row under one song.
+- **Direct API downloads**: resolves `pillows.su/f/<id>` via `https://api.pillows.su/api/get/<id>` (~1.0–1.7 MB Opus stream), with automatic fallback to `https://api.pillows.su/api/download/<id>` and `imgur.gg` mirrors (or `--raw` to prefer `/api/download/<id>` first), plus `yt-dlp` for SoundCloud/YouTube-only `Released` entries.
+- **Memory-mapped NumPy fast index**: sidecar `.hashes.npy` / `.track_t.npy` index (`build-index`) delivers sub-50 ms vectorized lookups across 27M+ landmarks.
+- **Robust matching**: progressive 14s check, 90s sliding-window scan (talking/silent intros), `--timeline` multi-song scanning for IG Lives/compilations (up to 10 min), sped-up/slowed (`0.82x–1.24x`) fallback, and pitch-only (`±1..3` semitones) fallback.
+- **Social link queries**: `identify` handles local audio/video files, `pillows.su`, `imgur.gg`, direct URLs, and social links (TikTok, X, YouTube, Instagram, SoundCloud) when `yt-dlp` is on `PATH`.
+- **Snapshot export/import**: share a compressed `.db.xz` snapshot (`export-db` / `import-db`) instead of re-downloading thousands of files.
 
 ## Requirements
 
 - Python 3.10+
-- `ffmpeg` available on `PATH`
-- Optional: `yt-dlp` on `PATH` for TikTok / X / YouTube / Instagram / SoundCloud links
+- `ffmpeg` on `PATH`
+- Optional: `yt-dlp` on `PATH` for social links and SoundCloud/YouTube `Released` rows
 
 ```powershell
-pip install -e .
+pip install -e ".[server]"
 ```
 
 ## CLI Usage
 
 ```powershell
-# 1. Build or incrementally update the local fingerprint database
+# 1. Sync Unreleased (default), Released, or both
 python -m yeat_fp sync
+python -m yeat_fp sync --tab released
+python -m yeat_fp sync --tab all
 
-# Optional: prefer original files from /api/download/{id} and keep audio files
-python -m yeat_fp sync --raw --keep-audio audio_cache
+# Build/rebuild fast memory-mapped NumPy index manually (also runs automatically after sync)
+python -m yeat_fp build-index
 
-# 2. Identify a local audio/video clip or URL
+# 2. Identify a clip, URL, or full IG Live timeline
 python -m yeat_fp identify path\to\snippet.mp3
+python -m yeat_fp identify path\to\ig_live.mp4 --timeline
 python -m yeat_fp identify https://pillows.su/f/<file_id> --json
 
-# 3. Inspect database statistics
+# 3. Stats & compressed snapshot sharing
 python -m yeat_fp stats
+python -m yeat_fp export-db yeat_snapshot.db.xz
+python -m yeat_fp import-db yeat_snapshot.db.xz
 ```
 
-## Discord Bot Setup
-
-1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN` (and optionally `DISCORD_GUILD_ID` for instant command registration).
-2. Invite the bot with `bot` and `applications.commands` scopes.
-3. Run:
+## HTTP API Server (for `discord.js` / TypeScript / Go bots)
 
 ```powershell
-python -m yeat_fp bot --auto-sync-hours 12
+python -m yeat_fp serve --host 127.0.0.1 --port 8787
 ```
 
-Commands included:
-- `/identify [file] [url]` — identify an uploaded audio/video clip (up to 50 MB) or URL.
-- **Apps -> Identify Song** — right-click context menu on any Discord message with an audio/video attachment or link.
-- `/stats` — show indexed track count, landmark count, and DB size.
-- `/sync` — administrator-only incremental sheet update.
+Example request from JavaScript (`node` / `discord.js`):
 
-## Bot Developer Integration Guide
+```js
+const form = new FormData();
+form.append("url", attachmentUrl); // or Blob/File in "file"
+const res = await fetch("http://127.0.0.1:8787/identify", { method: "POST", body: form });
+const data = await res.json();
+if (data.matched) {
+  console.log(data.best.name, data.best.era, `${data.best.accuracy_pct}%`, data.best.sheet_url);
+}
+```
 
-### Option 1: Drop-in `discord.py` Cog (1 line)
+## Discord Bot Setup & Python Integration
+
+1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN`.
+2. Run `python -m yeat_fp bot --auto-sync-hours 12`.
+
+Drop-in Cog for an existing `discord.py` bot:
 
 ```python
 from yeat_fp.bot import YeatIdentifyCog
 
-# Inside your bot's setup_hook():
 await bot.add_cog(YeatIdentifyCog(bot, "data/fingerprints.db", auto_sync_hours=12))
 ```
 
-### Option 2: Direct Python API
+Direct Python library usage:
 
 ```python
 import asyncio
 from yeat_fp import YeatFingerprinter
 
 fp = YeatFingerprinter("data/fingerprints.db")
-
-# Inside an async Discord command handler:
-raw_bytes = await attachment.read()
-result = await asyncio.to_thread(fp.identify_bytes, raw_bytes, suffix=".mp3")
-
+result = await asyncio.to_thread(fp.identify_bytes, await attachment.read(), suffix=".mp3")
 if result.matched and result.best:
-    print(
-        result.best.name,
-        result.best.era,
-        f"{result.best.accuracy_pct}%",
-        result.best.primary_url,
-        result.best.sheet_url,
-    )
-```
-
-Or from a URL (`pillows.su`, `imgur.gg`, Discord CDN, or social link via `yt-dlp`):
-
-```python
-result = await fp.identify_url(url)
+    print(result.best.name, f"{result.best.accuracy_pct}%", result.best.primary_url, result.best.sheet_url)
 ```

@@ -1,4 +1,4 @@
-"""Clean Python library interface for bot developers and scripts."""
+"""Clean Python library interface for bot developers, HTTP servers, and scripts."""
 
 from __future__ import annotations
 
@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import MAX_QUERY_SECONDS, SAMPLE_RATE, SPEED_SEARCH_GRID, get_db_path
+from .config import (
+    MAX_QUERY_SECONDS,
+    PITCH_SEARCH_SEMITONES,
+    SAMPLE_RATE,
+    SPEED_SEARCH_GRID,
+    get_db_path,
+)
 from .db import FingerprintDB, MatchResult
 from .downloader import (
     decode_audio_to_pcm,
@@ -15,7 +21,9 @@ from .downloader import (
     download_url_to_pcm,
 )
 from .fingerprint import (
+    extract_peaks,
     fingerprint_pcm,
+    generate_landmarks_pitch_shifted,
     pick_highest_energy_window,
     resample_for_speed,
 )
@@ -32,6 +40,7 @@ class IdentifyResponse:
     query_landmarks: int
     elapsed_ms: float
     speed_factor: float = 1.0
+    pitch_semitones: float = 0.0
     clip_offset_sec: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -44,12 +53,49 @@ class IdentifyResponse:
             "query_landmarks": self.query_landmarks,
             "elapsed_ms": round(self.elapsed_ms, 1),
             "speed_factor": round(self.speed_factor, 3),
+            "pitch_semitones": round(self.pitch_semitones, 2),
             "clip_offset_sec": round(self.clip_offset_sec, 2),
         }
 
 
+@dataclass(slots=True)
+class TimelineSegment:
+    """Identified song segment inside a multi-song live stream or compilation."""
+
+    start_sec: float
+    end_sec: float
+    match: MatchResult
+    speed_factor: float = 1.0
+    pitch_semitones: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_sec": round(self.start_sec, 1),
+            "end_sec": round(self.end_sec, 1),
+            "match": self.match.to_dict(),
+            "speed_factor": round(self.speed_factor, 3),
+            "pitch_semitones": round(self.pitch_semitones, 2),
+        }
+
+
+@dataclass(slots=True)
+class TimelineResponse:
+    """All matched song segments across a long audio/video recording."""
+
+    duration_sec: float
+    segments: list[TimelineSegment]
+    elapsed_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "duration_sec": round(self.duration_sec, 2),
+            "segments": [s.to_dict() for s in self.segments],
+            "elapsed_ms": round(self.elapsed_ms, 1),
+        }
+
+
 class YeatFingerprinter:
-    """High-level acoustic fingerprinter ready for CLI scripts or Discord bots."""
+    """High-level acoustic fingerprinter ready for CLI scripts, HTTP APIs, or Discord bots."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = get_db_path(db_path)
@@ -79,6 +125,7 @@ class YeatFingerprinter:
         top_k: int,
         *,
         speed_search: bool = True,
+        pitch_search: bool = True,
     ) -> IdentifyResponse:
         t0 = time.perf_counter()
 
@@ -87,6 +134,7 @@ class YeatFingerprinter:
         best_landmarks = 0
         best_offset_sec = 0.0
         best_speed = 1.0
+        best_pitch = 0.0
 
         def _consider(
             matched: bool,
@@ -94,8 +142,9 @@ class YeatFingerprinter:
             lm_count: int,
             offset_sec: float,
             speed: float = 1.0,
+            pitch: float = 0.0,
         ) -> None:
-            nonlocal best_matched, best_candidates, best_landmarks, best_offset_sec, best_speed
+            nonlocal best_matched, best_candidates, best_landmarks, best_offset_sec, best_speed, best_pitch
             if not candidates:
                 if not best_candidates:
                     best_landmarks = lm_count
@@ -106,6 +155,7 @@ class YeatFingerprinter:
                 best_landmarks = lm_count
                 best_offset_sec = offset_sec
                 best_speed = speed
+                best_pitch = pitch
                 return
             cur_top = best_candidates[0]
             new_top = candidates[0]
@@ -117,12 +167,13 @@ class YeatFingerprinter:
                 best_landmarks = lm_count
                 best_offset_sec = offset_sec
                 best_speed = speed
+                best_pitch = pitch
 
         if duration_sec <= 16.0:
             matched, candidates, lm_count = self._query_slice(pcm, top_k)
             _consider(matched, candidates, lm_count, 0.0)
         else:
-            # 1. Fast progressive 14s check for quick identification of clean/direct clips.
+            # 1. Fast progressive 14s check for quick identification of normal clips.
             fast_end = int(14.0 * SAMPLE_RATE)
             matched, candidates, lm_count = self._query_slice(pcm[:fast_end], top_k)
             _consider(matched, candidates, lm_count, 0.0)
@@ -145,21 +196,38 @@ class YeatFingerprinter:
                     start += stride_samples
 
         # 3. Sped-up / slowed fallback search over the highest-energy 12s window.
-        if not best_matched and speed_search and duration_sec >= 3.0:
+        win_pcm = None
+        win_offset = 0.0
+        if not best_matched and (speed_search or pitch_search) and duration_sec >= 3.0:
             win_pcm, win_offset = pick_highest_energy_window(pcm, 12.0)
+
+        if not best_matched and speed_search and win_pcm is not None:
             for speed in SPEED_SEARCH_GRID:
                 adj = resample_for_speed(win_pcm, speed)
                 m, cands, lms = self._query_slice(adj, top_k)
                 if m and cands:
                     _consider(m, cands, lms, win_offset, speed=speed)
-                    # Fine-tune ±0.02 if match isn't already high confidence
                     if cands[0].accuracy_pct < 65.0:
                         for delta in (-0.02, 0.02):
                             fine_speed = round(speed + delta, 2)
                             adj_f = resample_for_speed(win_pcm, fine_speed)
                             mf, cands_f, lms_f = self._query_slice(adj_f, top_k)
                             if mf and cands_f:
-                                _consider(mf, cands_f, lms_f, win_offset, speed=fine_speed)
+                                _consider(
+                                    mf, cands_f, lms_f, win_offset, speed=fine_speed
+                                )
+                    break
+
+        # 4. Pitch-only shift fallback (copyright-evasion uploads without tempo change).
+        if not best_matched and pitch_search and win_pcm is not None:
+            win_peaks = extract_peaks(win_pcm)
+            for st in PITCH_SEARCH_SEMITONES:
+                lm = generate_landmarks_pitch_shifted(win_peaks, st)
+                if not lm:
+                    continue
+                cands = self.db.identify(lm, top_k=top_k)
+                if cands and cands[0].is_confident:
+                    _consider(True, cands, len(lm), win_offset, pitch=st)
                     break
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -172,7 +240,74 @@ class YeatFingerprinter:
             query_landmarks=best_landmarks,
             elapsed_ms=elapsed_ms,
             speed_factor=best_speed,
+            pitch_semitones=best_pitch,
             clip_offset_sec=best_offset_sec,
+        )
+
+    def identify_timeline_pcm(
+        self,
+        pcm: Any,
+        duration_sec: float,
+        *,
+        window_sec: float = 18.0,
+        step_sec: float = 10.0,
+        speed_search: bool = True,
+        pitch_search: bool = True,
+    ) -> TimelineResponse:
+        """Scan a long recording (IG Live / compilation) and return all songs found."""
+        t0 = time.perf_counter()
+        win_samples = int(round(window_sec * SAMPLE_RATE))
+        step_samples = max(SAMPLE_RATE, int(round(step_sec * SAMPLE_RATE)))
+        segments: list[TimelineSegment] = []
+
+        start = 0
+        while start < len(pcm):
+            end = min(len(pcm), start + win_samples)
+            seg_dur = (end - start) / float(SAMPLE_RATE)
+            if seg_dur < 3.0 and start > 0:
+                break
+            res = self._identify_pcm(
+                pcm[start:end],
+                seg_dur,
+                top_k=2,
+                speed_search=speed_search,
+                pitch_search=pitch_search,
+            )
+            start_s = start / float(SAMPLE_RATE)
+            end_s = end / float(SAMPLE_RATE)
+            if res.matched and res.best is not None:
+                gkey = res.best.group_key or res.best.source_key
+                if segments and (
+                    (segments[-1].match.group_key or segments[-1].match.source_key)
+                    == gkey
+                    and start_s <= segments[-1].end_sec + 1.0
+                ):
+                    prev = segments[-1]
+                    prev.end_sec = max(prev.end_sec, end_s)
+                    if (res.best.accuracy_pct, res.best.aligned_hits) > (
+                        prev.match.accuracy_pct,
+                        prev.match.aligned_hits,
+                    ):
+                        prev.match = res.best
+                        prev.speed_factor = res.speed_factor
+                        prev.pitch_semitones = res.pitch_semitones
+                else:
+                    segments.append(
+                        TimelineSegment(
+                            start_sec=start_s,
+                            end_sec=end_s,
+                            match=res.best,
+                            speed_factor=res.speed_factor,
+                            pitch_semitones=res.pitch_semitones,
+                        )
+                    )
+            if end >= len(pcm):
+                break
+            start += step_samples
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return TimelineResponse(
+            duration_sec=duration_sec, segments=segments, elapsed_ms=elapsed_ms
         )
 
     def identify_file(
@@ -182,10 +317,13 @@ class YeatFingerprinter:
         top_k: int = 5,
         max_seconds: float | None = MAX_QUERY_SECONDS,
         speed_search: bool = True,
+        pitch_search: bool = True,
     ) -> IdentifyResponse:
         """Identify a local audio or video file."""
         pcm, dur = decode_audio_to_pcm(Path(path), max_seconds=max_seconds)
-        return self._identify_pcm(pcm, dur, top_k, speed_search=speed_search)
+        return self._identify_pcm(
+            pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
+        )
 
     def identify_bytes(
         self,
@@ -195,10 +333,13 @@ class YeatFingerprinter:
         top_k: int = 5,
         max_seconds: float | None = MAX_QUERY_SECONDS,
         speed_search: bool = True,
+        pitch_search: bool = True,
     ) -> IdentifyResponse:
         """Identify raw audio/video bytes (e.g., from a Discord attachment)."""
         pcm, dur = decode_bytes_to_pcm(data, suffix=suffix, max_seconds=max_seconds)
-        return self._identify_pcm(pcm, dur, top_k, speed_search=speed_search)
+        return self._identify_pcm(
+            pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
+        )
 
     async def identify_url(
         self,
@@ -207,10 +348,53 @@ class YeatFingerprinter:
         top_k: int = 5,
         max_seconds: float | None = MAX_QUERY_SECONDS,
         speed_search: bool = True,
+        pitch_search: bool = True,
     ) -> IdentifyResponse:
         """Download and identify an audio/video URL, pillows.su, imgur.gg, or social link."""
         pcm, dur = await download_url_to_pcm(url, max_seconds=max_seconds)
-        return self._identify_pcm(pcm, dur, top_k, speed_search=speed_search)
+        return self._identify_pcm(
+            pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
+        )
+
+    def identify_timeline_file(
+        self,
+        path: Path | str,
+        *,
+        max_seconds: float | None = 600.0,
+        speed_search: bool = True,
+        pitch_search: bool = True,
+    ) -> TimelineResponse:
+        pcm, dur = decode_audio_to_pcm(Path(path), max_seconds=max_seconds)
+        return self.identify_timeline_pcm(
+            pcm, dur, speed_search=speed_search, pitch_search=pitch_search
+        )
+
+    def identify_timeline_bytes(
+        self,
+        data: bytes,
+        *,
+        suffix: str = ".mp3",
+        max_seconds: float | None = 600.0,
+        speed_search: bool = True,
+        pitch_search: bool = True,
+    ) -> TimelineResponse:
+        pcm, dur = decode_bytes_to_pcm(data, suffix=suffix, max_seconds=max_seconds)
+        return self.identify_timeline_pcm(
+            pcm, dur, speed_search=speed_search, pitch_search=pitch_search
+        )
+
+    async def identify_timeline_url(
+        self,
+        url: str,
+        *,
+        max_seconds: float | None = 600.0,
+        speed_search: bool = True,
+        pitch_search: bool = True,
+    ) -> TimelineResponse:
+        pcm, dur = await download_url_to_pcm(url, max_seconds=max_seconds)
+        return self.identify_timeline_pcm(
+            pcm, dur, speed_search=speed_search, pitch_search=pitch_search
+        )
 
     def stats(self) -> dict[str, Any]:
         """Return fingerprint database statistics."""

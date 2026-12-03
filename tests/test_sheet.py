@@ -6,7 +6,12 @@ import csv
 import io
 import unittest
 
-from yeat_fp.sheet import format_display_name, has_yeat_vocals, parse_unreleased_csv
+from yeat_fp.sheet import (
+    format_display_name,
+    has_yeat_vocals,
+    parse_released_csv,
+    parse_unreleased_csv,
+)
 
 
 def _make_csv(rows: list[list[str]]) -> str:
@@ -125,6 +130,43 @@ class TestSheetFilter(unittest.TestCase):
 
         self.assertEqual(res.entries[6].source_key, "imgur:gVkEGaC")
         self.assertEqual(res.entries[6].primary_url, "https://imgur.gg/f/gVkEGaC")
+
+    def test_parse_released_csv(self) -> None:
+        pid = "1" * 32
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "Rec. Era",
+                "Rel. Era",
+                "Name",
+                "Notes",
+                "Track Length",
+                "Date",
+                "Type",
+                "Streaming",
+                "Link(s)",
+            ]
+        )
+        # Era banner row (should be skipped)
+        writer.writerow(["5 EP Tracks", "", "Deep Blue $trips", "", "", "", "Long era description text " * 3, "", ""])
+        # Non-Yeat track (should be excluded)
+        writer.writerow(["530", "Rel", "Kankan - AMG C63\n(prod. YEAT)", "note", "2:00", "2020", "Feature", "Yes", f"https://pillows.su/f/{pid}"])
+        # Pillows Released track
+        writer.writerow(["2 Alive", "2 Alivë", "Poppin", "note", "2:47", "Feb 18, 2022", "Album Track", "Yes", f"https://open.spotify.com/track/xyz\nhttps://pillows.su/f/{pid}"])
+        # SoundCloud-only Released track -> ytdlp
+        writer.writerow(["530", "Deep Blue $trips", "Miami\n(prod. CashMoneyAP)", "note", "2:20", "May 12, 2017", "SoundCloud Throwaway", "SoundCloud", "https://soundcloud.com/lilyeat/miami"])
+
+        res = parse_released_csv(buf.getvalue())
+        self.assertEqual(res.total_matching_length, 3)
+        self.assertEqual(len(res.excluded_non_yeat), 1)
+        self.assertEqual(len(res.entries), 2)
+        self.assertEqual(res.entries[0].sheet_tab, "Released")
+        self.assertEqual(res.entries[0].available_length, "Released")
+        self.assertEqual(res.entries[0].era, "2 Alivë")
+        self.assertEqual(res.entries[0].source_key, f"pillows:{pid}")
+        self.assertTrue(res.entries[1].source_key.startswith("ytdlp:"))
+        self.assertEqual(res.entries[1].primary_url, "https://soundcloud.com/lilyeat/miami")
 
 
 if __name__ == "__main__":

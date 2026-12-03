@@ -10,7 +10,7 @@ import numpy as np
 
 from yeat_fp.api import YeatFingerprinter
 from yeat_fp.config import SAMPLE_RATE
-from yeat_fp.db import FingerprintDB
+from yeat_fp.db import FingerprintDB, import_snapshot
 from yeat_fp.fingerprint import (
     extract_peaks,
     fingerprint_pcm,
@@ -208,6 +208,93 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertGreaterEqual(top.accuracy_pct, 80.0)
                 self.assertEqual(db.stats()["unique_songs"], 2)
                 self.assertEqual(db.stats()["indexed_tracks"], 4)
+
+    def test_fast_mmap_index_and_snapshot_roundtrip(self) -> None:
+        song_a = _make_song(seed=101, duration_sec=20.0)
+        song_b = _make_song(seed=202, duration_sec=20.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            db_path = root / "src.db"
+            snap_path = root / "snap.db.xz"
+            imported_path = root / "imported.db"
+
+            with FingerprintDB(db_path) as db:
+                db.upsert_indexed_track(_dummy_entry(1, "Song Alpha"), "pillows_get", 20.0, fingerprint_pcm(song_a))
+                db.upsert_indexed_track(_dummy_entry(2, "Song Beta"), "pillows_get", 20.0, fingerprint_pcm(song_b))
+                meta = db.build_fast_index()
+                self.assertGreater(meta["rows_written"], 100)
+                self.assertTrue(db.stats()["fast_index_ready"])
+
+                clip = song_b[int(4.0 * SAMPLE_RATE) : int(12.0 * SAMPLE_RATE)]
+                matches = db.identify(fingerprint_pcm(clip), top_k=3)
+                self.assertTrue(matches and matches[0].name == "Song Beta")
+                self.assertTrue(matches[0].is_confident)
+
+                db.export_snapshot(snap_path)
+                self.assertTrue(snap_path.is_file())
+
+            info = import_snapshot(snap_path, imported_path)
+            self.assertEqual(info["unique_songs"], 2)
+            with FingerprintDB(imported_path) as db2:
+                self.assertTrue(db2.stats()["fast_index_ready"])
+                matches2 = db2.identify(
+                    fingerprint_pcm(song_a[int(2.0 * SAMPLE_RATE) : int(10.0 * SAMPLE_RATE)])
+                )
+                self.assertTrue(matches2 and matches2[0].name == "Song Alpha")
+
+    def test_pitch_only_shift_fallback(self) -> None:
+        # Synthesize a song and its +2 semitone pitch-shifted twin (same tempo)
+        rng = np.random.default_rng(303)
+        dur = 18.0
+        t = np.arange(int(dur * SAMPLE_RATE), dtype=np.float32) / SAMPLE_RATE
+        base = rng.normal(0.0, 0.005, size=len(t)).astype(np.float32)
+        shifted = rng.normal(0.0, 0.005, size=len(t)).astype(np.float32)
+        step = int(0.25 * SAMPLE_RATE)
+        pitch_scale = 2.0 ** (2.0 / 12.0)
+        for start in range(0, len(t), step):
+            end = min(len(t), start + step)
+            seg_t = t[start:end] - t[start]
+            env = np.exp(-3.0 * seg_t).astype(np.float32)
+            for f in rng.uniform(220.0, 3000.0, size=5):
+                base[start:end] += 0.22 * env * np.sin(2.0 * np.pi * f * seg_t)
+                shifted[start:end] += 0.22 * env * np.sin(2.0 * np.pi * (f * pitch_scale) * seg_t)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with YeatFingerprinter(Path(tmpdir) / "pitch.db") as fp:
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(1, "Original Pitch Song"),
+                    "pillows_get",
+                    dur,
+                    fingerprint_pcm(base),
+                )
+                fp.db.build_fast_index()
+                res = fp._identify_pcm(
+                    shifted[: int(12.0 * SAMPLE_RATE)],
+                    12.0,
+                    top_k=3,
+                    speed_search=False,
+                    pitch_search=True,
+                )
+                self.assertTrue(res.matched)
+                assert res.best is not None
+                self.assertEqual(res.best.name, "Original Pitch Song")
+                self.assertEqual(res.pitch_semitones, 2.0)
+
+    def test_timeline_multi_song_scan(self) -> None:
+        song_a = _make_song(seed=101, duration_sec=20.0)
+        song_b = _make_song(seed=202, duration_sec=20.0)
+        combined = np.concatenate([song_a[: int(18.0 * SAMPLE_RATE)], song_b[: int(18.0 * SAMPLE_RATE)]])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with YeatFingerprinter(Path(tmpdir) / "tl.db") as fp:
+                fp.db.upsert_indexed_track(_dummy_entry(1, "Song Alpha"), "pillows_get", 20.0, fingerprint_pcm(song_a))
+                fp.db.upsert_indexed_track(_dummy_entry(2, "Song Beta"), "pillows_get", 20.0, fingerprint_pcm(song_b))
+                fp.db.build_fast_index()
+                tl = fp.identify_timeline_pcm(combined, len(combined) / SAMPLE_RATE)
+                names = [seg.match.name for seg in tl.segments]
+                self.assertIn("Song Alpha", names)
+                self.assertIn("Song Beta", names)
 
 
 if __name__ == "__main__":

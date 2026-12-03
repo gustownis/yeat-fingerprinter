@@ -274,10 +274,83 @@ async def download_track_audio(
             )
         except Exception as exc:
             errors.append(f"imgur_gg({code}): {exc}")
+    elif entry.source_key.startswith("ytdlp:"):
+        try:
+            path, is_temp = await asyncio.to_thread(
+                _download_ytdlp_to_file, entry.primary_url, base_dest
+            )
+            return DownloadResult(
+                audio_path=path, source_used="ytdlp", is_temp=is_temp
+            )
+        except Exception as exc:
+            errors.append(f"ytdlp: {exc}")
     else:
         errors.append(f"Unsupported source_key: {entry.source_key}")
 
     raise DownloadError(" | ".join(errors) or "All download sources failed")
+
+
+def _download_ytdlp_to_file(
+    url: str, base_dest: Path | None
+) -> tuple[Path, bool]:
+    """Download audio from a SoundCloud/YouTube URL via yt-dlp into a local file."""
+    ytdlp = shutil.which("yt-dlp")
+    if not ytdlp:
+        raise DownloadError(
+            "Install yt-dlp on PATH to index SoundCloud/YouTube Released links."
+        )
+    if base_dest is None:
+        tmpdir = Path(tempfile.mkdtemp(prefix="yeatfp_ytidx_"))
+        out_tmpl = str(tmpdir / "track.%(ext)s")
+        is_temp = True
+    else:
+        base_dest.parent.mkdir(parents=True, exist_ok=True)
+        out_tmpl = f"{base_dest}.%(ext)s"
+        tmpdir = base_dest.parent
+        is_temp = False
+
+    cmd = [
+        ytdlp,
+        "--no-playlist",
+        "--no-warnings",
+        "-q",
+        "-f",
+        "bestaudio/best",
+        "--max-filesize",
+        "100M",
+        "-o",
+        out_tmpl,
+        url,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    if is_temp:
+        files = [
+            p for p in tmpdir.iterdir() if p.is_file() and not p.name.endswith(".part")
+        ]
+    else:
+        files = [
+            p
+            for p in tmpdir.glob(f"{base_dest.name}.*")
+            if p.is_file() and not p.name.endswith(".part")
+        ]
+    if proc.returncode != 0 or not files:
+        if is_temp:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise DownloadError(f"yt-dlp failed for {url}: {err or f'exit {proc.returncode}'}")
+
+    downloaded = files[0]
+    if is_temp:
+        # Move into a flat temp file so DownloadResult.cleanup() deletes it cleanly
+        import os
+
+        fd, raw_tmp = tempfile.mkstemp(prefix="yeatfp_yt_", suffix=downloaded.suffix)
+        os.close(fd)
+        final_path = Path(raw_tmp)
+        downloaded.replace(final_path)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return final_path, True
+    return downloaded, False
 
 
 def decode_audio_to_pcm(

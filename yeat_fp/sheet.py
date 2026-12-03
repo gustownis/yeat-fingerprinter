@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import re
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 import httpx
 
-from .config import ALLOWED_AVAILABLE_LENGTH, DEFAULT_SHEET_GID, DEFAULT_SHEET_ID
+from .config import (
+    ALLOWED_AVAILABLE_LENGTH,
+    DEFAULT_SHEET_GID,
+    DEFAULT_SHEET_ID,
+    RELEASED_SHEET_GID,
+)
 
 _URL_RE = re.compile(r"https?://[^\s,]+")
 _PILLOWS_RE = re.compile(
@@ -44,6 +51,8 @@ class TrackEntry:
     available_length: str
     quality: str
     primary_url: str
+    sheet_tab: str = "Unreleased"
+    sheet_gid: str = DEFAULT_SHEET_GID
     group_key: str = ""
     link_index: int = 1
     link_count: int = 1
@@ -310,3 +319,195 @@ async def fetch_unreleased_tracks(
         resp = await client.get(url)
         resp.raise_for_status()
     return parse_unreleased_csv(resp.text, allowed_lengths=allowed_lengths)
+
+
+def _locate_released_columns(rows: list[list[str]]) -> tuple[int, dict[str, int]]:
+    """Find the header row and map canonical column names for the Released tab."""
+    expected = {
+        "rec. era": "rec_era",
+        "rel. era": "rel_era",
+        "name": "name",
+        "notes": "notes",
+        "track length": "track_length",
+        "date": "date",
+        "type": "track_type",
+        "streaming": "streaming",
+        "link(s)": "links",
+    }
+    for row_idx, row in enumerate(rows[:25]):
+        mapping: dict[str, int] = {}
+        for col_idx, cell in enumerate(row):
+            norm = _normalize_header(cell)
+            for prefix, key in expected.items():
+                if norm == prefix or norm.startswith(prefix):
+                    mapping.setdefault(key, col_idx)
+        if "name" in mapping and "track_type" in mapping and "links" in mapping:
+            return row_idx, mapping
+    raise ValueError("Could not locate Released sheet header columns in CSV.")
+
+
+def _pick_ytdlp_url(urls: list[str]) -> str | None:
+    """Return the first SoundCloud or YouTube URL suitable for yt-dlp fallback."""
+    for u in urls:
+        host = urlparse(u).netloc.lower()
+        if any(
+            host == dom or host.endswith(f".{dom}")
+            for dom in ("soundcloud.com", "youtube.com", "youtu.be")
+        ):
+            return u
+    return None
+
+
+def parse_released_csv(
+    csv_text: str,
+    sheet_gid: str = RELEASED_SHEET_GID,
+    include_ytdlp: bool = True,
+) -> SheetParseResult:
+    """Parse the Released tab CSV into Yeat TrackEntry items."""
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    if not rows:
+        raise ValueError("Empty CSV received from Released tab.")
+
+    header_idx, col_map = _locate_released_columns(rows)
+    entries: list[TrackEntry] = []
+    excluded_non_yeat: list[SkippedRow] = []
+    skipped_no_link: list[SkippedRow] = []
+    total_matching = 0
+
+    for offset, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
+        track_type = _cell(row, col_map, "track_type")
+        full_name_cell = _cell(row, col_map, "name")
+        if not track_type or len(track_type) > 40 or not full_name_cell:
+            continue
+
+        total_matching += 1
+        display_name = format_display_name(full_name_cell)
+        rel_era = _cell(row, col_map, "rel_era")
+        rec_era = _cell(row, col_map, "rec_era")
+        era = rel_era or rec_era
+
+        if not has_yeat_vocals(full_name_cell):
+            excluded_non_yeat.append(
+                SkippedRow(
+                    sheet_row=offset,
+                    era=era,
+                    name=display_name,
+                    available_length="Released",
+                    reason="no_yeat_credit",
+                )
+            )
+            continue
+
+        links_cell = _cell(row, col_map, "links")
+        all_urls = _dedupe_preserve(_URL_RE.findall(links_cell))
+        pillows_ids = _dedupe_preserve(
+            [pid for url in all_urls if (pid := extract_pillows_id(url)) is not None]
+        )
+        imgur_codes = _dedupe_preserve(
+            [code for url in all_urls if (code := extract_imgur_code(url)) is not None]
+        )
+        imgur_urls = [f"https://imgur.gg/f/{code}" for code in imgur_codes]
+        streaming = _cell(row, col_map, "streaming")
+        rel_date = _cell(row, col_map, "date")
+
+        common_kwargs = {
+            "sheet_row": offset,
+            "era": era,
+            "name": display_name,
+            "full_name_cell": full_name_cell,
+            "notes": _cell(row, col_map, "notes"),
+            "track_length": _cell(row, col_map, "track_length"),
+            "file_date": rel_date,
+            "first_preview": "",
+            "leak_date": rel_date,
+            "og_file_leak_date": "N/A",
+            "track_type": track_type,
+            "available_length": "Released",
+            "quality": streaming or "Released",
+            "sheet_tab": "Released",
+            "sheet_gid": sheet_gid,
+            "all_urls": all_urls,
+        }
+
+        if pillows_ids:
+            group_key = f"song:pillows:{pillows_ids[0]}"
+            link_count = len(pillows_ids)
+            for idx, pid in enumerate(pillows_ids, start=1):
+                entries.append(
+                    TrackEntry(
+                        source_key=f"pillows:{pid}",
+                        primary_url=f"https://pillows.su/f/{pid}",
+                        group_key=group_key,
+                        link_index=idx,
+                        link_count=link_count,
+                        fallback_urls=list(imgur_urls),
+                        **common_kwargs,
+                    )
+                )
+        elif imgur_codes:
+            group_key = f"song:imgur:{imgur_codes[0]}"
+            link_count = len(imgur_codes)
+            for idx, code in enumerate(imgur_codes, start=1):
+                entries.append(
+                    TrackEntry(
+                        source_key=f"imgur:{code}",
+                        primary_url=f"https://imgur.gg/f/{code}",
+                        group_key=group_key,
+                        link_index=idx,
+                        link_count=link_count,
+                        fallback_urls=[],
+                        **common_kwargs,
+                    )
+                )
+        elif include_ytdlp and (yt_url := _pick_ytdlp_url(all_urls)) is not None:
+            digest = hashlib.sha1(yt_url.encode("utf-8")).hexdigest()[:16]
+            entries.append(
+                TrackEntry(
+                    source_key=f"ytdlp:{digest}",
+                    primary_url=yt_url,
+                    group_key=f"song:ytdlp:{digest}",
+                    link_index=1,
+                    link_count=1,
+                    fallback_urls=[],
+                    **common_kwargs,
+                )
+            )
+        else:
+            skipped_no_link.append(
+                SkippedRow(
+                    sheet_row=offset,
+                    era=era,
+                    name=display_name,
+                    available_length="Released",
+                    reason=links_cell or "no_supported_link",
+                )
+            )
+
+    return SheetParseResult(
+        entries=entries,
+        excluded_non_yeat=excluded_non_yeat,
+        skipped_no_link=skipped_no_link,
+        total_matching_length=total_matching,
+    )
+
+
+async def fetch_released_tracks(
+    sheet_id: str = DEFAULT_SHEET_ID,
+    gid: str = RELEASED_SHEET_GID,
+    timeout: float = 30.0,
+    include_ytdlp: bool = True,
+) -> SheetParseResult:
+    """Download the Released Google Sheet CSV export and parse filtered tracks."""
+    url = (
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
+        f"/export?format=csv&gid={gid}"
+    )
+    headers = {"User-Agent": "Mozilla/5.0"}
+    async with httpx.AsyncClient(
+        headers=headers, follow_redirects=True, timeout=timeout, http2=False
+    ) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+    return parse_released_csv(
+        resp.text, sheet_gid=gid, include_ytdlp=include_ytdlp
+    )

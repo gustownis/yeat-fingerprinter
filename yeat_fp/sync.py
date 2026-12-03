@@ -20,6 +20,7 @@ from rich.progress import (
 
 from .config import (
     DEFAULT_CONCURRENCY,
+    RELEASED_SHEET_GID,
     get_db_path,
     get_sheet_gid,
     get_sheet_id,
@@ -27,7 +28,12 @@ from .config import (
 from .db import FingerprintDB
 from .downloader import decode_audio_to_pcm, download_track_audio
 from .fingerprint import fingerprint_pcm
-from .sheet import TrackEntry, fetch_unreleased_tracks
+from .sheet import (
+    SheetParseResult,
+    TrackEntry,
+    fetch_released_tracks,
+    fetch_unreleased_tracks,
+)
 
 
 @dataclass(slots=True)
@@ -73,30 +79,72 @@ async def _process_one(
             return entry, None, 0.0, None, str(exc)
 
 
+def _merge_parse_results(parts: list[SheetParseResult]) -> SheetParseResult:
+    entries: list[TrackEntry] = []
+    seen_keys: set[str] = set()
+    excluded = []
+    skipped = []
+    total_matching = 0
+    for part in parts:
+        total_matching += part.total_matching_length
+        excluded.extend(part.excluded_non_yeat)
+        skipped.extend(part.skipped_no_link)
+        for e in part.entries:
+            if e.source_key not in seen_keys:
+                seen_keys.add(e.source_key)
+                entries.append(e)
+    return SheetParseResult(
+        entries=entries,
+        excluded_non_yeat=excluded,
+        skipped_no_link=skipped,
+        total_matching_length=total_matching,
+    )
+
+
 async def sync_sheet(
     *,
     db_path: Path | str | None = None,
     sheet_id: str | None = None,
     gid: str | None = None,
+    tab: str = "unreleased",
     categories: frozenset[str] | None = None,
+    include_ytdlp: bool = True,
     limit: int | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
     retry_failed: bool = False,
     force: bool = False,
     prefer_raw: bool = False,
     keep_audio_dir: Path | None = None,
+    rebuild_index: bool = True,
     show_progress: bool = True,
     console: Console | None = None,
 ) -> SyncSummary:
-    """Sync the Unreleased Google Sheet into the SQLite fingerprint database."""
+    """Sync Unreleased and/or Released sheet tabs into SQLite + fast mmap index."""
     resolved_db = get_db_path(db_path)
     resolved_sheet_id = get_sheet_id(sheet_id)
     resolved_gid = get_sheet_gid(gid)
     out_console = console or Console()
 
-    parsed = await fetch_unreleased_tracks(
-        resolved_sheet_id, resolved_gid, allowed_lengths=categories
-    )
+    norm_tab = tab.strip().lower()
+    if norm_tab not in {"unreleased", "released", "all"}:
+        raise ValueError("tab must be one of: unreleased, released, all")
+
+    parse_parts: list[SheetParseResult] = []
+    if norm_tab in {"unreleased", "all"}:
+        parse_parts.append(
+            await fetch_unreleased_tracks(
+                resolved_sheet_id, resolved_gid, allowed_lengths=categories
+            )
+        )
+    if norm_tab in {"released", "all"}:
+        rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
+        parse_parts.append(
+            await fetch_released_tracks(
+                resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
+            )
+        )
+    parsed = _merge_parse_results(parse_parts)
+
     db = FingerprintDB(resolved_db)
     try:
         existing = db.get_existing_statuses()
@@ -153,11 +201,15 @@ async def sync_sheet(
                 try:
                     with progress:
                         p_task = progress.add_task(
-                            "Indexing Unreleased tracks", total=len(tasks)
+                            f"Indexing ({norm_tab}) tracks", total=len(tasks)
                         )
                         for fut in asyncio.as_completed(tasks):
                             entry, src_used, dur_sec, landmarks, err = await fut
-                            if err is None and src_used is not None and landmarks is not None:
+                            if (
+                                err is None
+                                and src_used is not None
+                                and landmarks is not None
+                            ):
                                 added = db.upsert_indexed_track(
                                     entry, src_used, dur_sec, landmarks
                                 )
@@ -179,6 +231,9 @@ async def sync_sheet(
         db.set_sync_meta("sheet_gid", resolved_gid)
         db.set_sync_meta("excluded_non_yeat", str(len(parsed.excluded_non_yeat)))
         db.set_sync_meta("skipped_no_link", str(len(parsed.skipped_no_link)))
+
+        if rebuild_index and (newly_indexed > 0 or not db.stats()["fast_index_ready"]):
+            db.build_fast_index()
     finally:
         db.close()
 

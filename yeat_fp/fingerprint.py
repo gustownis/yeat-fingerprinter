@@ -106,6 +106,22 @@ def generate_landmarks(peaks: np.ndarray) -> list[tuple[int, int]]:
     return landmarks
 
 
+def generate_landmarks_pitch_shifted(
+    peaks: np.ndarray, semitones: float
+) -> list[tuple[int, int]]:
+    """Undo a pure pitch shift (same tempo) by scaling peak frequency bins."""
+    if len(peaks) < 2 or abs(semitones) < 1e-3:
+        return generate_landmarks(peaks)
+    scale = 2.0 ** (-semitones / 12.0)
+    shifted_freqs = np.rint(peaks[:, 1].astype(np.float64) * scale).astype(np.int32)
+    mask = (shifted_freqs >= FREQ_MIN_BIN) & (shifted_freqs < FREQ_MAX_BIN)
+    if np.count_nonzero(mask) < 2:
+        return []
+    shifted = np.column_stack((peaks[mask, 0], shifted_freqs[mask]))
+    order = np.lexsort((shifted[:, 1], shifted[:, 0]))
+    return generate_landmarks(shifted[order])
+
+
 def fingerprint_pcm(pcm: np.ndarray) -> list[tuple[int, int]]:
     """Extract constellation peaks from mono 11,025 Hz PCM and build landmarks."""
     return generate_landmarks(extract_peaks(pcm))

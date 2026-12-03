@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import lzma
 import math
+import shutil
 import sqlite3
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from .config import (
     DEFAULT_SHEET_GID,
@@ -19,16 +24,23 @@ from .config import (
     SAMPLE_RATE,
     SQLITE_MMAP_BYTES,
 )
+from .fast_index import FastMmapIndex, build_mmap_index_from_conn
 from .sheet import TrackEntry
 
 
-def build_sheet_row_url(sheet_id: str, sheet_gid: str, sheet_row: int) -> str:
+def build_sheet_row_url(
+    sheet_id: str,
+    sheet_gid: str,
+    sheet_row: int,
+    sheet_tab: str = "Unreleased",
+) -> str:
     """Build a direct Google Sheets link jumping to the track's Name cell."""
     if sheet_row <= 0:
         return ""
+    col = "C" if sheet_tab.lower() == "released" else "B"
     return (
         f"https://docs.google.com/spreadsheets/d/{sheet_id}"
-        f"/edit?gid={sheet_gid}#gid={sheet_gid}&range=B{sheet_row}"
+        f"/edit?gid={sheet_gid}#gid={sheet_gid}&range={col}{sheet_row}"
     )
 
 
@@ -62,6 +74,7 @@ class MatchResult:
     link_count: int = 1
     matched_links: int = 1
     all_urls: list[str] = field(default_factory=list)
+    sheet_tab: str = "Unreleased"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize match details to a plain dictionary."""
@@ -72,6 +85,7 @@ class MatchResult:
             "link_index": self.link_index,
             "link_count": self.link_count,
             "matched_links": self.matched_links,
+            "sheet_tab": self.sheet_tab,
             "sheet_row": self.sheet_row,
             "name": self.name,
             "era": self.era,
@@ -103,6 +117,8 @@ class FingerprintDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._fast_index: FastMmapIndex | None = None
+        self._fast_index_checked: bool = False
         self._configure_pragmas()
         self._init_schema()
 
@@ -141,6 +157,8 @@ class FingerprintDB:
                 group_key TEXT,
                 link_index INTEGER DEFAULT 1,
                 link_count INTEGER DEFAULT 1,
+                sheet_tab TEXT DEFAULT 'Unreleased',
+                sheet_gid TEXT,
                 download_source TEXT,
                 duration_sec REAL,
                 fingerprint_count INTEGER DEFAULT 0,
@@ -161,7 +179,7 @@ class FingerprintDB:
             );
             """
         )
-        # Non-destructive migration for pre-grouping databases
+        # Non-destructive migration for pre-grouping / single-tab databases
         existing_cols = {
             r["name"]
             for r in self.conn.execute("PRAGMA table_info(tracks)").fetchall()
@@ -176,9 +194,24 @@ class FingerprintDB:
             self.conn.execute(
                 "ALTER TABLE tracks ADD COLUMN link_count INTEGER DEFAULT 1"
             )
+        if "sheet_tab" not in existing_cols:
+            self.conn.execute(
+                "ALTER TABLE tracks ADD COLUMN sheet_tab TEXT DEFAULT 'Unreleased'"
+            )
+        if "sheet_gid" not in existing_cols:
+            self.conn.execute("ALTER TABLE tracks ADD COLUMN sheet_gid TEXT")
         self.conn.execute(
             "UPDATE tracks SET group_key = source_key "
             "WHERE group_key IS NULL OR group_key = ''"
+        )
+        self.conn.execute(
+            "UPDATE tracks SET sheet_tab = 'Unreleased' "
+            "WHERE sheet_tab IS NULL OR sheet_tab = ''"
+        )
+        self.conn.execute(
+            "UPDATE tracks SET sheet_gid = ? "
+            "WHERE sheet_gid IS NULL OR sheet_gid = ''",
+            (DEFAULT_SHEET_GID,),
         )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tracks_group_key ON tracks(group_key)"
@@ -189,7 +222,27 @@ class FingerprintDB:
         )
         self.conn.commit()
 
+    def _get_fast_index(self) -> FastMmapIndex | None:
+        if not self._fast_index_checked:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
+            ).fetchone()
+            expected = int(row["total_fp"]) if row else 0
+            self._fast_index = FastMmapIndex.load_if_fresh(self.db_path, expected)
+            self._fast_index_checked = True
+        return self._fast_index
+
+    def build_fast_index(self) -> dict[str, Any]:
+        """Build or rebuild the memory-mapped NumPy sidecar index."""
+        self.conn.commit()
+        meta = build_mmap_index_from_conn(self.conn, self.db_path)
+        self._fast_index = None
+        self._fast_index_checked = False
+        self._get_fast_index()
+        return meta
+
     def close(self) -> None:
+        self._fast_index = None
         self.conn.close()
 
     def __enter__(self) -> FingerprintDB:
@@ -221,6 +274,10 @@ class FingerprintDB:
         now = datetime.now(timezone.utc).isoformat()
         all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
         group_key = entry.group_key or entry.source_key
+        sheet_tab = entry.sheet_tab or "Unreleased"
+        sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
+        self._fast_index = None
+        self._fast_index_checked = False
         with self.conn:
             existing = self.conn.execute(
                 "SELECT id FROM tracks WHERE source_key = ?", (entry.source_key,)
@@ -234,9 +291,9 @@ class FingerprintDB:
                         track_length, file_date, first_preview, leak_date,
                         og_file_leak_date, track_type, available_length, quality,
                         primary_url, all_urls_json, group_key, link_index, link_count,
-                        download_source, duration_sec,
+                        sheet_tab, sheet_gid, download_source, duration_sec,
                         fingerprint_count, status, error_message, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'indexed', NULL, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'indexed', NULL, ?)
                     """,
                     (
                         entry.source_key,
@@ -258,6 +315,8 @@ class FingerprintDB:
                         group_key,
                         entry.link_index,
                         entry.link_count,
+                        sheet_tab,
+                        sheet_gid,
                         download_source,
                         duration_sec,
                         0,
@@ -281,7 +340,7 @@ class FingerprintDB:
                         track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
                         og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
                         primary_url = ?, all_urls_json = ?, group_key = ?, link_index = ?,
-                        link_count = ?, download_source = ?,
+                        link_count = ?, sheet_tab = ?, sheet_gid = ?, download_source = ?,
                         duration_sec = ?, status = 'indexed', error_message = NULL, indexed_at = ?
                     WHERE id = ?
                     """,
@@ -304,6 +363,8 @@ class FingerprintDB:
                         group_key,
                         entry.link_index,
                         entry.link_count,
+                        sheet_tab,
+                        sheet_gid,
                         download_source,
                         duration_sec,
                         now,
@@ -332,6 +393,8 @@ class FingerprintDB:
         """Refresh sheet metadata on an already-indexed track without touching hashes."""
         all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
         group_key = entry.group_key or entry.source_key
+        sheet_tab = entry.sheet_tab or "Unreleased"
+        sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
         with self.conn:
             self.conn.execute(
                 """
@@ -340,7 +403,7 @@ class FingerprintDB:
                     track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
                     og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
                     primary_url = ?, all_urls_json = ?, group_key = ?, link_index = ?,
-                    link_count = ?
+                    link_count = ?, sheet_tab = ?, sheet_gid = ?
                 WHERE source_key = ?
                 """,
                 (
@@ -362,6 +425,8 @@ class FingerprintDB:
                     group_key,
                     entry.link_index,
                     entry.link_count,
+                    sheet_tab,
+                    sheet_gid,
                     entry.source_key,
                 ),
             )
@@ -371,6 +436,8 @@ class FingerprintDB:
         now = datetime.now(timezone.utc).isoformat()
         all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
         group_key = entry.group_key or entry.source_key
+        sheet_tab = entry.sheet_tab or "Unreleased"
+        sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
         with self.conn:
             self.conn.execute(
                 """
@@ -379,8 +446,8 @@ class FingerprintDB:
                     track_length, file_date, first_preview, leak_date,
                     og_file_leak_date, track_type, available_length, quality,
                     primary_url, all_urls_json, group_key, link_index, link_count,
-                    status, error_message, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, ?)
+                    sheet_tab, sheet_gid, status, error_message, indexed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, ?)
                 ON CONFLICT(source_key) DO UPDATE SET
                     sheet_row = excluded.sheet_row,
                     era = excluded.era,
@@ -392,6 +459,8 @@ class FingerprintDB:
                     group_key = excluded.group_key,
                     link_index = excluded.link_index,
                     link_count = excluded.link_count,
+                    sheet_tab = excluded.sheet_tab,
+                    sheet_gid = excluded.sheet_gid,
                     status = CASE WHEN tracks.status = 'indexed' THEN 'indexed' ELSE 'failed' END,
                     error_message = CASE WHEN tracks.status = 'indexed' THEN tracks.error_message ELSE excluded.error_message END,
                     indexed_at = excluded.indexed_at
@@ -416,6 +485,8 @@ class FingerprintDB:
                     group_key,
                     entry.link_index,
                     entry.link_count,
+                    sheet_tab,
+                    sheet_gid,
                     error_message[:500],
                     now,
                 ),
@@ -437,24 +508,28 @@ class FingerprintDB:
                 hash_to_qtimes[h].append(qt)
 
         unique_hashes = list(hash_to_qtimes.keys())
-        offsets: dict[int, Counter[int]] = defaultdict(Counter)
-        batch_size = 900
+        fast_idx = self._get_fast_index()
+        if fast_idx is not None:
+            offsets = fast_idx.query_offsets(list(seen_pairs))
+        else:
+            offsets = defaultdict(Counter)
+            batch_size = 900
 
-        for start in range(0, len(unique_hashes), batch_size):
-            chunk = unique_hashes[start : start + batch_size]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = self.conn.execute(
-                f"SELECT hash, track_t FROM fingerprints WHERE hash IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            for row in rows:
-                h = row[0]
-                track_t = row[1]
-                track_id = track_t >> 16
-                db_t = track_t & 0xFFFF
-                track_offsets = offsets[track_id]
-                for qt in hash_to_qtimes[h]:
-                    track_offsets[db_t - qt] += 1
+            for start in range(0, len(unique_hashes), batch_size):
+                chunk = unique_hashes[start : start + batch_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    f"SELECT hash, track_t FROM fingerprints WHERE hash IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    h = row[0]
+                    track_t = row[1]
+                    track_id = track_t >> 16
+                    db_t = track_t & 0xFFFF
+                    track_offsets = offsets[track_id]
+                    for qt in hash_to_qtimes[h]:
+                        track_offsets[db_t - qt] += 1
 
         if not offsets:
             return []
@@ -522,13 +597,13 @@ class FingerprintDB:
             effective_hits = max(0.0, aligned_hits - noise_floor)
             effective_ratio = min(1.0, effective_hits / float(q))
             if effective_hits <= 0.0:
-                pct = min(5.0, (aligned_hits / noise_floor) * 3.0)
+                pct = min(4.0, (aligned_hits / noise_floor) * 2.5)
             elif exact_hits / float(q) >= 0.90:
                 pct = 100.0
             else:
                 density = 1.0 - math.exp(-effective_ratio / 0.05)
                 volume = 1.0 - math.exp(-effective_hits / 15.0)
-                pct = min(99.9, max(5.0, 100.0 * density * volume))
+                pct = min(99.9, max(0.5, 100.0 * density * volume))
             return round(pct, 1)
 
         top1_hits = grouped_reps[0][0]
@@ -577,7 +652,11 @@ class FingerprintDB:
                 confidence = "low"
 
             sheet_row = int(meta["sheet_row"] or 0)
-            sheet_url = build_sheet_row_url(sheet_id, sheet_gid, sheet_row)
+            row_tab = (meta["sheet_tab"] if "sheet_tab" in meta.keys() else None) or "Unreleased"
+            row_gid = (meta["sheet_gid"] if "sheet_gid" in meta.keys() else None) or sheet_gid
+            sheet_url = build_sheet_row_url(
+                sheet_id, row_gid, sheet_row, sheet_tab=row_tab
+            )
             match_time_sec = max(0.0, float(best_dt) * HOP_LENGTH / SAMPLE_RATE)
             try:
                 parsed_urls = json.loads(meta["all_urls_json"] or "[]")
@@ -615,6 +694,7 @@ class FingerprintDB:
                     link_count=link_count,
                     matched_links=matched_links,
                     all_urls=parsed_urls if isinstance(parsed_urls, list) else [],
+                    sheet_tab=row_tab,
                 )
             )
         return results
@@ -662,6 +742,12 @@ class FingerprintDB:
             (r["download_source"] or "unknown"): int(r["cnt"]) for r in src_rows
         }
 
+        tab_rows = self.conn.execute(
+            "SELECT COALESCE(NULLIF(sheet_tab, ''), 'Unreleased') AS tab, COUNT(*) AS cnt "
+            "FROM tracks WHERE status = 'indexed' GROUP BY tab"
+        ).fetchall()
+        by_sheet_tab = {r["tab"]: int(r["cnt"]) for r in tab_rows}
+
         meta_rows = self.conn.execute("SELECT key, value FROM sync_meta").fetchall()
         meta = {r["key"]: r["value"] for r in meta_rows}
 
@@ -671,6 +757,7 @@ class FingerprintDB:
             if p.exists():
                 size_bytes += p.stat().st_size
 
+        fast_idx = self._get_fast_index()
         return {
             "db_path": str(self.db_path),
             "db_size_mb": round(size_bytes / (1024 * 1024), 2),
@@ -678,8 +765,95 @@ class FingerprintDB:
             "indexed_tracks": by_status.get("indexed", 0),
             "failed_tracks": by_status.get("failed", 0),
             "total_fingerprints": total_fingerprints,
+            "fast_index_ready": fast_idx is not None,
+            "by_sheet_tab": by_sheet_tab,
             "by_available_length": by_available_length,
             "by_quality": by_quality,
             "by_download_source": by_download_source,
             "sync_meta": meta,
         }
+
+    def export_snapshot(self, out_path: Path | str) -> dict[str, Any]:
+        """Export a vacuumed SQLite snapshot (compressed .db.xz or raw .db)."""
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_raw = tempfile.mkstemp(prefix="yeatfp_snap_", suffix=".db")
+        import os
+
+        os.close(fd)
+        tmp_db = Path(tmp_raw)
+        tmp_db.unlink(missing_ok=True)
+        try:
+            self.conn.commit()
+            escaped = str(tmp_db).replace("'", "''")
+            self.conn.execute(f"VACUUM INTO '{escaped}'")
+            if out.suffix.lower() == ".xz":
+                with tmp_db.open("rb") as src, lzma.open(
+                    out, "wb", preset=6
+                ) as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+            else:
+                shutil.copy2(tmp_db, out)
+            return {
+                "out_path": str(out),
+                "size_mb": round(out.stat().st_size / (1024 * 1024), 2),
+            }
+        finally:
+            tmp_db.unlink(missing_ok=True)
+
+
+def import_snapshot(
+    source: str | Path, dest_db_path: Path | str
+) -> dict[str, Any]:
+    """Import a .db or .db.xz snapshot (local path or URL) and build mmap index."""
+    dest = Path(dest_db_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    src_str = str(source)
+    downloaded_tmp: Path | None = None
+    try:
+        if src_str.lower().startswith(("http://", "https://")):
+            suffix = ".db.xz" if ".xz" in src_str.lower() else ".db"
+            fd, raw = tempfile.mkstemp(prefix="yeatfp_imp_", suffix=suffix)
+            import os
+
+            os.close(fd)
+            downloaded_tmp = Path(raw)
+            with httpx.Client(follow_redirects=True, timeout=120.0) as client:
+                with client.stream("GET", src_str) as resp:
+                    resp.raise_for_status()
+                    with downloaded_tmp.open("wb") as f:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+            src_path = downloaded_tmp
+        else:
+            src_path = Path(source)
+            if not src_path.is_file():
+                raise FileNotFoundError(f"Snapshot not found: {src_path}")
+
+        tmp_dest = dest.with_suffix(".import.tmp")
+        if src_path.suffix.lower() == ".xz" or src_str.lower().endswith(".xz"):
+            with lzma.open(src_path, "rb") as src, tmp_dest.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+        else:
+            shutil.copy2(src_path, tmp_dest)
+
+        for suf in ("-wal", "-shm"):
+            Path(f"{dest}{suf}").unlink(missing_ok=True)
+        tmp_dest.replace(dest)
+
+        with FingerprintDB(dest) as db:
+            idx_meta = db.build_fast_index()
+            st = db.stats()
+        return {
+            "db_path": str(dest),
+            "db_size_mb": st["db_size_mb"],
+            "unique_songs": st["unique_songs"],
+            "indexed_tracks": st["indexed_tracks"],
+            "total_fingerprints": st["total_fingerprints"],
+            "fast_index_size_mb": idx_meta["size_mb"],
+        }
+    finally:
+        if downloaded_tmp is not None:
+            downloaded_tmp.unlink(missing_ok=True)

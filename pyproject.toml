@@ -17,6 +17,13 @@ dependencies = [
     "discord.py>=2.3",
 ]
 
+[project.optional-dependencies]
+server = [
+    "fastapi>=0.100",
+    "uvicorn>=0.23",
+    "python-multipart>=0.0.6",
+]
+
 [project.scripts]
 yeat-fp = "yeat_fp.cli:app"
 

@@ -1,7 +1,12 @@
-"""Yeat unreleased audio fingerprinting package."""
+"""Yeat unreleased & released audio fingerprinting package."""
 
-from .api import IdentifyResponse, YeatFingerprinter
-from .db import FingerprintDB, MatchResult
+from .api import (
+    IdentifyResponse,
+    TimelineResponse,
+    TimelineSegment,
+    YeatFingerprinter,
+)
+from .db import FingerprintDB, MatchResult, import_snapshot
 from .sync import SyncSummary, sync_sheet
 
 __all__ = [
@@ -9,6 +14,9 @@ __all__ = [
     "IdentifyResponse",
     "MatchResult",
     "SyncSummary",
+    "TimelineResponse",
+    "TimelineSegment",
     "YeatFingerprinter",
+    "import_snapshot",
     "sync_sheet",
 ]
