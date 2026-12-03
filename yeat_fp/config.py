@@ -1,0 +1,88 @@
+"""Configuration constants and lightweight .env loader for yeat_fp."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+DEFAULT_SHEET_ID = "1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI"
+DEFAULT_SHEET_GID = "1241081326"
+ALLOWED_AVAILABLE_LENGTH = frozenset({"Full", "OG File", "Edited"})
+
+DEFAULT_DB_PATH = Path("data/fingerprints.db")
+
+# Fingerprinting DSP constants (Shazam-style constellation landmarks)
+DSP_VERSION = 1
+SAMPLE_RATE = 11025
+N_FFT = 1024
+HOP_LENGTH = 512
+FREQ_MIN_BIN = 7   # ~75 Hz
+FREQ_MAX_BIN = 466  # ~5,007 Hz (exclusive)
+FREQ_BANDS = (
+    (7, 19),
+    (19, 38),
+    (38, 75),
+    (75, 149),
+    (149, 298),
+    (298, 466),
+)
+PEAK_NEIGHBORHOOD = (9, 11)  # (freq_bins, time_frames)
+PEAK_PERCENTILE = 75.0
+PEAK_MIN_MAG = 0.15
+
+DT_MIN = 2
+DT_MAX = 80
+FAN_OUT = 5
+MAX_DF = 180
+
+DEFAULT_CONCURRENCY = 6
+MAX_QUERY_SECONDS = 45.0
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB for query/Discord uploads
+MAX_INDEX_DOWNLOAD_BYTES = 150 * 1024 * 1024  # 150 MB for WAV masters during indexing
+
+
+def load_env(env_path: Path | None = None) -> None:
+    """Load key=value pairs from a .env file without overriding existing env vars."""
+    candidates = [env_path] if env_path is not None else [
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parent.parent / ".env",
+    ]
+    seen: set[Path] = set()
+    for path in candidates:
+        if path is None:
+            continue
+        resolved = path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        for raw_line in resolved.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+def get_db_path(override: Path | str | None = None) -> Path:
+    """Resolve database path from explicit argument, environment, or default."""
+    load_env()
+    if override is not None:
+        return Path(override)
+    return Path(os.environ.get("YEAT_FP_DB") or DEFAULT_DB_PATH)
+
+
+def get_sheet_id(override: str | None = None) -> str:
+    """Resolve Google Sheet ID from explicit argument, environment, or default."""
+    load_env()
+    return override or os.environ.get("YEAT_FP_SHEET_ID") or DEFAULT_SHEET_ID
+
+
+def get_sheet_gid(override: str | None = None) -> str:
+    """Resolve Google Sheet tab GID from explicit argument, environment, or default."""
+    load_env()
+    return override or os.environ.get("YEAT_FP_SHEET_GID") or DEFAULT_SHEET_GID

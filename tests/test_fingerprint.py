@@ -1,0 +1,112 @@
+"""Unit tests for constellation fingerprinting and SQLite DB matching."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from yeat_fp.config import SAMPLE_RATE
+from yeat_fp.db import FingerprintDB
+from yeat_fp.fingerprint import extract_peaks, fingerprint_pcm, generate_landmarks
+from yeat_fp.sheet import TrackEntry
+
+
+def _make_song(seed: int, duration_sec: float = 20.0) -> np.ndarray:
+    """Synthesize a time-varying harmonic + percussive test signal."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(duration_sec * SAMPLE_RATE), dtype=np.float32) / SAMPLE_RATE
+    sig = rng.normal(0.0, 0.01, size=len(t)).astype(np.float32)
+    step = int(0.25 * SAMPLE_RATE)
+    for start in range(0, len(t), step):
+        end = min(len(t), start + step)
+        seg_t = t[start:end] - t[start]
+        env = np.exp(-3.0 * seg_t).astype(np.float32)
+        freqs = rng.uniform(180.0, 4000.0, size=5)
+        for f in freqs:
+            sig[start:end] += 0.22 * env * np.sin(2.0 * np.pi * f * seg_t)
+    return sig.astype(np.float32)
+
+
+def _dummy_entry(idx: int, name: str) -> TrackEntry:
+    fid = f"{idx:032x}"
+    return TrackEntry(
+        source_key=f"pillows:{fid}",
+        sheet_row=idx + 1,
+        era="2093",
+        name=name,
+        full_name_cell=name,
+        notes="Test note",
+        track_length="0:20",
+        file_date="",
+        first_preview="",
+        leak_date="Jan 1, 2025",
+        og_file_leak_date="N/A",
+        track_type="Throwaway",
+        available_length="OG File",
+        quality="CD Quality",
+        primary_url=f"https://pillows.su/f/{fid}",
+        all_urls=[f"https://pillows.su/f/{fid}"],
+    )
+
+
+class TestFingerprintAndDB(unittest.TestCase):
+    def test_peaks_and_landmark_bit_packing(self) -> None:
+        pcm = _make_song(seed=1, duration_sec=10.0)
+        peaks = extract_peaks(pcm)
+        self.assertGreater(len(peaks), 50)
+        landmarks = generate_landmarks(peaks)
+        self.assertGreater(len(landmarks), 100)
+        for h, t1 in landmarks:
+            self.assertGreaterEqual(h, 0)
+            self.assertLess(h, 1 << 25)
+            self.assertGreaterEqual(t1, 0)
+
+    def test_db_roundtrip_offset_alignment_and_noise_rejection(self) -> None:
+        song_a = _make_song(seed=101, duration_sec=24.0)
+        song_b = _make_song(seed=202, duration_sec=24.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+            with FingerprintDB(db_path) as db:
+                db.upsert_indexed_track(
+                    _dummy_entry(1, "Song Alpha"),
+                    "pillows_get",
+                    24.0,
+                    fingerprint_pcm(song_a),
+                )
+                db.upsert_indexed_track(
+                    _dummy_entry(2, "Song Beta"),
+                    "pillows_get",
+                    24.0,
+                    fingerprint_pcm(song_b),
+                )
+
+                # Slice 8.0s .. 14.0s from Song B and add moderate noise
+                s0 = int(8.0 * SAMPLE_RATE)
+                s1 = int(14.0 * SAMPLE_RATE)
+                rng = np.random.default_rng(999)
+                noisy_clip = song_b[s0:s1] + rng.normal(0.0, 0.025, size=s1 - s0).astype(
+                    np.float32
+                )
+
+                matches = db.identify(fingerprint_pcm(noisy_clip), top_k=3)
+                self.assertTrue(matches)
+                top = matches[0]
+                self.assertEqual(top.name, "Song Beta")
+                self.assertTrue(top.is_confident)
+                self.assertAlmostEqual(top.match_time_sec, 8.0, delta=0.5)
+
+                # Pure random noise should not produce a confident match
+                pure_noise = rng.normal(0.0, 0.25, size=int(6.0 * SAMPLE_RATE)).astype(
+                    np.float32
+                )
+                noise_matches = db.identify(fingerprint_pcm(pure_noise), top_k=3)
+                if noise_matches:
+                    self.assertFalse(noise_matches[0].is_confident)
+
+
+if __name__ == "__main__":
+    unittest.main()

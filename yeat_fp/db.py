@@ -1,0 +1,512 @@
+"""SQLite storage (WITHOUT ROWID B-tree) and fast offset-histogram matching."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .config import DSP_VERSION, HOP_LENGTH, SAMPLE_RATE
+from .sheet import TrackEntry
+
+
+@dataclass(slots=True)
+class MatchResult:
+    """Single ranked song match returned by FingerprintDB.identify."""
+
+    track_id: int
+    source_key: str
+    name: str
+    era: str
+    available_length: str
+    quality: str
+    track_type: str
+    track_length: str
+    leak_date: str
+    og_file_leak_date: str
+    notes: str
+    primary_url: str
+    aligned_hits: int
+    exact_hits: int
+    total_hits: int
+    match_time_sec: float
+    confidence: str
+    is_confident: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize match details to a plain dictionary."""
+        return {
+            "track_id": self.track_id,
+            "source_key": self.source_key,
+            "name": self.name,
+            "era": self.era,
+            "available_length": self.available_length,
+            "quality": self.quality,
+            "track_type": self.track_type,
+            "track_length": self.track_length,
+            "leak_date": self.leak_date,
+            "og_file_leak_date": self.og_file_leak_date,
+            "notes": self.notes,
+            "primary_url": self.primary_url,
+            "aligned_hits": self.aligned_hits,
+            "exact_hits": self.exact_hits,
+            "total_hits": self.total_hits,
+            "match_time_sec": round(self.match_time_sec, 2),
+            "confidence": self.confidence,
+            "is_confident": self.is_confident,
+        }
+
+
+class FingerprintDB:
+    """SQLite fingerprint database supporting incremental sync and fast lookup."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._configure_pragmas()
+        self._init_schema()
+
+    def _configure_pragmas(self) -> None:
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA cache_size=-64000")
+        self.conn.execute("PRAGMA temp_store=MEMORY")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS tracks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_key TEXT UNIQUE NOT NULL,
+                sheet_row INTEGER,
+                era TEXT,
+                name TEXT NOT NULL,
+                full_name_cell TEXT,
+                notes TEXT,
+                track_length TEXT,
+                file_date TEXT,
+                first_preview TEXT,
+                leak_date TEXT,
+                og_file_leak_date TEXT,
+                track_type TEXT,
+                available_length TEXT,
+                quality TEXT,
+                primary_url TEXT,
+                all_urls_json TEXT,
+                download_source TEXT,
+                duration_sec REAL,
+                fingerprint_count INTEGER DEFAULT 0,
+                status TEXT NOT NULL,
+                error_message TEXT,
+                indexed_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS fingerprints (
+                hash INTEGER NOT NULL,
+                track_t INTEGER NOT NULL,
+                PRIMARY KEY (hash, track_t)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            """
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
+            ("dsp_version", str(DSP_VERSION)),
+        )
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> FingerprintDB:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def get_existing_statuses(self) -> dict[str, str]:
+        """Return mapping of source_key -> status for all rows in tracks."""
+        rows = self.conn.execute("SELECT source_key, status FROM tracks").fetchall()
+        return {r["source_key"]: r["status"] for r in rows}
+
+    def set_sync_meta(self, key: str, value: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+
+    def upsert_indexed_track(
+        self,
+        entry: TrackEntry,
+        download_source: str,
+        duration_sec: float,
+        landmarks: list[tuple[int, int]],
+    ) -> int:
+        """Atomically save track metadata and its deduplicated landmark rows."""
+        now = datetime.now(timezone.utc).isoformat()
+        all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
+        with self.conn:
+            existing = self.conn.execute(
+                "SELECT id FROM tracks WHERE source_key = ?", (entry.source_key,)
+            ).fetchone()
+
+            if existing is None:
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO tracks (
+                        source_key, sheet_row, era, name, full_name_cell, notes,
+                        track_length, file_date, first_preview, leak_date,
+                        og_file_leak_date, track_type, available_length, quality,
+                        primary_url, all_urls_json, download_source, duration_sec,
+                        fingerprint_count, status, error_message, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'indexed', NULL, ?)
+                    """,
+                    (
+                        entry.source_key,
+                        entry.sheet_row,
+                        entry.era,
+                        entry.name,
+                        entry.full_name_cell,
+                        entry.notes,
+                        entry.track_length,
+                        entry.file_date,
+                        entry.first_preview,
+                        entry.leak_date,
+                        entry.og_file_leak_date,
+                        entry.track_type,
+                        entry.available_length,
+                        entry.quality,
+                        entry.primary_url,
+                        all_urls_json,
+                        download_source,
+                        duration_sec,
+                        0,
+                        now,
+                    ),
+                )
+                track_id = int(cur.lastrowid)
+            else:
+                track_id = int(existing["id"])
+                # Remove old fingerprints for this track before re-inserting.
+                lo = track_id << 16
+                hi = ((track_id + 1) << 16) - 1
+                self.conn.execute(
+                    "DELETE FROM fingerprints WHERE track_t BETWEEN ? AND ?",
+                    (lo, hi),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE tracks SET
+                        sheet_row = ?, era = ?, name = ?, full_name_cell = ?, notes = ?,
+                        track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
+                        og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
+                        primary_url = ?, all_urls_json = ?, download_source = ?,
+                        duration_sec = ?, status = 'indexed', error_message = NULL, indexed_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        entry.sheet_row,
+                        entry.era,
+                        entry.name,
+                        entry.full_name_cell,
+                        entry.notes,
+                        entry.track_length,
+                        entry.file_date,
+                        entry.first_preview,
+                        entry.leak_date,
+                        entry.og_file_leak_date,
+                        entry.track_type,
+                        entry.available_length,
+                        entry.quality,
+                        entry.primary_url,
+                        all_urls_json,
+                        download_source,
+                        duration_sec,
+                        now,
+                        track_id,
+                    ),
+                )
+
+            packed_rows = list(
+                {
+                    (h, (track_id << 16) | (t & 0xFFFF))
+                    for h, t in landmarks
+                }
+            )
+            if packed_rows:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO fingerprints (hash, track_t) VALUES (?, ?)",
+                    packed_rows,
+                )
+            self.conn.execute(
+                "UPDATE tracks SET fingerprint_count = ? WHERE id = ?",
+                (len(packed_rows), track_id),
+            )
+        return len(packed_rows)
+
+    def upsert_track_metadata_only(self, entry: TrackEntry) -> None:
+        """Refresh sheet metadata on an already-indexed track without touching hashes."""
+        all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE tracks SET
+                    sheet_row = ?, era = ?, name = ?, full_name_cell = ?, notes = ?,
+                    track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
+                    og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
+                    primary_url = ?, all_urls_json = ?
+                WHERE source_key = ?
+                """,
+                (
+                    entry.sheet_row,
+                    entry.era,
+                    entry.name,
+                    entry.full_name_cell,
+                    entry.notes,
+                    entry.track_length,
+                    entry.file_date,
+                    entry.first_preview,
+                    entry.leak_date,
+                    entry.og_file_leak_date,
+                    entry.track_type,
+                    entry.available_length,
+                    entry.quality,
+                    entry.primary_url,
+                    all_urls_json,
+                    entry.source_key,
+                ),
+            )
+
+    def mark_track_failed(self, entry: TrackEntry, error_message: str) -> None:
+        """Record a failed track download/decode so sync can skip or retry it later."""
+        now = datetime.now(timezone.utc).isoformat()
+        all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO tracks (
+                    source_key, sheet_row, era, name, full_name_cell, notes,
+                    track_length, file_date, first_preview, leak_date,
+                    og_file_leak_date, track_type, available_length, quality,
+                    primary_url, all_urls_json, status, error_message, indexed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET
+                    sheet_row = excluded.sheet_row,
+                    era = excluded.era,
+                    name = excluded.name,
+                    full_name_cell = excluded.full_name_cell,
+                    notes = excluded.notes,
+                    primary_url = excluded.primary_url,
+                    all_urls_json = excluded.all_urls_json,
+                    status = CASE WHEN tracks.status = 'indexed' THEN 'indexed' ELSE 'failed' END,
+                    error_message = CASE WHEN tracks.status = 'indexed' THEN tracks.error_message ELSE excluded.error_message END,
+                    indexed_at = excluded.indexed_at
+                """,
+                (
+                    entry.source_key,
+                    entry.sheet_row,
+                    entry.era,
+                    entry.name,
+                    entry.full_name_cell,
+                    entry.notes,
+                    entry.track_length,
+                    entry.file_date,
+                    entry.first_preview,
+                    entry.leak_date,
+                    entry.og_file_leak_date,
+                    entry.track_type,
+                    entry.available_length,
+                    entry.quality,
+                    entry.primary_url,
+                    all_urls_json,
+                    error_message[:500],
+                    now,
+                ),
+            )
+
+    def identify(
+        self, query_landmarks: list[tuple[int, int]], top_k: int = 5
+    ) -> list[MatchResult]:
+        """Match query landmarks against the DB using ±1 frame smoothed delta-t voting."""
+        if not query_landmarks:
+            return []
+
+        hash_to_qtimes: dict[int, list[int]] = defaultdict(list)
+        seen_pairs: set[tuple[int, int]] = set()
+        for h, qt in query_landmarks:
+            pair = (h, qt)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                hash_to_qtimes[h].append(qt)
+
+        unique_hashes = list(hash_to_qtimes.keys())
+        offsets: dict[int, Counter[int]] = defaultdict(Counter)
+        batch_size = 900
+
+        for start in range(0, len(unique_hashes), batch_size):
+            chunk = unique_hashes[start : start + batch_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT hash, track_t FROM fingerprints WHERE hash IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                h = row[0]
+                track_t = row[1]
+                track_id = track_t >> 16
+                db_t = track_t & 0xFFFF
+                track_offsets = offsets[track_id]
+                for qt in hash_to_qtimes[h]:
+                    track_offsets[db_t - qt] += 1
+
+        if not offsets:
+            return []
+
+        scored: list[tuple[int, int, int, int, int]] = []
+        for track_id, counter in offsets.items():
+            best_dt = 0
+            best_smoothed = 0
+            best_exact = 0
+            for dt, exact in counter.items():
+                smoothed = exact + counter.get(dt - 1, 0) + counter.get(dt + 1, 0)
+                if smoothed > best_smoothed or (
+                    smoothed == best_smoothed and exact > best_exact
+                ):
+                    best_smoothed = smoothed
+                    best_exact = exact
+                    best_dt = dt
+            total_hits = sum(counter.values())
+            scored.append((best_smoothed, best_exact, total_hits, best_dt, track_id))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        top_scored = scored[:top_k]
+        if not top_scored:
+            return []
+
+        track_ids = [item[4] for item in top_scored]
+        placeholders = ",".join("?" for _ in track_ids)
+        meta_rows = self.conn.execute(
+            f"SELECT * FROM tracks WHERE id IN ({placeholders})", track_ids
+        ).fetchall()
+        meta_by_id = {int(r["id"]): r for r in meta_rows}
+
+        top1_hits = top_scored[0][0]
+        top2_hits = top_scored[1][0] if len(top_scored) > 1 else 0
+        ratio = top1_hits / max(top2_hits, 1)
+
+        results: list[MatchResult] = []
+        for idx, (aligned_hits, exact_hits, total_hits, best_dt, track_id) in enumerate(
+            top_scored
+        ):
+            meta = meta_by_id.get(track_id)
+            if meta is None:
+                continue
+
+            if idx == 0:
+                is_confident = (aligned_hits >= 18) or (
+                    aligned_hits >= 10 and ratio >= 1.8
+                )
+            else:
+                is_confident = aligned_hits >= 18
+
+            if aligned_hits >= 35 or (aligned_hits >= 18 and ratio >= 2.2):
+                confidence = "high"
+            elif is_confident:
+                confidence = "medium"
+            else:
+                confidence = "low"
+
+            match_time_sec = max(0.0, float(best_dt) * HOP_LENGTH / SAMPLE_RATE)
+            results.append(
+                MatchResult(
+                    track_id=track_id,
+                    source_key=meta["source_key"],
+                    name=meta["name"],
+                    era=meta["era"] or "",
+                    available_length=meta["available_length"] or "",
+                    quality=meta["quality"] or "",
+                    track_type=meta["track_type"] or "",
+                    track_length=meta["track_length"] or "",
+                    leak_date=meta["leak_date"] or "",
+                    og_file_leak_date=meta["og_file_leak_date"] or "",
+                    notes=meta["notes"] or "",
+                    primary_url=meta["primary_url"] or "",
+                    aligned_hits=aligned_hits,
+                    exact_hits=exact_hits,
+                    total_hits=total_hits,
+                    match_time_sec=match_time_sec,
+                    confidence=confidence,
+                    is_confident=is_confident,
+                )
+            )
+        return results
+
+    def list_failed_tracks(self, limit: int = 25) -> list[dict[str, str]]:
+        rows = self.conn.execute(
+            "SELECT source_key, name, primary_url, error_message FROM tracks "
+            "WHERE status = 'failed' ORDER BY sheet_row LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def stats(self) -> dict[str, Any]:
+        """Return database summary counts, size on disk, and metadata breakdowns."""
+        status_rows = self.conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM tracks GROUP BY status"
+        ).fetchall()
+        by_status = {r["status"]: int(r["cnt"]) for r in status_rows}
+
+        fp_row = self.conn.execute(
+            "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
+        ).fetchone()
+        total_fingerprints = int(fp_row["total_fp"]) if fp_row else 0
+
+        avail_rows = self.conn.execute(
+            "SELECT available_length, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY available_length"
+        ).fetchall()
+        by_available_length = {r["available_length"]: int(r["cnt"]) for r in avail_rows}
+
+        qual_rows = self.conn.execute(
+            "SELECT quality, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY quality"
+        ).fetchall()
+        by_quality = {r["quality"]: int(r["cnt"]) for r in qual_rows}
+
+        src_rows = self.conn.execute(
+            "SELECT download_source, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY download_source"
+        ).fetchall()
+        by_download_source = {
+            (r["download_source"] or "unknown"): int(r["cnt"]) for r in src_rows
+        }
+
+        meta_rows = self.conn.execute("SELECT key, value FROM sync_meta").fetchall()
+        meta = {r["key"]: r["value"] for r in meta_rows}
+
+        size_bytes = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.exists():
+                size_bytes += p.stat().st_size
+
+        return {
+            "db_path": str(self.db_path),
+            "db_size_mb": round(size_bytes / (1024 * 1024), 2),
+            "indexed_tracks": by_status.get("indexed", 0),
+            "failed_tracks": by_status.get("failed", 0),
+            "total_fingerprints": total_fingerprints,
+            "by_available_length": by_available_length,
+            "by_quality": by_quality,
+            "by_download_source": by_download_source,
+            "sync_meta": meta,
+        }

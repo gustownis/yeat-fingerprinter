@@ -1,0 +1,91 @@
+"""Dry-run tests for Discord bot command registration and embed formatting."""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+
+from yeat_fp.api import IdentifyResponse
+from yeat_fp.bot import YeatBot, build_identify_embed
+from yeat_fp.db import MatchResult
+
+
+def _sample_match(name: str = "Grind", hits: int = 42, confident: bool = True) -> MatchResult:
+    return MatchResult(
+        track_id=1,
+        source_key="pillows:" + ("a" * 32),
+        name=name,
+        era="530",
+        available_length="OG File",
+        quality="Lossless",
+        track_type="Throwaway",
+        track_length="2:20",
+        leak_date="Sep 9, 2024",
+        og_file_leak_date="Aug 12, 2025",
+        notes="X" * 600,
+        primary_url="https://pillows.su/f/" + ("a" * 32),
+        aligned_hits=hits,
+        exact_hits=hits - 4,
+        total_hits=hits + 10,
+        match_time_sec=65.2,
+        confidence="high" if confident else "low",
+        is_confident=confident,
+    )
+
+
+class TestDiscordBot(unittest.TestCase):
+    def test_build_identify_embed_confident_and_truncation(self) -> None:
+        m1 = _sample_match("Grind", hits=42, confident=True)
+        m2 = _sample_match("Grind [V2]", hits=18, confident=True)
+        resp = IdentifyResponse(
+            matched=True,
+            best=m1,
+            candidates=[m1, m2],
+            query_duration_sec=10.0,
+            query_landmarks=400,
+            elapsed_ms=12.4,
+        )
+        embed = build_identify_embed(resp)
+        self.assertEqual(embed.title, "Grind")
+        self.assertLessEqual(len(embed.title or ""), 256)
+        notes_field = next(f for f in embed.fields if f.name == "Notes")
+        self.assertLessEqual(len(notes_field.value), 300)
+        self.assertTrue(any(f.name == "Other Close Versions" for f in embed.fields))
+
+    def test_build_identify_embed_no_match(self) -> None:
+        weak = _sample_match("Weak Candidate", hits=4, confident=False)
+        resp = IdentifyResponse(
+            matched=False,
+            best=weak,
+            candidates=[weak],
+            query_duration_sec=8.0,
+            query_landmarks=250,
+            elapsed_ms=9.1,
+        )
+        embed = build_identify_embed(resp)
+        self.assertEqual(embed.title, "No Confident Match Found")
+        self.assertTrue(
+            any(f.name == "Closest Candidates (Low Confidence)" for f in embed.fields)
+        )
+
+    def test_bot_instantiation_registers_commands(self) -> None:
+        async def _check() -> list[str]:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = Path(tmpdir) / "bot_test.db"
+                bot = YeatBot(db_path=db_path)
+                try:
+                    return [cmd.name for cmd in bot.tree.get_commands()]
+                finally:
+                    bot.fp.close()
+
+        names = asyncio.run(_check())
+        self.assertIn("identify", names)
+        self.assertIn("stats", names)
+        self.assertIn("sync", names)
+        self.assertIn("Identify Song", names)
+
+
+if __name__ == "__main__":
+    unittest.main()
