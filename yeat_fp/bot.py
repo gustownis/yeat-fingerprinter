@@ -1,4 +1,4 @@
-"""Discord bot providing /identify, right-click Identify Song, /stats, and /sync."""
+"""Discord Cog and standalone bot for Yeat unreleased song identification."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from .api import IdentifyResponse, YeatFingerprinter
 from .config import MAX_DOWNLOAD_BYTES, MAX_QUERY_SECONDS, get_db_path, load_env
@@ -51,11 +51,11 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
         embed.add_field(
             name="Timestamp", value=_fmt_mmss(best.match_time_sec), inline=True
         )
-        embed.add_field(
-            name="Accuracy",
-            value=f"{_fmt_pct(best.accuracy_pct)} ({best.confidence.title()})",
-            inline=True,
-        )
+        acc_text = f"{_fmt_pct(best.accuracy_pct)} ({best.confidence.title()})"
+        if abs(response.speed_factor - 1.0) >= 0.01:
+            direction = "sped up" if response.speed_factor > 1.0 else "slowed"
+            acc_text += f", ~{response.speed_factor:.2f}x {direction}"
+        embed.add_field(name="Accuracy", value=acc_text, inline=True)
         embed.add_field(
             name="Availability",
             value=f"{best.available_length or '-'} · {best.quality or '-'}",
@@ -131,175 +131,232 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
     return embed
 
 
+class YeatIdentifyCog(commands.Cog):
+    """Drop-in discord.py Cog adding /identify, Identify Song, /stats, and /sync."""
+
+    def __init__(
+        self,
+        bot: commands.Bot,
+        db_path: Path | str | None = None,
+        auto_sync_hours: float | None = None,
+    ) -> None:
+        self.bot = bot
+        self.db_path = get_db_path(db_path)
+        self.fp = YeatFingerprinter(self.db_path)
+        self.auto_sync_hours = auto_sync_hours
+        self._ctx_menu = app_commands.ContextMenu(
+            name="Identify Song", callback=self._identify_message_ctx
+        )
+        self._auto_sync_loop: tasks.Loop | None = None
+        if auto_sync_hours is not None and auto_sync_hours > 0:
+            self._auto_sync_loop = tasks.loop(hours=auto_sync_hours)(
+                self._run_background_sync
+            )
+
+    async def cog_load(self) -> None:
+        self.bot.tree.add_command(self._ctx_menu)
+        if self._auto_sync_loop is not None and not self._auto_sync_loop.is_running():
+            self._auto_sync_loop.start()
+
+    async def cog_unload(self) -> None:
+        self.bot.tree.remove_command(
+            self._ctx_menu.name, type=discord.AppCommandType.message
+        )
+        if self._auto_sync_loop is not None and self._auto_sync_loop.is_running():
+            self._auto_sync_loop.cancel()
+        self.fp.close()
+
+    async def _run_background_sync(self) -> None:
+        await self.bot.wait_until_ready()
+        try:
+            await sync_sheet(db_path=self.db_path, show_progress=False)
+        except Exception:
+            pass
+
+    @app_commands.command(
+        name="identify",
+        description="Identify an unreleased Yeat song from an uploaded clip or URL.",
+    )
+    @app_commands.describe(
+        file="Audio or video clip to identify (up to 50 MB)",
+        url="Direct audio URL, pillows.su, imgur.gg, TikTok, X, YouTube, SoundCloud, etc.",
+    )
+    async def identify_cmd(
+        self,
+        interaction: discord.Interaction,
+        file: discord.Attachment | None = None,
+        url: str | None = None,
+    ) -> None:
+        if file is None and not url:
+            await interaction.response.send_message(
+                "Provide either an audio/video `file` attachment or a `url`.",
+                ephemeral=True,
+            )
+            return
+
+        if file is not None and file.size > MAX_DOWNLOAD_BYTES:
+            await interaction.response.send_message(
+                f"Attachment exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            if file is not None:
+                data = await file.read()
+                suffix = Path(file.filename).suffix or ".bin"
+                response = await asyncio.to_thread(
+                    self.fp.identify_bytes,
+                    data,
+                    suffix=suffix,
+                    max_seconds=MAX_QUERY_SECONDS,
+                )
+            else:
+                assert url is not None
+                response = await self.fp.identify_url(
+                    url.strip(), max_seconds=MAX_QUERY_SECONDS
+                )
+            await interaction.followup.send(embed=build_identify_embed(response))
+        except Exception as exc:
+            await interaction.followup.send(
+                f"Failed to identify audio: `{exc}`", ephemeral=True
+            )
+
+    @app_commands.command(
+        name="stats",
+        description="Show indexed track counts and fingerprint database size.",
+    )
+    async def stats_cmd(self, interaction: discord.Interaction) -> None:
+        data = self.fp.stats()
+        embed = discord.Embed(
+            title="Yeat Unreleased Fingerprinter Stats",
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="Indexed Tracks", value=str(data["indexed_tracks"]), inline=True
+        )
+        embed.add_field(
+            name="Total Landmarks",
+            value=f"{data['total_fingerprints']:,}",
+            inline=True,
+        )
+        embed.add_field(
+            name="DB Size", value=f"{data['db_size_mb']} MB", inline=True
+        )
+        embed.add_field(
+            name="Failed Tracks", value=str(data["failed_tracks"]), inline=True
+        )
+        embed.add_field(
+            name="Last Sync",
+            value=data["sync_meta"].get("last_sync_at", "Never"),
+            inline=False,
+        )
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(
+        name="sync",
+        description="Incrementally sync new Unreleased sheet tracks (Admin only).",
+    )
+    @app_commands.default_permissions(administrator=True)
+    async def sync_cmd(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        try:
+            summary = await sync_sheet(db_path=self.db_path, show_progress=False)
+            await interaction.followup.send(
+                f"Sync complete: **{summary.newly_indexed}** newly indexed, "
+                f"**{summary.already_indexed}** already cached, "
+                f"**{summary.failed}** failed.",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            await interaction.followup.send(
+                f"Sync failed: `{exc}`", ephemeral=True
+            )
+
+    async def _identify_message_ctx(
+        self, interaction: discord.Interaction, message: discord.Message
+    ) -> None:
+        attachment = next(
+            (
+                a
+                for a in message.attachments
+                if (a.content_type or "").startswith(("audio/", "video/"))
+                or Path(a.filename).suffix.lower()
+                in {
+                    ".mp3",
+                    ".wav",
+                    ".ogg",
+                    ".opus",
+                    ".m4a",
+                    ".flac",
+                    ".mp4",
+                    ".mov",
+                    ".webm",
+                }
+            ),
+            None,
+        )
+        url_match = _URL_RE.search(message.content or "")
+
+        if attachment is None and url_match is None:
+            await interaction.response.send_message(
+                "No audio/video attachment or URL found on that message.",
+                ephemeral=True,
+            )
+            return
+
+        if attachment is not None and attachment.size > MAX_DOWNLOAD_BYTES:
+            await interaction.response.send_message(
+                f"Attachment exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            if attachment is not None:
+                data = await attachment.read()
+                suffix = Path(attachment.filename).suffix or ".bin"
+                response = await asyncio.to_thread(
+                    self.fp.identify_bytes,
+                    data,
+                    suffix=suffix,
+                    max_seconds=MAX_QUERY_SECONDS,
+                )
+            else:
+                assert url_match is not None
+                response = await self.fp.identify_url(
+                    url_match.group(0), max_seconds=MAX_QUERY_SECONDS
+                )
+            await interaction.followup.send(embed=build_identify_embed(response))
+        except Exception as exc:
+            await interaction.followup.send(
+                f"Failed to identify audio: `{exc}`", ephemeral=True
+            )
+
+
 class YeatBot(commands.Bot):
-    """Discord bot exposing Yeat unreleased song identification commands."""
+    """Standalone Discord bot wrapping YeatIdentifyCog."""
 
     def __init__(
         self,
         db_path: Path | str | None = None,
         guild_id: int | None = None,
+        auto_sync_hours: float | None = None,
     ) -> None:
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
         self.db_path = get_db_path(db_path)
         self.guild_id = guild_id
-        self.fp = YeatFingerprinter(self.db_path)
-        self._register_commands()
-
-    def _register_commands(self) -> None:
-        @self.tree.command(
-            name="identify",
-            description="Identify an unreleased Yeat song from an uploaded clip or URL.",
-        )
-        @app_commands.describe(
-            file="Audio or video clip to identify (up to 50 MB)",
-            url="Direct audio URL, pillows.su link, or imgur.gg link",
-        )
-        async def identify_cmd(
-            interaction: discord.Interaction,
-            file: discord.Attachment | None = None,
-            url: str | None = None,
-        ) -> None:
-            if file is None and not url:
-                await interaction.response.send_message(
-                    "Provide either an audio/video `file` attachment or a `url`.",
-                    ephemeral=True,
-                )
-                return
-
-            if file is not None and file.size > MAX_DOWNLOAD_BYTES:
-                await interaction.response.send_message(
-                    f"Attachment exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
-                    ephemeral=True,
-                )
-                return
-
-            await interaction.response.defer(thinking=True)
-            try:
-                if file is not None:
-                    data = await file.read()
-                    suffix = Path(file.filename).suffix or ".bin"
-                    response = await asyncio.to_thread(
-                        self.fp.identify_bytes,
-                        data,
-                        suffix=suffix,
-                        max_seconds=MAX_QUERY_SECONDS,
-                    )
-                else:
-                    assert url is not None
-                    response = await self.fp.identify_url(
-                        url.strip(), max_seconds=MAX_QUERY_SECONDS
-                    )
-                await interaction.followup.send(embed=build_identify_embed(response))
-            except Exception as exc:
-                await interaction.followup.send(
-                    f"Failed to identify audio: `{exc}`", ephemeral=True
-                )
-
-        @self.tree.command(
-            name="stats",
-            description="Show indexed track counts and fingerprint database size.",
-        )
-        async def stats_cmd(interaction: discord.Interaction) -> None:
-            data = self.fp.stats()
-            embed = discord.Embed(
-                title="Yeat Unreleased Fingerprinter Stats",
-                color=discord.Color.blurple(),
-            )
-            embed.add_field(
-                name="Indexed Tracks", value=str(data["indexed_tracks"]), inline=True
-            )
-            embed.add_field(
-                name="Total Landmarks",
-                value=f"{data['total_fingerprints']:,}",
-                inline=True,
-            )
-            embed.add_field(
-                name="DB Size", value=f"{data['db_size_mb']} MB", inline=True
-            )
-            embed.add_field(
-                name="Failed Tracks", value=str(data["failed_tracks"]), inline=True
-            )
-            embed.add_field(
-                name="Last Sync",
-                value=data["sync_meta"].get("last_sync_at", "Never"),
-                inline=False,
-            )
-            await interaction.response.send_message(embed=embed)
-
-        @self.tree.command(
-            name="sync",
-            description="Incrementally sync new Unreleased sheet tracks (Admin only).",
-        )
-        @app_commands.default_permissions(administrator=True)
-        async def sync_cmd(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(thinking=True, ephemeral=True)
-            try:
-                summary = await sync_sheet(db_path=self.db_path, show_progress=False)
-                await interaction.followup.send(
-                    f"Sync complete: **{summary.newly_indexed}** newly indexed, "
-                    f"**{summary.already_indexed}** already cached, "
-                    f"**{summary.failed}** failed.",
-                    ephemeral=True,
-                )
-            except Exception as exc:
-                await interaction.followup.send(
-                    f"Sync failed: `{exc}`", ephemeral=True
-                )
-
-        @self.tree.context_menu(name="Identify Song")
-        async def identify_message_ctx(
-            interaction: discord.Interaction, message: discord.Message
-        ) -> None:
-            attachment = next(
-                (
-                    a
-                    for a in message.attachments
-                    if (a.content_type or "").startswith(("audio/", "video/"))
-                    or Path(a.filename).suffix.lower()
-                    in {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".mp4", ".mov", ".webm"}
-                ),
-                None,
-            )
-            url_match = _URL_RE.search(message.content or "")
-
-            if attachment is None and url_match is None:
-                await interaction.response.send_message(
-                    "No audio/video attachment or URL found on that message.",
-                    ephemeral=True,
-                )
-                return
-
-            if attachment is not None and attachment.size > MAX_DOWNLOAD_BYTES:
-                await interaction.response.send_message(
-                    f"Attachment exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
-                    ephemeral=True,
-                )
-                return
-
-            await interaction.response.defer(thinking=True)
-            try:
-                if attachment is not None:
-                    data = await attachment.read()
-                    suffix = Path(attachment.filename).suffix or ".bin"
-                    response = await asyncio.to_thread(
-                        self.fp.identify_bytes,
-                        data,
-                        suffix=suffix,
-                        max_seconds=MAX_QUERY_SECONDS,
-                    )
-                else:
-                    assert url_match is not None
-                    response = await self.fp.identify_url(
-                        url_match.group(0), max_seconds=MAX_QUERY_SECONDS
-                    )
-                await interaction.followup.send(embed=build_identify_embed(response))
-            except Exception as exc:
-                await interaction.followup.send(
-                    f"Failed to identify audio: `{exc}`", ephemeral=True
-                )
+        self.auto_sync_hours = auto_sync_hours
 
     async def setup_hook(self) -> None:
+        await self.add_cog(
+            YeatIdentifyCog(
+                self, db_path=self.db_path, auto_sync_hours=self.auto_sync_hours
+            )
+        )
         if self.guild_id is not None:
             guild = discord.Object(id=self.guild_id)
             self.tree.copy_global_to(guild=guild)
@@ -307,13 +364,11 @@ class YeatBot(commands.Bot):
         else:
             await self.tree.sync()
 
-    async def close(self) -> None:
-        self.fp.close()
-        await super().close()
-
 
 def run_bot(
-    db_path: Path | str | None = None, guild_id: int | None = None
+    db_path: Path | str | None = None,
+    guild_id: int | None = None,
+    auto_sync_hours: float | None = None,
 ) -> None:
     """Load token from environment/.env and launch the Discord bot."""
     load_env()
@@ -323,6 +378,10 @@ def run_bot(
             "DISCORD_BOT_TOKEN is not set. Add it to .env or environment variables."
         )
     env_guild = os.environ.get("DISCORD_GUILD_ID", "").strip()
-    resolved_guild = guild_id if guild_id is not None else (int(env_guild) if env_guild else None)
-    bot = YeatBot(db_path=db_path, guild_id=resolved_guild)
+    resolved_guild = (
+        guild_id if guild_id is not None else (int(env_guild) if env_guild else None)
+    )
+    bot = YeatBot(
+        db_path=db_path, guild_id=resolved_guild, auto_sync_hours=auto_sync_hours
+    )
     bot.run(token)

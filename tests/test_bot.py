@@ -7,8 +7,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import discord
+from discord.ext import commands
+
 from yeat_fp.api import IdentifyResponse
-from yeat_fp.bot import YeatBot, build_identify_embed
+from yeat_fp.bot import YeatIdentifyCog, build_identify_embed
 from yeat_fp.db import MatchResult
 
 
@@ -54,12 +57,14 @@ class TestDiscordBot(unittest.TestCase):
             query_duration_sec=10.0,
             query_landmarks=400,
             elapsed_ms=12.4,
+            speed_factor=1.15,
         )
         embed = build_identify_embed(resp)
         self.assertEqual(embed.title, "Grind")
         self.assertLessEqual(len(embed.title or ""), 256)
         acc_field = next(f for f in embed.fields if f.name == "Accuracy")
         self.assertIn("%", acc_field.value)
+        self.assertIn("1.15x sped up", acc_field.value)
         self.assertNotIn("hits", acc_field.value)
         links_field = next(f for f in embed.fields if f.name == "Links")
         self.assertIn("&range=B4", links_field.value)
@@ -83,15 +88,18 @@ class TestDiscordBot(unittest.TestCase):
             any(f.name == "Closest Candidates (Low Confidence)" for f in embed.fields)
         )
 
-    def test_bot_instantiation_registers_commands(self) -> None:
+    def test_cog_dropin_registers_commands(self) -> None:
         async def _check() -> list[str]:
             with tempfile.TemporaryDirectory() as tmpdir:
                 db_path = Path(tmpdir) / "bot_test.db"
-                bot = YeatBot(db_path=db_path)
+                bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+                cog = YeatIdentifyCog(bot, db_path=db_path)
+                await bot.add_cog(cog)
                 try:
                     return [cmd.name for cmd in bot.tree.get_commands()]
                 finally:
-                    bot.fp.close()
+                    await bot.remove_cog(cog.qualified_name)
+                    await bot.close()
 
         names = asyncio.run(_check())
         self.assertIn("identify", names)

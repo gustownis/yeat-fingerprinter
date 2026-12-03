@@ -36,9 +36,28 @@ FAN_OUT = 5
 MAX_DF = 180
 
 DEFAULT_CONCURRENCY = 6
-MAX_QUERY_SECONDS = 45.0
+MAX_QUERY_SECONDS = 90.0
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB for query/Discord uploads
 MAX_INDEX_DOWNLOAD_BYTES = 150 * 1024 * 1024  # 150 MB for WAV masters during indexing
+SQLITE_MMAP_BYTES = 536870912  # 512 MB mmap cache for fast fingerprint lookups
+SPEED_SEARCH_GRID = (
+    1.10,
+    1.15,
+    1.20,
+    0.90,
+    0.85,
+    1.05,
+    0.95,
+    1.12,
+    1.08,
+    1.18,
+    0.88,
+    0.92,
+    1.24,
+    0.82,
+    1.03,
+    0.97,
+)
 
 
 def load_env(env_path: Path | None = None) -> None:

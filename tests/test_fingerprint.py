@@ -8,9 +8,15 @@ from pathlib import Path
 
 import numpy as np
 
+from yeat_fp.api import YeatFingerprinter
 from yeat_fp.config import SAMPLE_RATE
 from yeat_fp.db import FingerprintDB
-from yeat_fp.fingerprint import extract_peaks, fingerprint_pcm, generate_landmarks
+from yeat_fp.fingerprint import (
+    extract_peaks,
+    fingerprint_pcm,
+    generate_landmarks,
+    resample_for_speed,
+)
 from yeat_fp.sheet import TrackEntry
 
 
@@ -109,6 +115,65 @@ class TestFingerprintAndDB(unittest.TestCase):
                 if noise_matches:
                     self.assertFalse(noise_matches[0].is_confident)
                     self.assertLess(noise_matches[0].accuracy_pct, 15.0)
+
+    def test_sped_up_slowed_and_talking_intro(self) -> None:
+        song_a = _make_song(seed=101, duration_sec=24.0)
+        song_b = _make_song(seed=202, duration_sec=24.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test_adv.db"
+            with YeatFingerprinter(db_path) as fp:
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(1, "Song Alpha"),
+                    "pillows_get",
+                    24.0,
+                    fingerprint_pcm(song_a),
+                )
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(2, "Song Beta"),
+                    "pillows_get",
+                    24.0,
+                    fingerprint_pcm(song_b),
+                )
+
+                excerpt = song_b[int(4.0 * SAMPLE_RATE) : int(16.0 * SAMPLE_RATE)]
+
+                # 1.15x sped up (time compressed by 1/1.15 -> undo by 1.15)
+                sped_up = resample_for_speed(excerpt, 1.0 / 1.15)
+                res_fast = fp._identify_pcm(
+                    sped_up, len(sped_up) / SAMPLE_RATE, top_k=3, speed_search=True
+                )
+                self.assertTrue(res_fast.matched)
+                self.assertIsNotNone(res_fast.best)
+                assert res_fast.best is not None
+                self.assertEqual(res_fast.best.name, "Song Beta")
+                self.assertAlmostEqual(res_fast.speed_factor, 1.15, delta=0.03)
+
+                # 0.85x slowed
+                slowed = resample_for_speed(excerpt, 1.0 / 0.85)
+                res_slow = fp._identify_pcm(
+                    slowed, len(slowed) / SAMPLE_RATE, top_k=3, speed_search=True
+                )
+                self.assertTrue(res_slow.matched)
+                assert res_slow.best is not None
+                self.assertEqual(res_slow.best.name, "Song Beta")
+                self.assertAlmostEqual(res_slow.speed_factor, 0.85, delta=0.03)
+
+                # 25s quiet/noise talking intro before 12s excerpt
+                rng = np.random.default_rng(77)
+                intro = rng.normal(0.0, 0.02, size=int(25.0 * SAMPLE_RATE)).astype(
+                    np.float32
+                )
+                with_intro = np.concatenate([intro, excerpt])
+                res_intro = fp._identify_pcm(
+                    with_intro,
+                    len(with_intro) / SAMPLE_RATE,
+                    top_k=3,
+                    speed_search=False,
+                )
+                self.assertTrue(res_intro.matched)
+                assert res_intro.best is not None
+                self.assertEqual(res_intro.best.name, "Song Beta")
 
 
 if __name__ == "__main__":

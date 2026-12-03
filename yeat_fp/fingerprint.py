@@ -109,3 +109,32 @@ def generate_landmarks(peaks: np.ndarray) -> list[tuple[int, int]]:
 def fingerprint_pcm(pcm: np.ndarray) -> list[tuple[int, int]]:
     """Extract constellation peaks from mono 11,025 Hz PCM and build landmarks."""
     return generate_landmarks(extract_peaks(pcm))
+
+
+def resample_for_speed(pcm: np.ndarray, speed: float) -> np.ndarray:
+    """Undo playback speed change (tempo + pitch) by linear interpolation."""
+    if abs(speed - 1.0) < 1e-4 or pcm.size < 2:
+        return pcm
+    target_len = max(2, int(round(pcm.size * speed)))
+    x_old = np.arange(pcm.size, dtype=np.float64)
+    x_new = np.linspace(0.0, float(pcm.size - 1), num=target_len, dtype=np.float64)
+    return np.interp(x_new, x_old, pcm).astype(np.float32)
+
+
+def pick_highest_energy_window(
+    pcm: np.ndarray, window_sec: float = 12.0
+) -> tuple[np.ndarray, float]:
+    """Return the highest-RMS window (slice, start_sec) up to window_sec long."""
+    win_samples = int(round(window_sec * SAMPLE_RATE))
+    if pcm.size <= win_samples:
+        return pcm, 0.0
+    step_samples = SAMPLE_RATE  # 1-second stride
+    best_start = 0
+    best_energy = -1.0
+    for start in range(0, pcm.size - win_samples + 1, step_samples):
+        seg = pcm[start : start + win_samples]
+        energy = float(np.dot(seg, seg))
+        if energy > best_energy:
+            best_energy = energy
+            best_start = start
+    return pcm[best_start : best_start + win_samples], best_start / float(SAMPLE_RATE)

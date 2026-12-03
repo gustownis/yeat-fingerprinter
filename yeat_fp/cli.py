@@ -35,6 +35,13 @@ def _fmt_pct(pct: float) -> str:
     return f"{pct:.1f}%"
 
 
+def _fmt_speed(speed: float) -> str:
+    if abs(speed - 1.0) < 0.01:
+        return ""
+    direction = "sped up" if speed > 1.0 else "slowed"
+    return f", ~{speed:.2f}x {direction}"
+
+
 def _is_url(value: str) -> bool:
     low = value.lower()
     return low.startswith("http://") or low.startswith("https://")
@@ -121,6 +128,11 @@ def identify(
         min=1.0,
         help="Max seconds of query clip to analyze.",
     ),
+    speed_search: bool = typer.Option(
+        True,
+        "--speed-search/--no-speed-search",
+        help="Fallback search across sped-up/slowed speeds (0.82x-1.24x) if normal speed fails.",
+    ),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Identify an audio/video snippet against the indexed fingerprint database."""
@@ -132,14 +144,24 @@ def identify(
     with YeatFingerprinter(resolved_db) as fp:
         if _is_url(source):
             resp = asyncio.run(
-                fp.identify_url(source, top_k=top, max_seconds=max_seconds)
+                fp.identify_url(
+                    source,
+                    top_k=top,
+                    max_seconds=max_seconds,
+                    speed_search=speed_search,
+                )
             )
         else:
             p = Path(source)
             if not p.is_file():
                 console.print(f"[red]File not found:[/red] {p}")
                 raise typer.Exit(code=1)
-            resp = fp.identify_file(p, top_k=top, max_seconds=max_seconds)
+            resp = fp.identify_file(
+                p,
+                top_k=top,
+                max_seconds=max_seconds,
+                speed_search=speed_search,
+            )
 
     if json_out:
         typer.echo(json.dumps(resp.to_dict(), indent=2, ensure_ascii=False))
@@ -151,17 +173,18 @@ def identify(
 
     best = resp.best
     if resp.matched and best is not None:
+        speed_note = _fmt_speed(resp.speed_factor)
         console.print(
             f"[bold green]MATCH:[/bold green] {best.name} "
             f"([cyan]{best.era or 'Unknown Era'}[/cyan]) "
             f"@ [bold]{_fmt_mmss(best.match_time_sec)}[/bold] "
             f"([bold]{_fmt_pct(best.accuracy_pct)}[/bold] match, "
-            f"{best.confidence} confidence, {resp.elapsed_ms:.1f} ms)"
+            f"{best.confidence} confidence{speed_note}, {resp.elapsed_ms:.1f} ms)"
         )
         if best.primary_url:
-            console.print(f"  Audio: {best.primary_url}", overflow="ignore", no_wrap=True)
+            console.print(f"  Audio: {best.primary_url}", soft_wrap=True)
         if best.sheet_url:
-            console.print(f"  Sheet: {best.sheet_url}", overflow="ignore", no_wrap=True)
+            console.print(f"  Sheet: {best.sheet_url}", soft_wrap=True)
     else:
         console.print(
             f"[yellow]No confident match[/yellow] (query {resp.query_duration_sec:.1f}s, "
@@ -236,8 +259,14 @@ def bot(
     guild_id: Optional[int] = typer.Option(
         None, "--guild-id", help="Optional Discord guild ID for instant command sync."
     ),
+    auto_sync_hours: Optional[float] = typer.Option(
+        None,
+        "--auto-sync-hours",
+        min=0.5,
+        help="Optional interval in hours to automatically sync new leaks from the sheet.",
+    ),
 ) -> None:
     """Start the Discord bot (/identify, Identify Song context menu, /stats, /sync)."""
     from .bot import run_bot
 
-    run_bot(db_path=db, guild_id=guild_id)
+    run_bot(db_path=db, guild_id=guild_id, auto_sync_hours=auto_sync_hours)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -26,6 +27,19 @@ BROWSER_HEADERS = {
 }
 
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+_SOCIAL_HOSTS = (
+    "tiktok.com",
+    "x.com",
+    "twitter.com",
+    "youtube.com",
+    "youtu.be",
+    "instagram.com",
+    "soundcloud.com",
+    "reddit.com",
+    "redd.it",
+    "streamable.com",
+    "twitch.tv",
+)
 
 
 class DownloadError(RuntimeError):
@@ -320,6 +334,41 @@ def decode_bytes_to_pcm(
         tmp_path.unlink(missing_ok=True)
 
 
+def _download_with_ytdlp(url: str, max_seconds: float | None) -> tuple[np.ndarray, float]:
+    """Use yt-dlp to download audio from social media URLs and decode via FFmpeg."""
+    ytdlp = shutil.which("yt-dlp")
+    if not ytdlp:
+        raise DownloadError(
+            "Install yt-dlp on PATH to identify social media links directly."
+        )
+    with tempfile.TemporaryDirectory(prefix="yeatfp_ytdlp_") as tmpdir:
+        out_tmpl = str(Path(tmpdir) / "media.%(ext)s")
+        cmd = [
+            ytdlp,
+            "--no-playlist",
+            "--no-warnings",
+            "-q",
+            "-f",
+            "bestaudio/best",
+            "--max-filesize",
+            "50M",
+            "-o",
+            out_tmpl,
+            url,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
+        files = [p for p in Path(tmpdir).iterdir() if p.is_file() and not p.name.endswith(".part")]
+        if proc.returncode != 0 or not files:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise DownloadError(f"yt-dlp failed for {url}: {err or f'exit {proc.returncode}'}")
+        return decode_audio_to_pcm(files[0], max_seconds=max_seconds)
+
+
+def _is_social_url(url: str) -> bool:
+    host = urlparse(url).netloc.lower()
+    return any(host == dom or host.endswith(f".{dom}") for dom in _SOCIAL_HOSTS)
+
+
 async def download_url_to_pcm(
     url: str,
     *,
@@ -327,7 +376,7 @@ async def download_url_to_pcm(
     max_bytes: int = MAX_DOWNLOAD_BYTES,
     timeout: float = 30.0,
 ) -> tuple[np.ndarray, float]:
-    """Download an audio/video URL (including pillows.su / imgur.gg) and decode to PCM."""
+    """Download an audio/video URL (pillows.su, imgur.gg, direct, or social via yt-dlp)."""
     async with httpx.AsyncClient(
         follow_redirects=True, timeout=timeout, http2=False
     ) as client:
@@ -368,7 +417,18 @@ async def download_url_to_pcm(
                 headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
                 max_bytes=max_bytes,
             )
-        else:
+            try:
+                return await asyncio.to_thread(
+                    decode_audio_to_pcm, path, max_seconds
+                )
+            finally:
+                if is_temp:
+                    path.unlink(missing_ok=True)
+
+        if _is_social_url(url):
+            return await asyncio.to_thread(_download_with_ytdlp, url, max_seconds)
+
+        try:
             path, is_temp = await _stream_to_file(
                 client,
                 url,
@@ -376,11 +436,14 @@ async def download_url_to_pcm(
                 headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
                 max_bytes=max_bytes,
             )
-
-        try:
-            return await asyncio.to_thread(
-                decode_audio_to_pcm, path, max_seconds
-            )
-        finally:
-            if is_temp:
-                path.unlink(missing_ok=True)
+            try:
+                return await asyncio.to_thread(
+                    decode_audio_to_pcm, path, max_seconds
+                )
+            finally:
+                if is_temp:
+                    path.unlink(missing_ok=True)
+        except Exception:
+            if shutil.which("yt-dlp"):
+                return await asyncio.to_thread(_download_with_ytdlp, url, max_seconds)
+            raise

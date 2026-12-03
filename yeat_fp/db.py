@@ -17,6 +17,7 @@ from .config import (
     DSP_VERSION,
     HOP_LENGTH,
     SAMPLE_RATE,
+    SQLITE_MMAP_BYTES,
 )
 from .sheet import TrackEntry
 
@@ -101,6 +102,10 @@ class FingerprintDB:
         self.conn.execute("PRAGMA cache_size=-64000")
         self.conn.execute("PRAGMA temp_store=MEMORY")
         self.conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            self.conn.execute(f"PRAGMA mmap_size={SQLITE_MMAP_BYTES}")
+        except sqlite3.Error:
+            pass
 
     def _init_schema(self) -> None:
         self.conn.executescript(
@@ -462,6 +467,21 @@ class FingerprintDB:
 
             accuracy_pct = _calc_accuracy_pct(aligned_hits, exact_hits)
             effective_hits = max(0.0, aligned_hits - noise_floor)
+            if idx == 0 and effective_hits >= 15.0 and ratio >= 3.0:
+                sep_boost = (1.0 - math.exp(-effective_hits / 30.0)) * (
+                    1.0 - math.exp(-(ratio - 1.5) / 4.0)
+                )
+                accuracy_pct = round(
+                    max(
+                        accuracy_pct,
+                        min(
+                            98.5,
+                            accuracy_pct + (98.5 - accuracy_pct) * 0.65 * sep_boost,
+                        ),
+                    ),
+                    1,
+                )
+
             if idx == 0:
                 is_confident = (accuracy_pct >= 35.0) or (
                     effective_hits >= 10.0 and ratio >= 1.8 and aligned_hits >= 10
