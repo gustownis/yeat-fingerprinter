@@ -31,8 +31,10 @@ from .fingerprint import fingerprint_pcm
 from .sheet import (
     SheetParseResult,
     TrackEntry,
+    fetch_all_released_yeat_rows,
     fetch_released_tracks,
     fetch_unreleased_tracks,
+    match_export_to_released,
 )
 
 
@@ -130,19 +132,75 @@ async def sync_sheet(
         raise ValueError("tab must be one of: unreleased, released, all")
 
     parse_parts: list[SheetParseResult] = []
+    unrel_parsed: SheetParseResult | None = None
     if norm_tab in {"unreleased", "all"}:
-        parse_parts.append(
-            await fetch_unreleased_tracks(
-                resolved_sheet_id, resolved_gid, allowed_lengths=categories
-            )
+        unrel_parsed = await fetch_unreleased_tracks(
+            resolved_sheet_id,
+            resolved_gid,
+            allowed_lengths=categories,
+            exclude_released_exports=True,
         )
+        parse_parts.append(unrel_parsed)
     if norm_tab in {"released", "all"}:
         rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
-        parse_parts.append(
-            await fetch_released_tracks(
-                resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
-            )
+        rel_parsed = await fetch_released_tracks(
+            resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
         )
+        # Upgrade Released ytdlp/missing rows with full pillows.su OG exports from Unreleased
+        if unrel_parsed is None:
+            unrel_parsed = await fetch_unreleased_tracks(
+                resolved_sheet_id, resolved_gid, exclude_released_exports=True
+            )
+        if unrel_parsed.released_exports:
+            all_rel_rows = await fetch_all_released_yeat_rows(
+                resolved_sheet_id, rel_gid
+            )
+            best_export_by_row: dict[int, TrackEntry] = {}
+            for exp in unrel_parsed.released_exports:
+                m = match_export_to_released(
+                    exp.full_name_cell or exp.name, exp.notes, exp.era, all_rel_rows
+                )
+                if m is not None and m.sheet_row not in best_export_by_row:
+                    best_export_by_row[m.sheet_row] = TrackEntry(
+                        source_key=exp.source_key,
+                        sheet_row=m.sheet_row,
+                        era=m.era,
+                        name=m.name,
+                        full_name_cell=m.full_name_cell,
+                        notes=m.notes,
+                        track_length=m.track_length,
+                        file_date=m.file_date,
+                        first_preview="",
+                        leak_date=m.leak_date,
+                        og_file_leak_date="N/A",
+                        track_type=m.track_type,
+                        available_length="Released",
+                        quality=m.quality,
+                        primary_url=exp.primary_url,
+                        sheet_tab="Released",
+                        sheet_gid=rel_gid,
+                        group_key=f"song:released:row:{m.sheet_row}",
+                        link_index=1,
+                        link_count=1,
+                        fallback_urls=list(exp.fallback_urls),
+                        all_urls=list(dict.fromkeys([*exp.all_urls, *m.all_urls])),
+                    )
+            upgraded_entries: list[TrackEntry] = []
+            seen_rel_rows: set[int] = set()
+            for e in rel_parsed.entries:
+                if e.source_key.startswith("ytdlp:") and e.sheet_row in best_export_by_row:
+                    if e.sheet_row not in seen_rel_rows:
+                        upgraded_entries.append(best_export_by_row[e.sheet_row])
+                        seen_rel_rows.add(e.sheet_row)
+                else:
+                    upgraded_entries.append(e)
+                    seen_rel_rows.add(e.sheet_row)
+            for row_num, exp_entry in best_export_by_row.items():
+                if row_num not in seen_rel_rows:
+                    upgraded_entries.append(exp_entry)
+                    seen_rel_rows.add(row_num)
+            rel_parsed.entries = upgraded_entries
+        parse_parts.append(rel_parsed)
     parsed = _merge_parse_results(parse_parts)
 
     db = FingerprintDB(resolved_db)

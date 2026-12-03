@@ -333,6 +333,46 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(matches[1].sheet_tab, "Unreleased")
                 self.assertEqual(matches[1].track_type, "OG")
 
+    def test_promote_released_og_files_replaces_30s_preview(self) -> None:
+        full_song = _make_song(seed=404, duration_sec=120.0)
+        preview_30s = full_song[: int(29.5 * SAMPLE_RATE)]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "promo.db") as db:
+                e_rel = _dummy_entry(1, "Off Tha Lot")
+                e_rel.source_key = "ytdlp:offthalot"
+                e_rel.group_key = "song:ytdlp:offthalot"
+                e_rel.sheet_tab = "Released"
+                e_rel.sheet_gid = "1617341558"
+                e_rel.sheet_row = 340
+                e_rel.track_type = "Mixtape Track"
+                e_rel.era = "4L"
+                e_rel.primary_url = "https://soundcloud.com/lilyeat/off-tha-lot"
+                db.upsert_indexed_track(e_rel, "ytdlp", 29.5, fingerprint_pcm(preview_30s))
+
+                e_unrel = _dummy_entry(2, "Right side [V1]")
+                e_unrel.full_name_cell = "Right side [V1]\n(Off Tha Lot)"
+                e_unrel.notes = 'Pre-mp3cut.net export of track 8 on 4L, "Off Tha Lot."'
+                e_unrel.sheet_tab = "Unreleased"
+                e_unrel.sheet_row = 1075
+                e_unrel.track_type = "OG"
+                e_unrel.era = "4L"
+                db.upsert_indexed_track(e_unrel, "pillows_get", 120.0, fingerprint_pcm(full_song))
+
+                res = db.promote_released_og_files([e_rel])
+                self.assertEqual(res["promoted"], 1)
+                self.assertEqual(res["replaced_previews"], 1)
+                self.assertEqual(db.stats()["indexed_tracks"], 1)
+
+                # Query at 1:30 (90s) -> previously impossible on 29.5s preview, now matches Released!
+                q_late = full_song[int(90.0 * SAMPLE_RATE) : int(102.0 * SAMPLE_RATE)]
+                matches = db.identify(fingerprint_pcm(q_late), top_k=5)
+                self.assertEqual(len(matches), 1)
+                self.assertEqual(matches[0].name, "Off Tha Lot")
+                self.assertEqual(matches[0].sheet_tab, "Released")
+                self.assertEqual(matches[0].sheet_row, 340)
+                self.assertTrue(matches[0].is_confident)
+
 
 if __name__ == "__main__":
     unittest.main()

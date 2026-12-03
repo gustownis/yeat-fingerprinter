@@ -9,6 +9,9 @@ import unittest
 from yeat_fp.sheet import (
     format_display_name,
     has_yeat_vocals,
+    is_released_file_export,
+    match_export_to_released,
+    parse_all_released_yeat_rows,
     parse_released_csv,
     parse_unreleased_csv,
 )
@@ -101,7 +104,7 @@ class TestSheetFilter(unittest.TestCase):
                 # pillows.su + imgur.gg mirror + Tagged
                 ["4L", "✨ Simple", "note", "2:30", "", "", "", "", "Throwaway", "Tagged", "CD Quality", f"https://pillows.su/f/{pid6}\nhttps://imgur.gg/f/Fqc1YCE"],
                 # imgur.gg only
-                ["ADL [V2]", "The Bell [V5]", "note", "2:45", "", "", "", "", "OG File", "OG File", "Lossless", "https://imgur.gg/f/gVkEGaC"],
+                ["ADL [V2]", "The Bell [V5]", "note", "2:45", "", "", "", "", "Throwaway", "OG File", "Lossless", "https://imgur.gg/f/gVkEGaC"],
                 # Link Needed -> skipped_no_link
                 ["Trendi", "???", "note", "", "", "", "", "", "OG File", "OG File", "CD Quality", "Link Needed"],
             ]
@@ -167,6 +170,59 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual(res.entries[0].source_key, f"pillows:{pid}")
         self.assertTrue(res.entries[1].source_key.startswith("ytdlp:"))
         self.assertEqual(res.entries[1].primary_url, "https://soundcloud.com/lilyeat/miami")
+
+    def test_released_export_detection_and_matching(self) -> None:
+        self.assertTrue(is_released_file_export("OG File", "anything"))
+        self.assertTrue(
+            is_released_file_export(
+                "OG",
+                'Pre-mp3cut.net export of track 8 on 4L, "Off Tha Lot," originally titled "Right side."',
+            )
+        )
+        self.assertTrue(
+            is_released_file_export(
+                "Master", "RIch Keller master for track 11 on Lyfë, \"Holy 1.\""
+            )
+        )
+        self.assertFalse(
+            is_released_file_export(
+                "OG",
+                'Original version of "2 Rich" with an alternate verse.',
+            )
+        )
+        self.assertFalse(is_released_file_export("Demo", "OG file for something"))
+
+        # Test Unreleased CSV excludes OG File / Pre-mp3cut into released_exports
+        pid_og = "7" * 32
+        pid_demo = "8" * 32
+        unrel_csv = _make_csv(
+            [
+                ["4L", "Right side [V1]\n(Off Tha Lot)", 'Pre-mp3cut.net export of track 8 on 4L, "Off Tha Lot."', "2:03", "", "", "", "", "OG", "OG File", "CD Quality", f"https://pillows.su/f/{pid_og}"],
+                ["4L", "Some Demo", "Original unreleased demo.", "2:10", "", "", "", "", "Demo", "OG File", "CD Quality", f"https://pillows.su/f/{pid_demo}"],
+            ]
+        )
+        parsed = parse_unreleased_csv(unrel_csv)
+        self.assertEqual(len(parsed.entries), 1)
+        self.assertEqual(parsed.entries[0].name, "Some Demo")
+        self.assertEqual(len(parsed.released_exports), 1)
+        self.assertEqual(parsed.released_exports[0].name, "Right side [V1]")
+
+        # Test match_export_to_released
+        rel_buf = io.StringIO()
+        w = csv.writer(rel_buf)
+        w.writerow(["Rec. Era", "Rel. Era", "Name", "Notes", "Track Length", "Date", "Type", "Streaming", "Link(s)"])
+        w.writerow(["4L", "4L", "Off Tha Lot\n(Right side)", "note", "2:03", "2021", "Mixtape Track", "Yes", "https://soundcloud.com/lilyeat/off-tha-lot"])
+        rel_rows = parse_all_released_yeat_rows(rel_buf.getvalue())
+        m = match_export_to_released(
+            parsed.released_exports[0].full_name_cell,
+            parsed.released_exports[0].notes,
+            parsed.released_exports[0].era,
+            rel_rows,
+        )
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(m.name, "Off Tha Lot")
+        self.assertEqual(m.sheet_row, 2)
 
 
 if __name__ == "__main__":

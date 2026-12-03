@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -30,6 +31,14 @@ _YEAT_FEAT_RE = re.compile(
 )
 _UNTITLED_RE = re.compile(r"^(?:[^\w?]*\?\?\?|.*-\s*\?\?\?)")
 _CREDIT_PAREN_RE = re.compile(r"^\((?:prod\.?|feat\.?|ft\.?|with\b)", re.IGNORECASE)
+_EXPORT_NOTE_RE = re.compile(
+    r"(?:og file for|pre-mp3cut\.net export of|master file for|rich keller master for|"
+    r"final [^\n.]{0,35}master(?: file)? for|master for track \d|og file for track \d)",
+    re.IGNORECASE,
+)
+_VER_BRACKET_RE = re.compile(r"\[v\d+\]", re.IGNORECASE)
+_ANY_CREDIT_RE = re.compile(r"\((?:prod\.?|feat\.?|ft\.?|with\b)[^)]*\)", re.IGNORECASE)
+_QUOTED_NOTE_RE = re.compile(r'["“]([^"”]{2,60})["”]')
 
 
 @dataclass(slots=True)
@@ -79,6 +88,7 @@ class SheetParseResult:
     excluded_non_yeat: list[SkippedRow]
     skipped_no_link: list[SkippedRow]
     total_matching_length: int
+    released_exports: list[TrackEntry] = field(default_factory=list)
 
 
 def extract_pillows_id(url: str) -> str | None:
@@ -91,6 +101,91 @@ def extract_imgur_code(url: str) -> str | None:
     """Extract the short code from an imgur.gg file page URL."""
     m = _IMGUR_RE.search(url)
     return m.group(1) if m else None
+
+
+def is_released_file_export(track_type: str, notes: str) -> bool:
+    """Return True when an Unreleased row is just an OG file / final master of a release."""
+    tt = (track_type or "").strip().lower()
+    if tt == "og file":
+        return True
+    if tt in {"master", "og"} and _EXPORT_NOTE_RE.search(notes or ""):
+        return True
+    return False
+
+
+def _clean_title_for_match(text: str) -> str:
+    s = unicodedata.normalize("NFKD", text)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = _VER_BRACKET_RE.sub("", s)
+    s = _ANY_CREDIT_RE.sub("", s)
+    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
+    s = re.sub(r"['\"]", "", s)
+    return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
+
+
+def extract_title_tokens(full_name_cell: str, notes: str = "") -> set[str]:
+    """Extract normalized title, alt-titles, and quoted release titles."""
+    tokens: set[str] = set()
+    lines = [line.strip() for line in (full_name_cell or "").splitlines() if line.strip()]
+    if lines:
+        first = _clean_title_for_match(lines[0])
+        if first:
+            tokens.add(first)
+        if " - " in lines[0]:
+            after_dash = _clean_title_for_match(lines[0].split(" - ", 1)[1])
+            if after_dash:
+                tokens.add(after_dash)
+        for line in lines[1:]:
+            if line.startswith("(") and line.endswith(")") and not _CREDIT_PAREN_RE.match(line):
+                for part in line[1:-1].split(","):
+                    tok = _clean_title_for_match(part)
+                    if tok:
+                        tokens.add(tok)
+    if notes:
+        for q in _QUOTED_NOTE_RE.findall(notes):
+            tok = _clean_title_for_match(q)
+            if tok:
+                tokens.add(tok)
+    return tokens
+
+
+def match_export_to_released(
+    entry_name_cell: str,
+    entry_notes: str,
+    entry_era: str,
+    released_rows: list[TrackEntry],
+) -> TrackEntry | None:
+    """Match an Unreleased OG File / Master / Pre-mp3cut row to its Released row."""
+    toks = extract_title_tokens(entry_name_cell, entry_notes)
+    if not toks:
+        return None
+    u_era = _clean_title_for_match(entry_era)
+
+    candidates: list[TrackEntry] = []
+    for r in released_rows:
+        r_toks = extract_title_tokens(r.full_name_cell or r.name)
+        if toks & r_toks:
+            candidates.append(r)
+
+    if not candidates:
+        return None
+
+    if u_era:
+        era_matches = [
+            c
+            for c in candidates
+            if _clean_title_for_match(c.era) == u_era
+            or (
+                _clean_title_for_match(c.era)
+                and (
+                    _clean_title_for_match(c.era) in u_era
+                    or u_era in _clean_title_for_match(c.era)
+                )
+            )
+        ]
+        if era_matches:
+            return era_matches[0]
+    return candidates[0]
 
 
 def format_display_name(full_name_cell: str) -> str:
@@ -188,6 +283,7 @@ def _dedupe_preserve(items: list[str]) -> list[str]:
 def parse_unreleased_csv(
     csv_text: str,
     allowed_lengths: frozenset[str] | None = None,
+    exclude_released_exports: bool = True,
 ) -> SheetParseResult:
     """Parse Unreleased sheet CSV into grouped, filtered TrackEntry items."""
     rows = list(csv.reader(io.StringIO(csv_text)))
@@ -199,6 +295,7 @@ def parse_unreleased_csv(
     )
     header_idx, col_map = _locate_columns(rows)
     entries: list[TrackEntry] = []
+    released_exports: list[TrackEntry] = []
     excluded_non_yeat: list[SkippedRow] = []
     skipped_no_link: list[SkippedRow] = []
     total_matching_length = 0
@@ -252,11 +349,20 @@ def parse_unreleased_csv(
             "all_urls": all_urls,
         }
 
+        target_list = (
+            released_exports
+            if exclude_released_exports
+            and is_released_file_export(
+                common_kwargs["track_type"], common_kwargs["notes"]
+            )
+            else entries
+        )
+
         if pillows_ids:
             group_key = f"song:pillows:{pillows_ids[0]}"
             link_count = len(pillows_ids)
             for idx, pid in enumerate(pillows_ids, start=1):
-                entries.append(
+                target_list.append(
                     TrackEntry(
                         source_key=f"pillows:{pid}",
                         primary_url=f"https://pillows.su/f/{pid}",
@@ -271,7 +377,7 @@ def parse_unreleased_csv(
             group_key = f"song:imgur:{imgur_codes[0]}"
             link_count = len(imgur_codes)
             for idx, code in enumerate(imgur_codes, start=1):
-                entries.append(
+                target_list.append(
                     TrackEntry(
                         source_key=f"imgur:{code}",
                         primary_url=f"https://imgur.gg/f/{code}",
@@ -298,6 +404,7 @@ def parse_unreleased_csv(
         excluded_non_yeat=excluded_non_yeat,
         skipped_no_link=skipped_no_link,
         total_matching_length=total_matching_length,
+        released_exports=released_exports,
     )
 
 
@@ -306,6 +413,7 @@ async def fetch_unreleased_tracks(
     gid: str = DEFAULT_SHEET_GID,
     timeout: float = 30.0,
     allowed_lengths: frozenset[str] | None = None,
+    exclude_released_exports: bool = True,
 ) -> SheetParseResult:
     """Download the Unreleased Google Sheet CSV export and parse filtered tracks."""
     url = (
@@ -318,7 +426,11 @@ async def fetch_unreleased_tracks(
     ) as client:
         resp = await client.get(url)
         resp.raise_for_status()
-    return parse_unreleased_csv(resp.text, allowed_lengths=allowed_lengths)
+    return parse_unreleased_csv(
+        resp.text,
+        allowed_lengths=allowed_lengths,
+        exclude_released_exports=exclude_released_exports,
+    )
 
 
 def _locate_released_columns(rows: list[list[str]]) -> tuple[int, dict[str, int]]:

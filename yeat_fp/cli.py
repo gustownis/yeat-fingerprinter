@@ -503,3 +503,40 @@ def index_local(
         )
     )
     print_local_summary(summary, console, dry_run=dry_run)
+
+
+@app.command("promote-og-files")
+def promote_og_files(
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite fingerprint database."
+    ),
+    sheet_id: Optional[str] = typer.Option(
+        None, "--sheet-id", help="Google Sheets document ID."
+    ),
+) -> None:
+    """Move Unreleased OG File / Master / Pre-mp3cut exports onto Released rows."""
+    from .config import RELEASED_SHEET_GID, get_sheet_id
+    from .sheet import fetch_all_released_yeat_rows
+
+    resolved_db = get_db_path(db)
+    if not resolved_db.exists():
+        console.print(f"[red]Database not found:[/red] {resolved_db}")
+        raise typer.Exit(code=1)
+
+    released_rows = asyncio.run(
+        fetch_all_released_yeat_rows(
+            sheet_id=get_sheet_id(sheet_id), gid=RELEASED_SHEET_GID
+        )
+    )
+    with console.status("Promoting Unreleased OG files to Released rows..."):
+        with FingerprintDB(resolved_db) as fp_db:
+            res = fp_db.promote_released_og_files(released_rows)
+
+    table = Table(title="Promote OG Files Summary")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Count", justify="right", style="bold")
+    table.add_row("Promoted to Released", str(res["promoted"]))
+    table.add_row("30s previews replaced", str(res["replaced_previews"]))
+    table.add_row("Duplicate OG files pruned", str(res["pruned_duplicates"]))
+    table.add_row("Unmatched exports kept", str(res["unmatched_kept"]))
+    console.print(table)

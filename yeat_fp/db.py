@@ -27,7 +27,11 @@ from .config import (
     SQLITE_MMAP_BYTES,
 )
 from .fast_index import FastMmapIndex, build_mmap_index_from_conn
-from .sheet import TrackEntry
+from .sheet import (
+    TrackEntry,
+    is_released_file_export,
+    match_export_to_released,
+)
 
 
 def build_sheet_row_url(
@@ -825,6 +829,175 @@ class FingerprintDB:
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def delete_track(self, track_id: int) -> None:
+        """Delete a track and all of its packed fingerprints atomically."""
+        lo = track_id << 16
+        hi = ((track_id + 1) << 16) - 1
+        self._fast_index = None
+        self._fast_index_checked = False
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM fingerprints WHERE track_t BETWEEN ? AND ?",
+                (lo, hi),
+            )
+            self.conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+
+    def delete_tracks_bulk(self, track_ids: set[int]) -> None:
+        """Delete multiple tracks and their fingerprints in a single table scan."""
+        if not track_ids:
+            return
+        self._fast_index = None
+        self._fast_index_checked = False
+        with self.conn:
+            self.conn.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _del_track_ids (id INTEGER PRIMARY KEY)"
+            )
+            self.conn.execute("DELETE FROM _del_track_ids")
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO _del_track_ids (id) VALUES (?)",
+                [(int(tid),) for tid in track_ids],
+            )
+            self.conn.execute(
+                "DELETE FROM fingerprints WHERE (track_t >> 16) IN (SELECT id FROM _del_track_ids)"
+            )
+            self.conn.execute(
+                "DELETE FROM tracks WHERE id IN (SELECT id FROM _del_track_ids)"
+            )
+            self.conn.execute("DROP TABLE IF EXISTS _del_track_ids")
+
+    def promote_released_og_files(
+        self, released_rows: list[TrackEntry]
+    ) -> dict[str, int]:
+        """Promote Unreleased OG File / Master / Pre-mp3cut rows into Released rows."""
+        unrel_rows = self.conn.execute(
+            "SELECT * FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Unreleased'"
+        ).fetchall()
+
+        promoted = 0
+        replaced_previews = 0
+        pruned_duplicates = 0
+        unmatched_kept = 0
+        ids_to_delete: set[int] = set()
+
+        for u in unrel_rows:
+            utype = u["track_type"] or ""
+            notes = u["notes"] or ""
+            if not is_released_file_export(utype, notes):
+                continue
+
+            matched = match_export_to_released(
+                u["full_name_cell"] or u["name"],
+                notes,
+                u["era"] or "",
+                released_rows,
+            )
+            if matched is None:
+                unmatched_kept += 1
+                continue
+
+            uid = int(u["id"])
+            udur = float(u["duration_sec"] or 0.0)
+            existing_rel = [
+                r
+                for r in self.conn.execute(
+                    "SELECT id, status, download_source, duration_sec FROM tracks "
+                    "WHERE sheet_tab = 'Released' AND sheet_row = ?",
+                    (matched.sheet_row,),
+                ).fetchall()
+                if int(r["id"]) not in ids_to_delete
+            ]
+
+            keep_existing = False
+            replaced_ytdlp = False
+            for r in existing_rel:
+                rstat = r["status"]
+                rsrc = r["download_source"] or ""
+                rdur = float(r["duration_sec"] or 0.0)
+                if rstat == "indexed":
+                    if rsrc == "local_rip":
+                        keep_existing = True
+                        break
+                    if rsrc == "ytdlp" and rdur <= 35.0 and udur > 45.0:
+                        replaced_ytdlp = True
+                        continue
+                    if rdur >= udur - 15.0:
+                        keep_existing = True
+                        break
+
+            if keep_existing:
+                ids_to_delete.add(uid)
+                pruned_duplicates += 1
+                continue
+
+            for r in existing_rel:
+                ids_to_delete.add(int(r["id"]))
+
+            try:
+                u_urls = json.loads(u["all_urls_json"] or "[]")
+            except json.JSONDecodeError:
+                u_urls = []
+            merged_urls = list(
+                dict.fromkeys([*(u_urls if isinstance(u_urls, list) else []), *matched.all_urls])
+            )
+
+            self._fast_index = None
+            self._fast_index_checked = False
+            with self.conn:
+                self.conn.execute(
+                    """
+                    UPDATE tracks SET
+                        sheet_tab = 'Released',
+                        sheet_gid = ?,
+                        sheet_row = ?,
+                        name = ?,
+                        full_name_cell = ?,
+                        era = ?,
+                        notes = ?,
+                        track_length = ?,
+                        leak_date = ?,
+                        og_file_leak_date = 'N/A',
+                        track_type = ?,
+                        available_length = 'Released',
+                        quality = ?,
+                        group_key = ?,
+                        link_index = 1,
+                        link_count = 1,
+                        all_urls_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        matched.sheet_gid,
+                        matched.sheet_row,
+                        matched.name,
+                        matched.full_name_cell,
+                        matched.era,
+                        matched.notes,
+                        matched.track_length,
+                        matched.leak_date,
+                        matched.track_type,
+                        matched.quality,
+                        f"song:released:row:{matched.sheet_row}",
+                        json.dumps(merged_urls, ensure_ascii=False),
+                        uid,
+                    ),
+                )
+            promoted += 1
+            if replaced_ytdlp:
+                replaced_previews += 1
+
+        if ids_to_delete:
+            self.delete_tracks_bulk(ids_to_delete)
+
+        if promoted > 0 or pruned_duplicates > 0:
+            self.build_fast_index()
+
+        return {
+            "promoted": promoted,
+            "replaced_previews": replaced_previews,
+            "pruned_duplicates": pruned_duplicates,
+            "unmatched_kept": unmatched_kept,
+        }
 
     def stats(self) -> dict[str, Any]:
         """Return database summary counts, size on disk, and metadata breakdowns."""
