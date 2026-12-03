@@ -56,9 +56,12 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
             direction = "sped up" if response.speed_factor > 1.0 else "slowed"
             acc_text += f", ~{response.speed_factor:.2f}x {direction}"
         embed.add_field(name="Accuracy", value=acc_text, inline=True)
+        avail_text = f"{best.available_length or '-'} · {best.quality or '-'}"
+        if best.link_count > 1:
+            avail_text += f" (Clip {best.link_index}/{best.link_count})"
         embed.add_field(
             name="Availability",
-            value=f"{best.available_length or '-'} · {best.quality or '-'}",
+            value=avail_text,
             inline=True,
         )
         embed.add_field(
@@ -71,7 +74,12 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
 
         link_parts: list[str] = []
         if best.primary_url:
-            link_parts.append(f"[Audio]({best.primary_url})")
+            clip_lbl = (
+                f"Matched Clip ({best.link_index}/{best.link_count})"
+                if best.link_count > 1
+                else "Audio"
+            )
+            link_parts.append(f"[{clip_lbl}]({best.primary_url})")
         if best.sheet_url:
             row_label = f"Row #{best.sheet_row}" if best.sheet_row else "Row"
             link_parts.append(f"[Sheet {row_label}]({best.sheet_url})")
@@ -234,7 +242,12 @@ class YeatIdentifyCog(commands.Cog):
             color=discord.Color.blurple(),
         )
         embed.add_field(
-            name="Indexed Tracks", value=str(data["indexed_tracks"]), inline=True
+            name="Unique Songs",
+            value=str(data.get("unique_songs", data["indexed_tracks"])),
+            inline=True,
+        )
+        embed.add_field(
+            name="Indexed Clips", value=str(data["indexed_tracks"]), inline=True
         )
         embed.add_field(
             name="Total Landmarks",

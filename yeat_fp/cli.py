@@ -58,6 +58,11 @@ def sync(
     gid: Optional[str] = typer.Option(
         None, "--gid", help="Google Sheet tab GID (default: Unreleased)."
     ),
+    categories: Optional[str] = typer.Option(
+        None,
+        "--categories",
+        help="Comma-separated Available Length filter (default: Full,OG File,Edited,Partial,Snippet,Tagged).",
+    ),
     limit: Optional[int] = typer.Option(
         None, "--limit", min=1, help="Index at most N new tracks."
     ),
@@ -79,13 +84,19 @@ def sync(
         None, "--keep-audio", help="Optional directory to keep downloaded audio files."
     ),
 ) -> None:
-    """Fetch the Unreleased sheet and index Full / OG File / Edited Yeat tracks."""
+    """Fetch the Unreleased sheet and index Yeat tracks (Full, OG File, Edited, Partial, Snippet, Tagged)."""
+    parsed_cats = (
+        frozenset(c.strip() for c in categories.split(",") if c.strip())
+        if categories
+        else None
+    )
     try:
         summary = asyncio.run(
             sync_sheet(
                 db_path=db,
                 sheet_id=sheet_id,
                 gid=gid,
+                categories=parsed_cats,
                 limit=limit,
                 concurrency=concurrency,
                 retry_failed=retry_failed,
@@ -102,7 +113,7 @@ def sync(
     table = Table(title="Sync Summary")
     table.add_column("Metric", style="cyan")
     table.add_column("Count", justify="right", style="bold")
-    table.add_row("Matching length rows (Full/OG File/Edited)", str(summary.total_matching_length))
+    table.add_row("Matching sheet rows", str(summary.total_matching_length))
     table.add_row("Excluded (non-Yeat)", str(summary.excluded_non_yeat))
     table.add_row("Skipped (no supported link)", str(summary.skipped_no_link))
     table.add_row("Already indexed (metadata refreshed)", str(summary.already_indexed))
@@ -174,12 +185,17 @@ def identify(
     best = resp.best
     if resp.matched and best is not None:
         speed_note = _fmt_speed(resp.speed_factor)
+        clip_note = (
+            f", clip {best.link_index}/{best.link_count}"
+            if best.link_count > 1
+            else ""
+        )
         console.print(
             f"[bold green]MATCH:[/bold green] {best.name} "
             f"([cyan]{best.era or 'Unknown Era'}[/cyan]) "
             f"@ [bold]{_fmt_mmss(best.match_time_sec)}[/bold] "
             f"([bold]{_fmt_pct(best.accuracy_pct)}[/bold] match, "
-            f"{best.confidence} confidence{speed_note}, {resp.elapsed_ms:.1f} ms)"
+            f"{best.confidence} confidence{speed_note}{clip_note}, {resp.elapsed_ms:.1f} ms)"
         )
         if best.primary_url:
             console.print(f"  Audio: {best.primary_url}", soft_wrap=True)
@@ -201,13 +217,18 @@ def identify(
     table.add_column("Row", justify="right")
     table.add_column("Link")
     for idx, c in enumerate(resp.candidates, start=1):
+        avail_label = (
+            f"{c.available_length} ({c.link_index}/{c.link_count})"
+            if c.link_count > 1
+            else c.available_length
+        )
         table.add_row(
             str(idx),
             c.name,
             c.era or "-",
             _fmt_mmss(c.match_time_sec),
             _fmt_pct(c.accuracy_pct),
-            f"{c.available_length} · {c.quality}",
+            f"{avail_label} · {c.quality}",
             f"#{c.sheet_row}" if c.sheet_row else "-",
             c.primary_url,
         )
@@ -238,7 +259,8 @@ def stats(
     table.add_column("Metric", style="cyan")
     table.add_column("Value", justify="right", style="bold")
     table.add_row("DB Size", f"{data['db_size_mb']} MB")
-    table.add_row("Indexed Tracks", str(data["indexed_tracks"]))
+    table.add_row("Unique Songs", str(data.get("unique_songs", data["indexed_tracks"])))
+    table.add_row("Indexed Audio Clips", str(data["indexed_tracks"]))
     table.add_row("Failed Tracks", str(data["failed_tracks"]))
     table.add_row("Total Landmarks", f"{data['total_fingerprints']:,}")
     table.add_row("Last Sync", data["sync_meta"].get("last_sync_at", "Never"))

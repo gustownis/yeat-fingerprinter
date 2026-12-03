@@ -175,6 +175,40 @@ class TestFingerprintAndDB(unittest.TestCase):
                 assert res_intro.best is not None
                 self.assertEqual(res_intro.best.name, "Song Beta")
 
+    def test_grouped_multi_link_snippets(self) -> None:
+        song_a = _make_song(seed=101, duration_sec=24.0)
+        song_b = _make_song(seed=202, duration_sec=24.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test_group.db"
+            with FingerprintDB(db_path) as db:
+                e_a = _dummy_entry(1, "Song Alpha")
+                e_a.group_key = "song:alpha"
+                db.upsert_indexed_track(e_a, "pillows_get", 24.0, fingerprint_pcm(song_a))
+
+                # 3 overlapping snippets of Song Beta sharing one group_key
+                for idx, (s_sec, e_sec) in enumerate([(2, 12), (4, 16), (6, 18)], start=1):
+                    e_b = _dummy_entry(10 + idx, "Song Beta")
+                    e_b.group_key = "song:beta"
+                    e_b.link_index = idx
+                    e_b.link_count = 3
+                    snip = song_b[int(s_sec * SAMPLE_RATE) : int(e_sec * SAMPLE_RATE)]
+                    db.upsert_indexed_track(e_b, "pillows_get", float(e_sec - s_sec), fingerprint_pcm(snip))
+
+                query = song_b[int(6.0 * SAMPLE_RATE) : int(12.0 * SAMPLE_RATE)]
+                matches = db.identify(fingerprint_pcm(query), top_k=5)
+                # Grouped: only 1 entry for Song Beta (+ at most 1 for Song Alpha)
+                beta_matches = [m for m in matches if m.group_key == "song:beta"]
+                self.assertEqual(len(beta_matches), 1)
+                top = matches[0]
+                self.assertEqual(top.name, "Song Beta")
+                self.assertEqual(top.link_count, 3)
+                self.assertGreaterEqual(top.matched_links, 2)
+                self.assertTrue(top.is_confident)
+                self.assertGreaterEqual(top.accuracy_pct, 80.0)
+                self.assertEqual(db.stats()["unique_songs"], 2)
+                self.assertEqual(db.stats()["indexed_tracks"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

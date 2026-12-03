@@ -4,7 +4,7 @@ Shazam-style acoustic fingerprinting, CLI, library API, and Discord bot for the 
 
 ## Features
 
-- **Sheet filtering**: fetches the `Unreleased` tab (`gid=1241081326`), keeps `Full`, `OG File`, and `Edited` tracks, and excludes non-Yeat tracks (other artists' solo demos, reference tracks, and tracks where Yeat is only credited as producer).
+- **Sheet filtering & snippet grouping**: fetches the `Unreleased` tab (`gid=1241081326`), keeps `Full`, `OG File`, `Edited`, `Partial`, `Snippet`, and `Tagged` tracks, excludes non-Yeat tracks (other artists' solo demos, reference tracks, and tracks where Yeat is only credited as producer), formats untitled `???` rows using their alt names (e.g. `??? (Eyes Closed)`), and groups multiple snippet/audio links on the same sheet row under one song while keeping separate versions (`[V1]`, `[V2]`) distinct.
 - **Direct API downloads**: resolves `pillows.su/f/<id>` via `https://api.pillows.su/api/get/<id>` (~1.0–1.7 MB Opus stream, ideal at the 11,025 Hz fingerprinting rate), with automatic fallback to `https://api.pillows.su/api/download/<id>` and `imgur.gg` mirrors. Pass `--raw` on `sync` to prefer `/api/download/<id>` first.
 - **Fast progressive + sliding-window search**: checks the first 14 seconds immediately, and scans 20-second sliding windows up to 90 seconds if a clip starts with silence or talking (e.g. IG Lives).
 - **Sped-up / slowed fallback**: automatically searches playback speeds (`0.82x–1.24x`) when normal speed finds no match.

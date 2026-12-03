@@ -6,7 +6,7 @@ import json
 import math
 import sqlite3
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -57,12 +57,21 @@ class MatchResult:
     accuracy_pct: float
     confidence: str
     is_confident: bool
+    group_key: str = ""
+    link_index: int = 1
+    link_count: int = 1
+    matched_links: int = 1
+    all_urls: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize match details to a plain dictionary."""
         return {
             "track_id": self.track_id,
             "source_key": self.source_key,
+            "group_key": self.group_key,
+            "link_index": self.link_index,
+            "link_count": self.link_count,
+            "matched_links": self.matched_links,
             "sheet_row": self.sheet_row,
             "name": self.name,
             "era": self.era,
@@ -74,6 +83,7 @@ class MatchResult:
             "og_file_leak_date": self.og_file_leak_date,
             "notes": self.notes,
             "primary_url": self.primary_url,
+            "all_urls": self.all_urls,
             "sheet_url": self.sheet_url,
             "aligned_hits": self.aligned_hits,
             "exact_hits": self.exact_hits,
@@ -128,6 +138,9 @@ class FingerprintDB:
                 quality TEXT,
                 primary_url TEXT,
                 all_urls_json TEXT,
+                group_key TEXT,
+                link_index INTEGER DEFAULT 1,
+                link_count INTEGER DEFAULT 1,
                 download_source TEXT,
                 duration_sec REAL,
                 fingerprint_count INTEGER DEFAULT 0,
@@ -147,6 +160,28 @@ class FingerprintDB:
                 value TEXT
             );
             """
+        )
+        # Non-destructive migration for pre-grouping databases
+        existing_cols = {
+            r["name"]
+            for r in self.conn.execute("PRAGMA table_info(tracks)").fetchall()
+        }
+        if "group_key" not in existing_cols:
+            self.conn.execute("ALTER TABLE tracks ADD COLUMN group_key TEXT")
+        if "link_index" not in existing_cols:
+            self.conn.execute(
+                "ALTER TABLE tracks ADD COLUMN link_index INTEGER DEFAULT 1"
+            )
+        if "link_count" not in existing_cols:
+            self.conn.execute(
+                "ALTER TABLE tracks ADD COLUMN link_count INTEGER DEFAULT 1"
+            )
+        self.conn.execute(
+            "UPDATE tracks SET group_key = source_key "
+            "WHERE group_key IS NULL OR group_key = ''"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tracks_group_key ON tracks(group_key)"
         )
         self.conn.execute(
             "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
@@ -185,6 +220,7 @@ class FingerprintDB:
         """Atomically save track metadata and its deduplicated landmark rows."""
         now = datetime.now(timezone.utc).isoformat()
         all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
+        group_key = entry.group_key or entry.source_key
         with self.conn:
             existing = self.conn.execute(
                 "SELECT id FROM tracks WHERE source_key = ?", (entry.source_key,)
@@ -197,9 +233,10 @@ class FingerprintDB:
                         source_key, sheet_row, era, name, full_name_cell, notes,
                         track_length, file_date, first_preview, leak_date,
                         og_file_leak_date, track_type, available_length, quality,
-                        primary_url, all_urls_json, download_source, duration_sec,
+                        primary_url, all_urls_json, group_key, link_index, link_count,
+                        download_source, duration_sec,
                         fingerprint_count, status, error_message, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'indexed', NULL, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'indexed', NULL, ?)
                     """,
                     (
                         entry.source_key,
@@ -218,6 +255,9 @@ class FingerprintDB:
                         entry.quality,
                         entry.primary_url,
                         all_urls_json,
+                        group_key,
+                        entry.link_index,
+                        entry.link_count,
                         download_source,
                         duration_sec,
                         0,
@@ -240,7 +280,8 @@ class FingerprintDB:
                         sheet_row = ?, era = ?, name = ?, full_name_cell = ?, notes = ?,
                         track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
                         og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
-                        primary_url = ?, all_urls_json = ?, download_source = ?,
+                        primary_url = ?, all_urls_json = ?, group_key = ?, link_index = ?,
+                        link_count = ?, download_source = ?,
                         duration_sec = ?, status = 'indexed', error_message = NULL, indexed_at = ?
                     WHERE id = ?
                     """,
@@ -260,6 +301,9 @@ class FingerprintDB:
                         entry.quality,
                         entry.primary_url,
                         all_urls_json,
+                        group_key,
+                        entry.link_index,
+                        entry.link_count,
                         download_source,
                         duration_sec,
                         now,
@@ -287,6 +331,7 @@ class FingerprintDB:
     def upsert_track_metadata_only(self, entry: TrackEntry) -> None:
         """Refresh sheet metadata on an already-indexed track without touching hashes."""
         all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
+        group_key = entry.group_key or entry.source_key
         with self.conn:
             self.conn.execute(
                 """
@@ -294,7 +339,8 @@ class FingerprintDB:
                     sheet_row = ?, era = ?, name = ?, full_name_cell = ?, notes = ?,
                     track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
                     og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
-                    primary_url = ?, all_urls_json = ?
+                    primary_url = ?, all_urls_json = ?, group_key = ?, link_index = ?,
+                    link_count = ?
                 WHERE source_key = ?
                 """,
                 (
@@ -313,6 +359,9 @@ class FingerprintDB:
                     entry.quality,
                     entry.primary_url,
                     all_urls_json,
+                    group_key,
+                    entry.link_index,
+                    entry.link_count,
                     entry.source_key,
                 ),
             )
@@ -321,6 +370,7 @@ class FingerprintDB:
         """Record a failed track download/decode so sync can skip or retry it later."""
         now = datetime.now(timezone.utc).isoformat()
         all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
+        group_key = entry.group_key or entry.source_key
         with self.conn:
             self.conn.execute(
                 """
@@ -328,8 +378,9 @@ class FingerprintDB:
                     source_key, sheet_row, era, name, full_name_cell, notes,
                     track_length, file_date, first_preview, leak_date,
                     og_file_leak_date, track_type, available_length, quality,
-                    primary_url, all_urls_json, status, error_message, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, ?)
+                    primary_url, all_urls_json, group_key, link_index, link_count,
+                    status, error_message, indexed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?, ?)
                 ON CONFLICT(source_key) DO UPDATE SET
                     sheet_row = excluded.sheet_row,
                     era = excluded.era,
@@ -338,6 +389,9 @@ class FingerprintDB:
                     notes = excluded.notes,
                     primary_url = excluded.primary_url,
                     all_urls_json = excluded.all_urls_json,
+                    group_key = excluded.group_key,
+                    link_index = excluded.link_index,
+                    link_count = excluded.link_count,
                     status = CASE WHEN tracks.status = 'indexed' THEN 'indexed' ELSE 'failed' END,
                     error_message = CASE WHEN tracks.status = 'indexed' THEN tracks.error_message ELSE excluded.error_message END,
                     indexed_at = excluded.indexed_at
@@ -359,6 +413,9 @@ class FingerprintDB:
                     entry.quality,
                     entry.primary_url,
                     all_urls_json,
+                    group_key,
+                    entry.link_index,
+                    entry.link_count,
                     error_message[:500],
                     now,
                 ),
@@ -419,11 +476,12 @@ class FingerprintDB:
             scored.append((best_smoothed, best_exact, total_hits, best_dt, track_id))
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        top_scored = scored[:top_k]
-        if not top_scored:
+        raw_limit = min(len(scored), max(top_k * 5, 25))
+        raw_top = scored[:raw_limit]
+        if not raw_top:
             return []
 
-        track_ids = [item[4] for item in top_scored]
+        track_ids = [item[4] for item in raw_top]
         placeholders = ",".join("?" for _ in track_ids)
         meta_rows = self.conn.execute(
             f"SELECT * FROM tracks WHERE id IN ({placeholders})", track_ids
@@ -440,6 +498,26 @@ class FingerprintDB:
         q = max(1, len(seen_pairs))
         noise_floor = max(4.0, 0.0022 * q)
 
+        # Group multiple snippet/audio links of the same sheet row into one song entry
+        grouped_reps: list[tuple[int, int, int, int, int, sqlite3.Row, str]] = []
+        group_matched_counts: dict[str, int] = {}
+        for aligned_hits, exact_hits, total_hits, best_dt, track_id in raw_top:
+            meta = meta_by_id.get(track_id)
+            if meta is None:
+                continue
+            gkey = meta["group_key"] or meta["source_key"]
+            if gkey not in group_matched_counts:
+                group_matched_counts[gkey] = 1
+                if len(grouped_reps) < top_k:
+                    grouped_reps.append(
+                        (aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey)
+                    )
+            elif aligned_hits > noise_floor:
+                group_matched_counts[gkey] += 1
+
+        if not grouped_reps:
+            return []
+
         def _calc_accuracy_pct(aligned_hits: int, exact_hits: int) -> float:
             effective_hits = max(0.0, aligned_hits - noise_floor)
             effective_ratio = min(1.0, effective_hits / float(q))
@@ -453,18 +531,20 @@ class FingerprintDB:
                 pct = min(99.9, max(5.0, 100.0 * density * volume))
             return round(pct, 1)
 
-        top1_hits = top_scored[0][0]
-        top2_hits = top_scored[1][0] if len(top_scored) > 1 else 0
+        top1_hits = grouped_reps[0][0]
+        top2_hits = grouped_reps[1][0] if len(grouped_reps) > 1 else 0
         ratio = top1_hits / max(top2_hits, 1)
 
         results: list[MatchResult] = []
-        for idx, (aligned_hits, exact_hits, total_hits, best_dt, track_id) in enumerate(
-            top_scored
-        ):
-            meta = meta_by_id.get(track_id)
-            if meta is None:
-                continue
-
+        for idx, (
+            aligned_hits,
+            exact_hits,
+            total_hits,
+            best_dt,
+            track_id,
+            meta,
+            gkey,
+        ) in enumerate(grouped_reps):
             accuracy_pct = _calc_accuracy_pct(aligned_hits, exact_hits)
             effective_hits = max(0.0, aligned_hits - noise_floor)
             if idx == 0 and effective_hits >= 15.0 and ratio >= 3.0:
@@ -499,6 +579,14 @@ class FingerprintDB:
             sheet_row = int(meta["sheet_row"] or 0)
             sheet_url = build_sheet_row_url(sheet_id, sheet_gid, sheet_row)
             match_time_sec = max(0.0, float(best_dt) * HOP_LENGTH / SAMPLE_RATE)
+            try:
+                parsed_urls = json.loads(meta["all_urls_json"] or "[]")
+            except json.JSONDecodeError:
+                parsed_urls = []
+            link_index = int(meta["link_index"] or 1)
+            link_count = int(meta["link_count"] or 1)
+            matched_links = min(link_count, group_matched_counts.get(gkey, 1))
+
             results.append(
                 MatchResult(
                     track_id=track_id,
@@ -522,6 +610,11 @@ class FingerprintDB:
                     accuracy_pct=accuracy_pct,
                     confidence=confidence,
                     is_confident=is_confident,
+                    group_key=gkey,
+                    link_index=link_index,
+                    link_count=link_count,
+                    matched_links=matched_links,
+                    all_urls=parsed_urls if isinstance(parsed_urls, list) else [],
                 )
             )
         return results
@@ -545,6 +638,12 @@ class FingerprintDB:
             "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
         ).fetchone()
         total_fingerprints = int(fp_row["total_fp"]) if fp_row else 0
+
+        uniq_row = self.conn.execute(
+            "SELECT COUNT(DISTINCT COALESCE(NULLIF(group_key, ''), source_key)) AS uniq "
+            "FROM tracks WHERE status = 'indexed'"
+        ).fetchone()
+        unique_songs = int(uniq_row["uniq"]) if uniq_row else 0
 
         avail_rows = self.conn.execute(
             "SELECT available_length, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY available_length"
@@ -575,6 +674,7 @@ class FingerprintDB:
         return {
             "db_path": str(self.db_path),
             "db_size_mb": round(size_bytes / (1024 * 1024), 2),
+            "unique_songs": unique_songs,
             "indexed_tracks": by_status.get("indexed", 0),
             "failed_tracks": by_status.get("failed", 0),
             "total_fingerprints": total_fingerprints,

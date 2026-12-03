@@ -78,6 +78,7 @@ async def sync_sheet(
     db_path: Path | str | None = None,
     sheet_id: str | None = None,
     gid: str | None = None,
+    categories: frozenset[str] | None = None,
     limit: int | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
     retry_failed: bool = False,
@@ -93,7 +94,9 @@ async def sync_sheet(
     resolved_gid = get_sheet_gid(gid)
     out_console = console or Console()
 
-    parsed = await fetch_unreleased_tracks(resolved_sheet_id, resolved_gid)
+    parsed = await fetch_unreleased_tracks(
+        resolved_sheet_id, resolved_gid, allowed_lengths=categories
+    )
     db = FingerprintDB(resolved_db)
     try:
         existing = db.get_existing_statuses()

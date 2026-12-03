@@ -20,6 +20,8 @@ def _sample_match(
     hits: int = 42,
     pct: float = 95.4,
     confident: bool = True,
+    link_index: int = 1,
+    link_count: int = 1,
 ) -> MatchResult:
     return MatchResult(
         track_id=1,
@@ -43,12 +45,15 @@ def _sample_match(
         accuracy_pct=pct,
         confidence="high" if confident else "low",
         is_confident=confident,
+        group_key="song:pillows:" + ("a" * 32),
+        link_index=link_index,
+        link_count=link_count,
     )
 
 
 class TestDiscordBot(unittest.TestCase):
     def test_build_identify_embed_confident_and_truncation(self) -> None:
-        m1 = _sample_match("Grind", hits=42, pct=95.4, confident=True)
+        m1 = _sample_match("Grind", hits=42, pct=95.4, confident=True, link_index=2, link_count=4)
         m2 = _sample_match("Grind [V2]", hits=18, pct=38.0, confident=True)
         resp = IdentifyResponse(
             matched=True,
@@ -66,8 +71,11 @@ class TestDiscordBot(unittest.TestCase):
         self.assertIn("%", acc_field.value)
         self.assertIn("1.15x sped up", acc_field.value)
         self.assertNotIn("hits", acc_field.value)
+        avail_field = next(f for f in embed.fields if f.name == "Availability")
+        self.assertIn("Clip 2/4", avail_field.value)
         links_field = next(f for f in embed.fields if f.name == "Links")
         self.assertIn("&range=B4", links_field.value)
+        self.assertIn("Matched Clip (2/4)", links_field.value)
         notes_field = next(f for f in embed.fields if f.name == "Notes")
         self.assertLessEqual(len(notes_field.value), 300)
         self.assertTrue(any(f.name == "Other Close Versions" for f in embed.fields))

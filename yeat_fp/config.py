@@ -7,7 +7,9 @@ from pathlib import Path
 
 DEFAULT_SHEET_ID = "1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI"
 DEFAULT_SHEET_GID = "1241081326"
-ALLOWED_AVAILABLE_LENGTH = frozenset({"Full", "OG File", "Edited"})
+ALLOWED_AVAILABLE_LENGTH = frozenset(
+    {"Full", "OG File", "Edited", "Partial", "Snippet", "Tagged"}
+)
 
 DEFAULT_DB_PATH = Path("data/fingerprints.db")
 

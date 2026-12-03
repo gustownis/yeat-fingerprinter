@@ -90,9 +90,9 @@ def _guess_extension(content_type: str | None, url: str) -> str:
     return ".bin"
 
 
-def _looks_like_html(head: bytes, content_type: str | None) -> bool:
-    ct = (content_type or "").lower()
-    if "text/html" in ct:
+def _looks_like_non_audio(head: bytes, content_type: str | None) -> bool:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct == "text/html" or ct.startswith("image/"):
         return True
     stripped = head.lstrip()[:32].lower()
     return stripped.startswith((b"<!doctype", b"<html", b"<head", b"<body"))
@@ -144,9 +144,9 @@ async def _stream_to_file(
                             continue
                         if first_chunk:
                             first_chunk = False
-                            if _looks_like_html(chunk, ct):
+                            if _looks_like_non_audio(chunk, ct):
                                 raise DownloadError(
-                                    f"Received HTML instead of audio from {url}"
+                                    f"Received non-audio response ({ct or 'unknown'}) from {url}"
                                 )
                         total += len(chunk)
                         if total > max_bytes:
