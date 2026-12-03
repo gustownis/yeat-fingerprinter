@@ -273,7 +273,7 @@ def identify(
             if best.link_count > 1
             else ""
         )
-        tab_badge = f" [{best.sheet_tab}]" if best.sheet_tab != "Unreleased" else ""
+        tab_badge = f" [{best.sheet_tab or 'Unreleased'}]"
         console.print(
             f"[bold green]MATCH:[/bold green] {best.name} "
             f"([cyan]{best.era or 'Unknown Era'}[/cyan]){tab_badge} "
@@ -284,7 +284,10 @@ def identify(
         if best.primary_url:
             console.print(f"  Audio: {best.primary_url}", soft_wrap=True)
         if best.sheet_url:
-            console.print(f"  Sheet: {best.sheet_url}", soft_wrap=True)
+            console.print(
+                f"  Sheet ({best.sheet_tab or 'Unreleased'}): {best.sheet_url}",
+                soft_wrap=True,
+            )
     else:
         console.print(
             f"[yellow]No confident match[/yellow] (query {resp.query_duration_sec:.1f}s, "
@@ -295,6 +298,7 @@ def identify(
     table.add_column("#", justify="right")
     table.add_column("Track")
     table.add_column("Era")
+    table.add_column("Sheet")
     table.add_column("Offset", justify="right")
     table.add_column("Match", justify="right")
     table.add_column("Type / Quality")
@@ -310,6 +314,7 @@ def identify(
             str(idx),
             c.name,
             c.era or "-",
+            c.sheet_tab or "Unreleased",
             _fmt_mmss(c.match_time_sec),
             _fmt_pct(c.accuracy_pct),
             f"{avail_label} · {c.quality}",

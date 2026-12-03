@@ -296,6 +296,43 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertIn("Song Alpha", names)
                 self.assertIn("Song Beta", names)
 
+    def test_cross_tab_collapse_og_file_but_keep_og_type(self) -> None:
+        song_b = _make_song(seed=202, duration_sec=20.0)
+        lm_b = fingerprint_pcm(song_b)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "xtab.db") as db:
+                e_rel = _dummy_entry(1, "Song Beta")
+                e_rel.source_key = "ytdlp:beta1"
+                e_rel.group_key = "song:ytdlp:beta1"
+                e_rel.sheet_tab = "Released"
+                e_rel.track_type = "Mixtape Track"
+                db.upsert_indexed_track(e_rel, "ytdlp", 20.0, lm_b)
+
+                e_og_file = _dummy_entry(2, "Song Beta")
+                e_og_file.source_key = "pillows:" + ("2" * 32)
+                e_og_file.group_key = "song:" + e_og_file.source_key
+                e_og_file.sheet_tab = "Unreleased"
+                e_og_file.track_type = "OG File"
+                db.upsert_indexed_track(e_og_file, "pillows_get", 20.0, lm_b)
+
+                e_og = _dummy_entry(3, "Song Beta [V1]")
+                e_og.source_key = "pillows:" + ("3" * 32)
+                e_og.group_key = "song:" + e_og.source_key
+                e_og.sheet_tab = "Unreleased"
+                e_og.track_type = "OG"
+                db.upsert_indexed_track(e_og, "pillows_get", 20.0, lm_b)
+
+                db.build_fast_index()
+                clip = song_b[int(2.0 * SAMPLE_RATE) : int(12.0 * SAMPLE_RATE)]
+                matches = db.identify(fingerprint_pcm(clip), top_k=5)
+                # OG File collapses into Released, while OG [V1] remains separate -> 2 entries
+                self.assertEqual(len(matches), 2)
+                self.assertEqual(matches[0].sheet_tab, "Released")
+                self.assertEqual(matches[1].name, "Song Beta [V1]")
+                self.assertEqual(matches[1].sheet_tab, "Unreleased")
+                self.assertEqual(matches[1].track_type, "OG")
+
 
 if __name__ == "__main__":
     unittest.main()

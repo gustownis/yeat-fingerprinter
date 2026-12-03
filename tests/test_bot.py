@@ -67,6 +67,8 @@ class TestDiscordBot(unittest.TestCase):
         embed = build_identify_embed(resp)
         self.assertEqual(embed.title, "Grind")
         self.assertLessEqual(len(embed.title or ""), 256)
+        sheet_field = next(f for f in embed.fields if f.name == "Sheet")
+        self.assertEqual(sheet_field.value, "Unreleased")
         acc_field = next(f for f in embed.fields if f.name == "Accuracy")
         self.assertIn("%", acc_field.value)
         self.assertIn("1.15x sped up", acc_field.value)
@@ -75,10 +77,12 @@ class TestDiscordBot(unittest.TestCase):
         self.assertIn("Clip 2/4", avail_field.value)
         links_field = next(f for f in embed.fields if f.name == "Links")
         self.assertIn("&range=B4", links_field.value)
+        self.assertIn("Unreleased Row #4", links_field.value)
         self.assertIn("Matched Clip (2/4)", links_field.value)
         notes_field = next(f for f in embed.fields if f.name == "Notes")
         self.assertLessEqual(len(notes_field.value), 300)
-        self.assertTrue(any(f.name == "Other Close Versions" for f in embed.fields))
+        other_field = next(f for f in embed.fields if f.name == "Other Close Versions")
+        self.assertIn("Unreleased", other_field.value)
 
     def test_build_identify_embed_no_match(self) -> None:
         weak = _sample_match("Weak Candidate", hits=4, pct=2.5, confident=False)

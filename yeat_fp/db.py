@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import lzma
 import math
+import re
 import shutil
 import sqlite3
 import tempfile
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -42,6 +44,67 @@ def build_sheet_row_url(
         f"https://docs.google.com/spreadsheets/d/{sheet_id}"
         f"/edit?gid={sheet_gid}#gid={sheet_gid}&range={col}{sheet_row}"
     )
+
+
+_NORM_BRACKET_RE = re.compile(r"\[[^\]]*\]")
+_NORM_CREDIT_RE = re.compile(r"\((?:prod\.?|feat\.?|ft\.?|with\b)[^)]*\)", re.I)
+_KEEP_UNRELEASED_TYPES = frozenset({"og", "demo", "remix", "ref track"})
+
+
+def _norm_clean_title(text: str) -> str:
+    s = unicodedata.normalize("NFKD", text)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = _NORM_BRACKET_RE.sub("", s)
+    s = _NORM_CREDIT_RE.sub("", s)
+    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
+    s = re.sub(r"['\"]", "", s)
+    return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
+
+
+def _norm_name_tokens(full_name_cell: str) -> set[str]:
+    """Extract normalized primary title and alt-title variants from a Name cell."""
+    tokens: set[str] = set()
+    lines = [line.strip() for line in full_name_cell.splitlines() if line.strip()]
+    if not lines:
+        return tokens
+    first = _norm_clean_title(lines[0])
+    if first:
+        tokens.add(first)
+    for line in lines[1:]:
+        if line.startswith("(") and line.endswith(")") and not _NORM_CREDIT_RE.match(line):
+            for part in line[1:-1].split(","):
+                t = _norm_clean_title(part)
+                if t:
+                    tokens.add(t)
+    return tokens
+
+
+def _is_cross_tab_duplicate(
+    kept_meta: sqlite3.Row,
+    cand_meta: sqlite3.Row,
+    kept_hits: int,
+    cand_hits: int,
+    noise_floor: float,
+) -> bool:
+    """Return True if a Unreleased/Released pair represents the same release."""
+    kept_tab = (kept_meta["sheet_tab"] or "Unreleased").strip()
+    cand_tab = (cand_meta["sheet_tab"] or "Unreleased").strip()
+    if kept_tab == cand_tab or cand_hits <= noise_floor:
+        return False
+
+    unrel_meta = cand_meta if cand_tab == "Unreleased" else kept_meta
+    rel_meta = kept_meta if cand_tab == "Unreleased" else cand_meta
+    utype = (unrel_meta["track_type"] or "").strip().lower()
+    if utype in _KEEP_UNRELEASED_TYPES:
+        return False
+
+    rel_tokens = _norm_name_tokens(rel_meta["full_name_cell"] or rel_meta["name"])
+    unrel_tokens = _norm_name_tokens(unrel_meta["full_name_cell"] or unrel_meta["name"])
+    if rel_tokens & unrel_tokens:
+        return True
+    if utype == "og file" and cand_hits >= 0.55 * max(1, kept_hits):
+        return True
+    return False
 
 
 @dataclass(slots=True)
@@ -582,7 +645,8 @@ class FingerprintDB:
         noise_floor = max(4.0, 0.0022 * q)
 
         # Group multiple snippet/audio links of the same sheet row into one song entry
-        grouped_reps: list[tuple[int, int, int, int, int, sqlite3.Row, str]] = []
+        pre_limit = max(top_k * 3, 15)
+        pre_grouped: list[tuple[int, int, int, int, int, sqlite3.Row, str]] = []
         group_matched_counts: dict[str, int] = {}
         for aligned_hits, exact_hits, total_hits, best_dt, track_id in raw_top:
             meta = meta_by_id.get(track_id)
@@ -591,13 +655,63 @@ class FingerprintDB:
             gkey = meta["group_key"] or meta["source_key"]
             if gkey not in group_matched_counts:
                 group_matched_counts[gkey] = 1
-                if len(grouped_reps) < top_k:
-                    grouped_reps.append(
+                if len(pre_grouped) < pre_limit:
+                    pre_grouped.append(
                         (aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey)
                     )
             elif aligned_hits > noise_floor:
                 group_matched_counts[gkey] += 1
 
+        # Collapse cross-tab duplicates (Released <-> Unreleased non-OG/Demo/Remix)
+        grouped_reps: list[tuple[int, int, int, int, int, sqlite3.Row, str, list[str]]] = []
+        for aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey in pre_grouped:
+            try:
+                cand_urls = json.loads(meta["all_urls_json"] or "[]")
+            except json.JSONDecodeError:
+                cand_urls = []
+            if not isinstance(cand_urls, list):
+                cand_urls = []
+
+            merged_idx: int | None = None
+            for i, kept in enumerate(grouped_reps):
+                if _is_cross_tab_duplicate(kept[5], meta, kept[0], aligned_hits, noise_floor):
+                    merged_idx = i
+                    break
+
+            if merged_idx is not None:
+                k_aligned, k_exact, k_total, k_dt, k_tid, k_meta, k_gkey, k_urls = grouped_reps[merged_idx]
+                merged_urls = list(dict.fromkeys([*k_urls, *cand_urls]))
+                kept_tab = (k_meta["sheet_tab"] or "Unreleased").strip()
+                cand_tab = (meta["sheet_tab"] or "Unreleased").strip()
+                if kept_tab == "Unreleased" and cand_tab == "Released" and aligned_hits >= 0.85 * max(1, k_aligned):
+                    grouped_reps[merged_idx] = (
+                        k_aligned,
+                        k_exact,
+                        k_total,
+                        best_dt,
+                        track_id,
+                        meta,
+                        gkey,
+                        merged_urls,
+                    )
+                else:
+                    grouped_reps[merged_idx] = (
+                        k_aligned,
+                        k_exact,
+                        k_total,
+                        k_dt,
+                        k_tid,
+                        k_meta,
+                        k_gkey,
+                        merged_urls,
+                    )
+                continue
+
+            grouped_reps.append(
+                (aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey, cand_urls)
+            )
+
+        grouped_reps = grouped_reps[:top_k]
         if not grouped_reps:
             return []
 
@@ -627,6 +741,7 @@ class FingerprintDB:
             track_id,
             meta,
             gkey,
+            parsed_urls,
         ) in enumerate(grouped_reps):
             accuracy_pct = _calc_accuracy_pct(aligned_hits, exact_hits)
             effective_hits = max(0.0, aligned_hits - noise_floor)
@@ -666,10 +781,6 @@ class FingerprintDB:
                 sheet_id, row_gid, sheet_row, sheet_tab=row_tab
             )
             match_time_sec = max(0.0, float(best_dt) * HOP_LENGTH / SAMPLE_RATE)
-            try:
-                parsed_urls = json.loads(meta["all_urls_json"] or "[]")
-            except json.JSONDecodeError:
-                parsed_urls = []
             link_index = int(meta["link_index"] or 1)
             link_count = int(meta["link_count"] or 1)
             matched_links = min(link_count, group_matched_counts.get(gkey, 1))

@@ -49,6 +49,9 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
         )
         embed.add_field(name="Era", value=best.era or "Unknown", inline=True)
         embed.add_field(
+            name="Sheet", value=best.sheet_tab or "Unreleased", inline=True
+        )
+        embed.add_field(
             name="Timestamp", value=_fmt_mmss(best.match_time_sec), inline=True
         )
         acc_text = f"{_fmt_pct(best.accuracy_pct)} ({best.confidence.title()})"
@@ -63,8 +66,6 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
             acc_text += ", " + ", ".join(mod_parts)
         embed.add_field(name="Accuracy", value=acc_text, inline=True)
         avail_text = f"{best.available_length or '-'} · {best.quality or '-'}"
-        if best.sheet_tab and best.sheet_tab != "Unreleased":
-            avail_text = f"[{best.sheet_tab}] {avail_text}"
         if best.link_count > 1:
             avail_text += f" (Clip {best.link_index}/{best.link_count})"
         embed.add_field(
@@ -89,8 +90,9 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
             )
             link_parts.append(f"[{clip_lbl}]({best.primary_url})")
         if best.sheet_url:
+            tab_label = best.sheet_tab or "Unreleased"
             row_label = f"Row #{best.sheet_row}" if best.sheet_row else "Row"
-            link_parts.append(f"[Sheet {row_label}]({best.sheet_url})")
+            link_parts.append(f"[{tab_label} {row_label}]({best.sheet_url})")
         if link_parts:
             embed.add_field(
                 name="Links", value=" · ".join(link_parts), inline=False
@@ -108,9 +110,9 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
         ]
         if close_others:
             lines = [
-                f"• [{_truncate(c.name, 60)}]({c.primary_url}) ({c.era or '?'}, {_fmt_pct(c.accuracy_pct)})"
+                f"• [{_truncate(c.name, 60)}]({c.primary_url}) ({c.era or '?'}, {c.sheet_tab or 'Unreleased'}, {_fmt_pct(c.accuracy_pct)})"
                 if c.primary_url
-                else f"• {_truncate(c.name, 60)} ({c.era or '?'}, {_fmt_pct(c.accuracy_pct)})"
+                else f"• {_truncate(c.name, 60)} ({c.era or '?'}, {c.sheet_tab or 'Unreleased'}, {_fmt_pct(c.accuracy_pct)})"
                 for c in close_others
             ]
             embed.add_field(
@@ -127,13 +129,13 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
     embed = discord.Embed(
         title="No Confident Match Found",
         description=(
-            "Could not confidently match this clip to an indexed Yeat Unreleased track."
+            "Could not confidently match this clip to an indexed Yeat track."
         ),
         color=discord.Color.orange(),
     )
     if response.candidates:
         lines = [
-            f"• {_truncate(c.name, 60)} ({c.era or '?'}, {_fmt_pct(c.accuracy_pct)})"
+            f"• {_truncate(c.name, 60)} ({c.era or '?'}, {c.sheet_tab or 'Unreleased'}, {_fmt_pct(c.accuracy_pct)})"
             for c in response.candidates[:3]
         ]
         embed.add_field(
