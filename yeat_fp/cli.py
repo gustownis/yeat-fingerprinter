@@ -29,6 +29,12 @@ def _fmt_mmss(seconds: float) -> str:
     return f"{secs // 60}:{secs % 60:02d}"
 
 
+def _fmt_pct(pct: float) -> str:
+    if pct >= 99.95:
+        return "100%"
+    return f"{pct:.1f}%"
+
+
 def _is_url(value: str) -> bool:
     low = value.lower()
     return low.startswith("http://") or low.startswith("https://")
@@ -149,13 +155,17 @@ def identify(
             f"[bold green]MATCH:[/bold green] {best.name} "
             f"([cyan]{best.era or 'Unknown Era'}[/cyan]) "
             f"@ [bold]{_fmt_mmss(best.match_time_sec)}[/bold] "
-            f"({best.aligned_hits} aligned hits, {best.confidence} confidence, "
-            f"{resp.elapsed_ms:.1f} ms)"
+            f"([bold]{_fmt_pct(best.accuracy_pct)}[/bold] match, "
+            f"{best.confidence} confidence, {resp.elapsed_ms:.1f} ms)"
         )
+        if best.primary_url:
+            console.print(f"  Audio: {best.primary_url}", overflow="ignore", no_wrap=True)
+        if best.sheet_url:
+            console.print(f"  Sheet: {best.sheet_url}", overflow="ignore", no_wrap=True)
     else:
         console.print(
             f"[yellow]No confident match[/yellow] (query {resp.query_duration_sec:.1f}s, "
-            f"{resp.query_landmarks} landmarks, {resp.elapsed_ms:.1f} ms). Top candidates:"
+            f"{resp.elapsed_ms:.1f} ms). Top candidates:"
         )
 
     table = Table(show_header=True)
@@ -163,8 +173,9 @@ def identify(
     table.add_column("Track")
     table.add_column("Era")
     table.add_column("Offset", justify="right")
-    table.add_column("Hits", justify="right")
+    table.add_column("Match", justify="right")
     table.add_column("Type / Quality")
+    table.add_column("Row", justify="right")
     table.add_column("Link")
     for idx, c in enumerate(resp.candidates, start=1):
         table.add_row(
@@ -172,8 +183,9 @@ def identify(
             c.name,
             c.era or "-",
             _fmt_mmss(c.match_time_sec),
-            str(c.aligned_hits),
+            _fmt_pct(c.accuracy_pct),
             f"{c.available_length} · {c.quality}",
+            f"#{c.sheet_row}" if c.sheet_row else "-",
             c.primary_url,
         )
     console.print(table)

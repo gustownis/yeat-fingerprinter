@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -10,8 +11,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import DSP_VERSION, HOP_LENGTH, SAMPLE_RATE
+from .config import (
+    DEFAULT_SHEET_GID,
+    DEFAULT_SHEET_ID,
+    DSP_VERSION,
+    HOP_LENGTH,
+    SAMPLE_RATE,
+)
 from .sheet import TrackEntry
+
+
+def build_sheet_row_url(sheet_id: str, sheet_gid: str, sheet_row: int) -> str:
+    """Build a direct Google Sheets link jumping to the track's Name cell."""
+    if sheet_row <= 0:
+        return ""
+    return (
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
+        f"/edit?gid={sheet_gid}#gid={sheet_gid}&range=B{sheet_row}"
+    )
 
 
 @dataclass(slots=True)
@@ -20,6 +37,7 @@ class MatchResult:
 
     track_id: int
     source_key: str
+    sheet_row: int
     name: str
     era: str
     available_length: str
@@ -30,10 +48,12 @@ class MatchResult:
     og_file_leak_date: str
     notes: str
     primary_url: str
+    sheet_url: str
     aligned_hits: int
     exact_hits: int
     total_hits: int
     match_time_sec: float
+    accuracy_pct: float
     confidence: str
     is_confident: bool
 
@@ -42,6 +62,7 @@ class MatchResult:
         return {
             "track_id": self.track_id,
             "source_key": self.source_key,
+            "sheet_row": self.sheet_row,
             "name": self.name,
             "era": self.era,
             "available_length": self.available_length,
@@ -52,10 +73,12 @@ class MatchResult:
             "og_file_leak_date": self.og_file_leak_date,
             "notes": self.notes,
             "primary_url": self.primary_url,
+            "sheet_url": self.sheet_url,
             "aligned_hits": self.aligned_hits,
             "exact_hits": self.exact_hits,
             "total_hits": self.total_hits,
             "match_time_sec": round(self.match_time_sec, 2),
+            "accuracy_pct": round(self.accuracy_pct, 1),
             "confidence": self.confidence,
             "is_confident": self.is_confident,
         }
@@ -402,6 +425,29 @@ class FingerprintDB:
         ).fetchall()
         meta_by_id = {int(r["id"]): r for r in meta_rows}
 
+        sync_rows = self.conn.execute(
+            "SELECT key, value FROM sync_meta WHERE key IN ('sheet_id', 'sheet_gid')"
+        ).fetchall()
+        sync_info = {r["key"]: r["value"] for r in sync_rows}
+        sheet_id = sync_info.get("sheet_id") or DEFAULT_SHEET_ID
+        sheet_gid = sync_info.get("sheet_gid") or DEFAULT_SHEET_GID
+
+        q = max(1, len(seen_pairs))
+        noise_floor = max(4.0, 0.0022 * q)
+
+        def _calc_accuracy_pct(aligned_hits: int, exact_hits: int) -> float:
+            effective_hits = max(0.0, aligned_hits - noise_floor)
+            effective_ratio = min(1.0, effective_hits / float(q))
+            if effective_hits <= 0.0:
+                pct = min(5.0, (aligned_hits / noise_floor) * 3.0)
+            elif exact_hits / float(q) >= 0.90:
+                pct = 100.0
+            else:
+                density = 1.0 - math.exp(-effective_ratio / 0.05)
+                volume = 1.0 - math.exp(-effective_hits / 15.0)
+                pct = min(99.9, max(5.0, 100.0 * density * volume))
+            return round(pct, 1)
+
         top1_hits = top_scored[0][0]
         top2_hits = top_scored[1][0] if len(top_scored) > 1 else 0
         ratio = top1_hits / max(top2_hits, 1)
@@ -414,25 +460,30 @@ class FingerprintDB:
             if meta is None:
                 continue
 
+            accuracy_pct = _calc_accuracy_pct(aligned_hits, exact_hits)
+            effective_hits = max(0.0, aligned_hits - noise_floor)
             if idx == 0:
-                is_confident = (aligned_hits >= 18) or (
-                    aligned_hits >= 10 and ratio >= 1.8
+                is_confident = (accuracy_pct >= 35.0) or (
+                    effective_hits >= 10.0 and ratio >= 1.8 and aligned_hits >= 10
                 )
             else:
-                is_confident = aligned_hits >= 18
+                is_confident = accuracy_pct >= 35.0
 
-            if aligned_hits >= 35 or (aligned_hits >= 18 and ratio >= 2.2):
+            if accuracy_pct >= 75.0:
                 confidence = "high"
             elif is_confident:
                 confidence = "medium"
             else:
                 confidence = "low"
 
+            sheet_row = int(meta["sheet_row"] or 0)
+            sheet_url = build_sheet_row_url(sheet_id, sheet_gid, sheet_row)
             match_time_sec = max(0.0, float(best_dt) * HOP_LENGTH / SAMPLE_RATE)
             results.append(
                 MatchResult(
                     track_id=track_id,
                     source_key=meta["source_key"],
+                    sheet_row=sheet_row,
                     name=meta["name"],
                     era=meta["era"] or "",
                     available_length=meta["available_length"] or "",
@@ -443,10 +494,12 @@ class FingerprintDB:
                     og_file_leak_date=meta["og_file_leak_date"] or "",
                     notes=meta["notes"] or "",
                     primary_url=meta["primary_url"] or "",
+                    sheet_url=sheet_url,
                     aligned_hits=aligned_hits,
                     exact_hits=exact_hits,
                     total_hits=total_hits,
                     match_time_sec=match_time_sec,
+                    accuracy_pct=accuracy_pct,
                     confidence=confidence,
                     is_confident=is_confident,
                 )

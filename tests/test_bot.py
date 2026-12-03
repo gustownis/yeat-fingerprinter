@@ -12,10 +12,16 @@ from yeat_fp.bot import YeatBot, build_identify_embed
 from yeat_fp.db import MatchResult
 
 
-def _sample_match(name: str = "Grind", hits: int = 42, confident: bool = True) -> MatchResult:
+def _sample_match(
+    name: str = "Grind",
+    hits: int = 42,
+    pct: float = 95.4,
+    confident: bool = True,
+) -> MatchResult:
     return MatchResult(
         track_id=1,
         source_key="pillows:" + ("a" * 32),
+        sheet_row=4,
         name=name,
         era="530",
         available_length="OG File",
@@ -26,10 +32,12 @@ def _sample_match(name: str = "Grind", hits: int = 42, confident: bool = True) -
         og_file_leak_date="Aug 12, 2025",
         notes="X" * 600,
         primary_url="https://pillows.su/f/" + ("a" * 32),
+        sheet_url="https://docs.google.com/spreadsheets/d/test/edit?gid=1#gid=1&range=B4",
         aligned_hits=hits,
         exact_hits=hits - 4,
         total_hits=hits + 10,
         match_time_sec=65.2,
+        accuracy_pct=pct,
         confidence="high" if confident else "low",
         is_confident=confident,
     )
@@ -37,8 +45,8 @@ def _sample_match(name: str = "Grind", hits: int = 42, confident: bool = True) -
 
 class TestDiscordBot(unittest.TestCase):
     def test_build_identify_embed_confident_and_truncation(self) -> None:
-        m1 = _sample_match("Grind", hits=42, confident=True)
-        m2 = _sample_match("Grind [V2]", hits=18, confident=True)
+        m1 = _sample_match("Grind", hits=42, pct=95.4, confident=True)
+        m2 = _sample_match("Grind [V2]", hits=18, pct=38.0, confident=True)
         resp = IdentifyResponse(
             matched=True,
             best=m1,
@@ -50,12 +58,17 @@ class TestDiscordBot(unittest.TestCase):
         embed = build_identify_embed(resp)
         self.assertEqual(embed.title, "Grind")
         self.assertLessEqual(len(embed.title or ""), 256)
+        acc_field = next(f for f in embed.fields if f.name == "Accuracy")
+        self.assertIn("%", acc_field.value)
+        self.assertNotIn("hits", acc_field.value)
+        links_field = next(f for f in embed.fields if f.name == "Links")
+        self.assertIn("&range=B4", links_field.value)
         notes_field = next(f for f in embed.fields if f.name == "Notes")
         self.assertLessEqual(len(notes_field.value), 300)
         self.assertTrue(any(f.name == "Other Close Versions" for f in embed.fields))
 
     def test_build_identify_embed_no_match(self) -> None:
-        weak = _sample_match("Weak Candidate", hits=4, confident=False)
+        weak = _sample_match("Weak Candidate", hits=4, pct=2.5, confident=False)
         resp = IdentifyResponse(
             matched=False,
             best=weak,

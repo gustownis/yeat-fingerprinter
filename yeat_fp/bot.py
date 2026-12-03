@@ -23,6 +23,12 @@ def _fmt_mmss(seconds: float) -> str:
     return f"{secs // 60}:{secs % 60:02d}"
 
 
+def _fmt_pct(pct: float) -> str:
+    if pct >= 99.95:
+        return "100%"
+    return f"{pct:.1f}%"
+
+
 def _truncate(text: str, limit: int) -> str:
     cleaned = " ".join(text.split())
     if len(cleaned) <= limit:
@@ -46,8 +52,8 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
             name="Timestamp", value=_fmt_mmss(best.match_time_sec), inline=True
         )
         embed.add_field(
-            name="Confidence",
-            value=f"{best.confidence.title()} ({best.aligned_hits} hits)",
+            name="Accuracy",
+            value=f"{_fmt_pct(best.accuracy_pct)} ({best.confidence.title()})",
             inline=True,
         )
         embed.add_field(
@@ -63,6 +69,17 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
             leak_info = f"{leak_info} (OG: {best.og_file_leak_date})"
         embed.add_field(name="Leak Date", value=_truncate(leak_info, 256), inline=True)
 
+        link_parts: list[str] = []
+        if best.primary_url:
+            link_parts.append(f"[Audio]({best.primary_url})")
+        if best.sheet_url:
+            row_label = f"Row #{best.sheet_row}" if best.sheet_row else "Row"
+            link_parts.append(f"[Sheet {row_label}]({best.sheet_url})")
+        if link_parts:
+            embed.add_field(
+                name="Links", value=" · ".join(link_parts), inline=False
+            )
+
         if best.notes:
             embed.add_field(
                 name="Notes", value=_truncate(best.notes, 300), inline=False
@@ -71,13 +88,13 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
         close_others = [
             c
             for c in response.candidates[1:4]
-            if c.aligned_hits >= 10
+            if c.accuracy_pct >= 12.0
         ]
         if close_others:
             lines = [
-                f"• [{_truncate(c.name, 60)}]({c.primary_url}) ({c.era or '?'}, {c.aligned_hits} hits)"
+                f"• [{_truncate(c.name, 60)}]({c.primary_url}) ({c.era or '?'}, {_fmt_pct(c.accuracy_pct)})"
                 if c.primary_url
-                else f"• {_truncate(c.name, 60)} ({c.era or '?'}, {c.aligned_hits} hits)"
+                else f"• {_truncate(c.name, 60)} ({c.era or '?'}, {_fmt_pct(c.accuracy_pct)})"
                 for c in close_others
             ]
             embed.add_field(
@@ -100,7 +117,7 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
     )
     if response.candidates:
         lines = [
-            f"• {_truncate(c.name, 60)} ({c.era or '?'}, {c.aligned_hits} hits)"
+            f"• {_truncate(c.name, 60)} ({c.era or '?'}, {_fmt_pct(c.accuracy_pct)})"
             for c in response.candidates[:3]
         ]
         embed.add_field(

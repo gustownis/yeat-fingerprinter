@@ -97,6 +97,8 @@ class TestFingerprintAndDB(unittest.TestCase):
                 top = matches[0]
                 self.assertEqual(top.name, "Song Beta")
                 self.assertTrue(top.is_confident)
+                self.assertGreaterEqual(top.accuracy_pct, 40.0)
+                self.assertTrue(top.sheet_url.endswith("&range=B3"))
                 self.assertAlmostEqual(top.match_time_sec, 8.0, delta=0.5)
 
                 # Pure random noise should not produce a confident match
@@ -106,6 +108,7 @@ class TestFingerprintAndDB(unittest.TestCase):
                 noise_matches = db.identify(fingerprint_pcm(pure_noise), top_k=3)
                 if noise_matches:
                     self.assertFalse(noise_matches[0].is_confident)
+                    self.assertLess(noise_matches[0].accuracy_pct, 15.0)
 
 
 if __name__ == "__main__":

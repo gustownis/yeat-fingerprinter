@@ -172,6 +172,8 @@ async def sync_sheet(
                     raise
 
         db.set_sync_meta("last_sync_at", datetime.now(timezone.utc).isoformat())
+        db.set_sync_meta("sheet_id", resolved_sheet_id)
+        db.set_sync_meta("sheet_gid", resolved_gid)
         db.set_sync_meta("excluded_non_yeat", str(len(parsed.excluded_non_yeat)))
         db.set_sync_meta("skipped_no_link", str(len(parsed.skipped_no_link)))
     finally:
