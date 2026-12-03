@@ -148,6 +148,11 @@ async def sync_sheet(
     db = FingerprintDB(resolved_db)
     try:
         existing = db.get_existing_statuses()
+        indexed_released_rows = (
+            db.get_indexed_sheet_rows("Released")
+            if norm_tab in {"released", "all"}
+            else set()
+        )
         to_process: list[TrackEntry] = []
         already_indexed = 0
         skipped_prev_failed = 0
@@ -156,6 +161,13 @@ async def sync_sheet(
             status = existing.get(entry.source_key)
             if status == "indexed" and not force:
                 db.upsert_track_metadata_only(entry)
+                already_indexed += 1
+                continue
+            if (
+                entry.sheet_tab == "Released"
+                and entry.sheet_row in indexed_released_rows
+                and not force
+            ):
                 already_indexed += 1
                 continue
             if status == "failed" and not retry_failed and not force:

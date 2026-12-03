@@ -29,6 +29,9 @@ python -m yeat_fp sync
 python -m yeat_fp sync --tab released
 python -m yeat_fp sync --tab all
 
+# Index clean local official rips (excluding custom masters) matched to Released sheet
+python -m yeat_fp index-local "D:\music\Yeat - Lyfë (FLAC) [24-Bit 44.1-kHz]"
+
 # Build/rebuild fast memory-mapped NumPy index manually (also runs automatically after sync)
 python -m yeat_fp build-index
 

@@ -456,3 +456,45 @@ def bot(
     from .bot import run_bot
 
     run_bot(db_path=db, guild_id=guild_id, auto_sync_hours=auto_sync_hours)
+
+
+@app.command("index-local")
+def index_local(
+    dirs: list[Path] = typer.Argument(
+        ..., help="One or more local album/track folders to index."
+    ),
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite fingerprint database."
+    ),
+    sheet_id: Optional[str] = typer.Option(
+        None, "--sheet-id", help="Google Sheets document ID."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview sheet matching and filtering without indexing."
+    ),
+    recursive: bool = typer.Option(
+        False, "--recursive", help="Recursively scan subdirectories."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Re-fingerprint tracks already in DB."
+    ),
+    no_index: bool = typer.Option(
+        False, "--no-index", help="Skip rebuilding the fast memory-mapped NumPy index."
+    ),
+) -> None:
+    """Index clean official local rips (excluding custom masters) matched to Released sheet."""
+    from .local_index import index_local_folders, print_local_summary
+
+    summary = asyncio.run(
+        index_local_folders(
+            dirs,
+            db_path=db,
+            sheet_id=sheet_id,
+            recursive=recursive,
+            dry_run=dry_run,
+            force=force,
+            rebuild_index=not no_index,
+            console=console,
+        )
+    )
+    print_local_summary(summary, console, dry_run=dry_run)

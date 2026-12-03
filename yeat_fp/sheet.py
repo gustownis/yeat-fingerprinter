@@ -511,3 +511,71 @@ async def fetch_released_tracks(
     return parse_released_csv(
         resp.text, sheet_gid=gid, include_ytdlp=include_ytdlp
     )
+
+
+def parse_all_released_yeat_rows(
+    csv_text: str, sheet_gid: str = RELEASED_SHEET_GID
+) -> list[TrackEntry]:
+    """Return all Yeat rows from the Released tab (including Spotify/Apple-only rows)."""
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    if not rows:
+        return []
+    header_idx, col_map = _locate_released_columns(rows)
+    out: list[TrackEntry] = []
+    for offset, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
+        track_type = _cell(row, col_map, "track_type")
+        full_name_cell = _cell(row, col_map, "name")
+        if not track_type or len(track_type) > 40 or not full_name_cell:
+            continue
+        if not has_yeat_vocals(full_name_cell):
+            continue
+        rel_era = _cell(row, col_map, "rel_era")
+        rec_era = _cell(row, col_map, "rec_era")
+        era = rel_era or rec_era
+        all_urls = _dedupe_preserve(_URL_RE.findall(_cell(row, col_map, "links")))
+        rel_date = _cell(row, col_map, "date")
+        out.append(
+            TrackEntry(
+                source_key=f"released:row:{offset}",
+                sheet_row=offset,
+                era=era,
+                name=format_display_name(full_name_cell),
+                full_name_cell=full_name_cell,
+                notes=_cell(row, col_map, "notes"),
+                track_length=_cell(row, col_map, "track_length"),
+                file_date=rel_date,
+                first_preview="",
+                leak_date=rel_date,
+                og_file_leak_date="N/A",
+                track_type=track_type,
+                available_length="Released",
+                quality=_cell(row, col_map, "streaming") or "Released",
+                primary_url=all_urls[0] if all_urls else "",
+                sheet_tab="Released",
+                sheet_gid=sheet_gid,
+                group_key=f"song:released:row:{offset}",
+                all_urls=all_urls,
+            )
+        )
+    return out
+
+
+async def fetch_all_released_yeat_rows(
+    sheet_id: str = DEFAULT_SHEET_ID,
+    gid: str = RELEASED_SHEET_GID,
+    timeout: float = 30.0,
+) -> list[TrackEntry]:
+    """Fetch all Yeat rows from the Released tab for local-rip metadata matching."""
+    url = (
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
+        f"/export?format=csv&gid={gid}"
+    )
+    async with httpx.AsyncClient(
+        headers={"User-Agent": "Mozilla/5.0"},
+        follow_redirects=True,
+        timeout=timeout,
+        http2=False,
+    ) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+    return parse_all_released_yeat_rows(resp.text, sheet_gid=gid)

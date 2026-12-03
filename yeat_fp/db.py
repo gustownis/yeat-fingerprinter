@@ -256,6 +256,14 @@ class FingerprintDB:
         rows = self.conn.execute("SELECT source_key, status FROM tracks").fetchall()
         return {r["source_key"]: r["status"] for r in rows}
 
+    def get_indexed_sheet_rows(self, sheet_tab: str) -> set[int]:
+        """Return sheet_row numbers already indexed for a given sheet tab."""
+        rows = self.conn.execute(
+            "SELECT sheet_row FROM tracks WHERE status = 'indexed' AND sheet_tab = ? AND sheet_row > 0",
+            (sheet_tab,),
+        ).fetchall()
+        return {int(r["sheet_row"]) for r in rows}
+
     def set_sync_meta(self, key: str, value: str) -> None:
         with self.conn:
             self.conn.execute(
