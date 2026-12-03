@@ -1,9 +1,10 @@
-"""Memory-mapped sorted NumPy binary index for sub-50ms fingerprint queries."""
+"""Memory-mapped CSR v2 NumPy index and vectorized delta-t voting."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,11 @@ import numpy as np
 
 from .config import DSP_VERSION
 
+INDEX_VERSION = 2
+
 
 def index_paths_for(db_path: Path) -> tuple[Path, Path, Path]:
-    """Return (hashes.npy, track_t.npy, index.json) sidecar paths for a DB."""
+    """Return legacy v1 sidecar paths (hashes.npy, track_t.npy, index.json)."""
     base = db_path.with_suffix("")
     return (
         Path(f"{base}.hashes.npy"),
@@ -23,91 +26,256 @@ def index_paths_for(db_path: Path) -> tuple[Path, Path, Path]:
     )
 
 
+def csr_paths_for(db_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Return active CSR v2 sidecar paths (uniq_hashes, offsets, track_t, index.json)."""
+    base = db_path.with_suffix("")
+    meta_p = Path(f"{base}.index.json")
+    default = (
+        Path(f"{base}.uniq_hashes.npy"),
+        Path(f"{base}.offsets.npy"),
+        Path(f"{base}.track_t.npy"),
+        meta_p,
+    )
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            files = meta.get("files")
+            if isinstance(files, dict):
+                return (
+                    db_path.parent / files["uniq_hashes"],
+                    db_path.parent / files["offsets"],
+                    db_path.parent / files["track_t"],
+                    meta_p,
+                )
+        except Exception:
+            pass
+    return default
+
+
+def _close_mmap_array(arr: np.ndarray | None) -> None:
+    """Close underlying mmap object on Windows so files can be replaced safely."""
+    if arr is None:
+        return
+    mm = getattr(arr, "_mmap", None)
+    if mm is not None:
+        try:
+            mm.close()
+        except Exception:
+            pass
+
+
 class FastMmapIndex:
-    """Read-only memory-mapped (hash, track_t) index backed by NumPy searchsorted."""
+    """Read-only memory-mapped CSR (uniq_hashes, offsets, track_t) fingerprint index."""
 
     def __init__(
-        self, hashes_path: Path, track_t_path: Path, total_fingerprints: int
+        self,
+        uniq_hashes_path: Path,
+        offsets_path: Path,
+        track_t_path: Path,
+        total_fingerprints: int,
+        *,
+        meta_mtime_ns: int = 0,
+        meta_size: int = 0,
+        size_mb: float = 0.0,
     ) -> None:
-        self.hashes = np.load(str(hashes_path), mmap_mode="r")
-        self.track_t = np.load(str(track_t_path), mmap_mode="r")
+        self.uniq_hashes: np.ndarray = np.load(str(uniq_hashes_path), mmap_mode="r")
+        self.offsets: np.ndarray = np.load(str(offsets_path), mmap_mode="r")
+        self.track_t: np.ndarray = np.load(str(track_t_path), mmap_mode="r")
         self.total_fingerprints = total_fingerprints
+        self.meta_mtime_ns = meta_mtime_ns
+        self.meta_size = meta_size
+        self.index_version = INDEX_VERSION
+        self.size_mb = size_mb
+
+    def close(self) -> None:
+        """Release all memory-mapped file handles."""
+        _close_mmap_array(self.uniq_hashes)
+        _close_mmap_array(self.offsets)
+        _close_mmap_array(self.track_t)
+        self.uniq_hashes = np.empty((0,), dtype=np.uint32)
+        self.offsets = np.zeros((1,), dtype=np.uint32)
+        self.track_t = np.empty((0,), dtype=np.uint32)
 
     @classmethod
     def load_if_fresh(
         cls, db_path: Path, expected_count: int
     ) -> FastMmapIndex | None:
-        """Load sidecar mmap arrays if they exist and match the DB's landmark count."""
-        hashes_p, track_t_p, meta_p = index_paths_for(db_path)
-        if not (hashes_p.is_file() and track_t_p.is_file() and meta_p.is_file()):
+        """Load CSR v2 mmap arrays if they exist and match the DB landmark count."""
+        if expected_count <= 0:
+            return None
+        uniq_p, off_p, tt_p, meta_p = csr_paths_for(db_path)
+        if not (
+            uniq_p.is_file() and off_p.is_file() and tt_p.is_file() and meta_p.is_file()
+        ):
             return None
         try:
+            st = meta_p.stat()
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
         except Exception:
             return None
         if meta.get("dsp_version") != DSP_VERSION:
             return None
+        if int(meta.get("index_version", 1)) != INDEX_VERSION:
+            return None
         if int(meta.get("total_fingerprints", -1)) != expected_count:
             return None
-        if expected_count == 0:
-            return None
         try:
-            return cls(hashes_p, track_t_p, expected_count)
+            size_mb = round(
+                (uniq_p.stat().st_size + off_p.stat().st_size + tt_p.stat().st_size)
+                / (1024 * 1024),
+                2,
+            )
+            return cls(
+                uniq_p,
+                off_p,
+                tt_p,
+                expected_count,
+                meta_mtime_ns=st.st_mtime_ns,
+                meta_size=st.st_size,
+                size_mb=size_mb,
+            )
         except Exception:
             return None
+
+    def _gather_hits(
+        self, query_pairs: list[tuple[int, int]]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Binary-search unique hashes and return matched (track_ids, shifted_delta_t)."""
+        if not query_pairs or len(self.uniq_hashes) == 0:
+            empty = np.empty((0,), dtype=np.int64)
+            return empty, empty
+
+        q_arr = np.asarray(query_pairs, dtype=np.int64)
+        q_h = q_arr[:, 0].astype(np.uint32)
+        q_t = q_arr[:, 1]
+
+        idx = np.searchsorted(self.uniq_hashes, q_h, side="left")
+        valid = idx < len(self.uniq_hashes)
+        if np.any(valid):
+            valid[valid] &= self.uniq_hashes[idx[valid]] == q_h[valid]
+        idx = idx[valid]
+        if idx.size == 0:
+            empty = np.empty((0,), dtype=np.int64)
+            return empty, empty
+        qt_v = q_t[valid]
+
+        l_bounds = self.offsets[idx].astype(np.int64)
+        r_bounds = self.offsets[idx + 1].astype(np.int64)
+        counts = r_bounds - l_bounds
+        total_hits = int(counts.sum())
+        if total_hits == 0:
+            empty = np.empty((0,), dtype=np.int64)
+            return empty, empty
+
+        out_tt = np.empty(total_hits, dtype=np.uint32)
+        pos = 0
+        for a, b in zip(l_bounds.tolist(), r_bounds.tolist()):
+            n = b - a
+            out_tt[pos : pos + n] = self.track_t[a:b]
+            pos += n
+
+        matched_qt = np.repeat(qt_v, counts)
+        out_i64 = out_tt.astype(np.int64)
+        track_ids = out_i64 >> 16
+        db_t = out_i64 & 0xFFFF
+        delta_shifted = db_t - matched_qt + 65536
+        ok = (delta_shifted >= 0) & (delta_shifted < 131072)
+        if not np.all(ok):
+            track_ids = track_ids[ok]
+            delta_shifted = delta_shifted[ok]
+        return track_ids, delta_shifted
+
+    def query_top_tracks(
+        self, query_pairs: list[tuple[int, int]], raw_limit: int = 25
+    ) -> list[tuple[int, int, int, int, int]]:
+        """Vectorized C/NumPy lookup + ±1 frame smoothed offset voting.
+
+        Returns sorted list of (best_smoothed, best_exact, total_hits, best_dt, track_id).
+        """
+        track_ids, delta_shifted = self._gather_hits(query_pairs)
+        if track_ids.size == 0:
+            return []
+
+        keys = (track_ids << 18) | delta_shifted
+        uk, uc = np.unique(keys, return_counts=True)
+
+        # ±1 frame smoothing directly on sorted (track_id << 18) | delta_shifted keys.
+        # Since delta_shifted < 131072, uk[i] + 1 never crosses into the next track_id.
+        sm = uc.copy()
+        if uk.size > 1:
+            adj = (uk[1:] == uk[:-1] + 1) & ((uk[:-1] & 0x3FFFF) < 131071)
+            if np.any(adj):
+                sm[1:] += np.where(adj, uc[:-1], 0)
+                sm[:-1] += np.where(adj, uc[1:], 0)
+
+        u_tids = uk >> 18
+        t_change = np.empty(uk.size, dtype=np.bool_)
+        t_change[0] = True
+        if uk.size > 1:
+            t_change[1:] = u_tids[1:] != u_tids[:-1]
+
+        grp_starts = np.flatnonzero(t_change)
+        grp_ends = np.empty_like(grp_starts)
+        grp_ends[:-1] = grp_starts[1:]
+        grp_ends[-1] = uk.size
+
+        grp_tids = u_tids[grp_starts]
+        grp_totals = np.add.reduceat(uc, grp_starts)
+        grp_max_sm = np.maximum.reduceat(sm, grp_starts)
+
+        pool_k = min(len(grp_tids), max(raw_limit * 3, 64))
+        if pool_k < len(grp_tids):
+            cand_idx = np.argpartition(grp_max_sm, -pool_k)[-pool_k:]
+        else:
+            cand_idx = np.arange(len(grp_tids))
+
+        results: list[tuple[int, int, int, int, int]] = []
+        for gi in cand_idx.tolist():
+            s0 = int(grp_starts[gi])
+            s1 = int(grp_ends[gi])
+            sub_sm = sm[s0:s1]
+            sub_uc = uc[s0:s1]
+            best_local = int(np.lexsort((sub_uc, sub_sm))[-1])
+            results.append(
+                (
+                    int(sub_sm[best_local]),
+                    int(sub_uc[best_local]),
+                    int(grp_totals[gi]),
+                    int((uk[s0 + best_local] & 0x3FFFF) - 65536),
+                    int(grp_tids[gi]),
+                )
+            )
+        results.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return results[:raw_limit]
 
     def query_offsets(
         self, query_pairs: list[tuple[int, int]]
     ) -> dict[int, Counter[int]]:
-        """Vectorized binary search and delta-t offset histogramming in C/NumPy."""
-        if not query_pairs or len(self.hashes) == 0:
-            return {}
-
-        q_arr = np.asarray(query_pairs, dtype=np.int64)
-        q_hashes = q_arr[:, 0].astype(np.uint32)
-        q_times = q_arr[:, 1]
-
-        left = np.searchsorted(self.hashes, q_hashes, side="left")
-        right = np.searchsorted(self.hashes, q_hashes, side="right")
-        hit_idx = np.flatnonzero(right > left)
-        if hit_idx.size == 0:
-            return {}
-
-        counts = right[hit_idx] - left[hit_idx]
-        matched_track_t = np.concatenate(
-            [
-                self.track_t[int(l) : int(r)]
-                for l, r in zip(left[hit_idx].tolist(), right[hit_idx].tolist())
-            ]
-        ).astype(np.int64)
-        matched_qt = np.repeat(q_times[hit_idx], counts)
-
-        track_ids = matched_track_t >> 16
-        db_t = matched_track_t & 0xFFFF
-        delta_shifted = db_t - matched_qt + 65536
-        valid = (delta_shifted >= 0) & (delta_shifted < 131072)
-        if not np.all(valid):
-            track_ids = track_ids[valid]
-            delta_shifted = delta_shifted[valid]
+        """Compatibility helper returning per-track delta-t histograms."""
+        track_ids, delta_shifted = self._gather_hits(query_pairs)
         if track_ids.size == 0:
             return {}
-
         keys = (track_ids << 18) | delta_shifted
         uniq_keys, hit_counts = np.unique(keys, return_counts=True)
-
         offsets: dict[int, Counter[int]] = defaultdict(Counter)
         for k, cnt in zip(uniq_keys.tolist(), hit_counts.tolist()):
-            tid = k >> 18
-            dt = (k & 0x3FFFF) - 65536
-            offsets[tid][dt] = cnt
+            offsets[k >> 18][(k & 0x3FFFF) - 65536] = cnt
         return offsets
 
 
 def build_mmap_index_from_conn(
     conn: sqlite3.Connection, db_path: Path
 ) -> dict[str, Any]:
-    """Stream sorted fingerprints from SQLite into memory-mapped .npy files."""
-    hashes_p, track_t_p, meta_p = index_paths_for(db_path)
+    """Stream sorted fingerprints from SQLite into compact CSR v2 .npy sidecars."""
+    base = db_path.with_suffix("")
+    stem = db_path.stem
+    meta_p = Path(f"{base}.index.json")
+    gen = time.time_ns()
+
+    uniq_p = db_path.parent / f"{stem}.g{gen}.uniq_hashes.npy"
+    off_p = db_path.parent / f"{stem}.g{gen}.offsets.npy"
+    tt_p = db_path.parent / f"{stem}.g{gen}.track_t.npy"
+
     row = conn.execute("SELECT COUNT(*) AS cnt FROM fingerprints").fetchone()
     count = int(row["cnt"] if isinstance(row, sqlite3.Row) else row[0])
 
@@ -118,44 +286,101 @@ def build_mmap_index_from_conn(
         row_sum["s"] if isinstance(row_sum, sqlite3.Row) else row_sum[0]
     )
 
-    tmp_hashes = Path(f"{hashes_p}.tmp.npy")
-    tmp_track_t = Path(f"{track_t_p}.tmp.npy")
+    tmp_uniq = Path(f"{uniq_p}.tmp.npy")
+    tmp_off = Path(f"{off_p}.tmp.npy")
+    tmp_tt = Path(f"{tt_p}.tmp.npy")
 
+    uniq_count = 0
     if count == 0:
-        np.save(str(tmp_hashes), np.empty((0,), dtype=np.uint32))
-        np.save(str(tmp_track_t), np.empty((0,), dtype=np.uint32))
+        np.save(str(tmp_uniq), np.empty((0,), dtype=np.uint32))
+        np.save(str(tmp_off), np.zeros((1,), dtype=np.uint32))
+        np.save(str(tmp_tt), np.empty((0,), dtype=np.uint32))
     else:
-        mm_h = np.lib.format.open_memmap(
-            str(tmp_hashes), mode="w+", dtype=np.uint32, shape=(count,)
-        )
         mm_t = np.lib.format.open_memmap(
-            str(tmp_track_t), mode="w+", dtype=np.uint32, shape=(count,)
+            str(tmp_tt), mode="w+", dtype=np.uint32, shape=(count,)
         )
+        uniq_chunks: list[np.ndarray] = []
+        off_chunks: list[np.ndarray] = []
+        prev_hash: int | None = None
+
         cur = conn.execute("SELECT hash, track_t FROM fingerprints")
         pos = 0
         batch_size = 500_000
-        while True:
-            rows = cur.fetchmany(batch_size)
-            if not rows:
-                break
-            arr = np.asarray(rows, dtype=np.uint32)
-            n = len(arr)
-            mm_h[pos : pos + n] = arr[:, 0]
-            mm_t[pos : pos + n] = arr[:, 1]
-            pos += n
-        mm_h.flush()
-        mm_t.flush()
-        del mm_h, mm_t
+        try:
+            while True:
+                rows = cur.fetchmany(batch_size)
+                if not rows:
+                    break
+                arr = np.asarray(rows, dtype=np.uint32)
+                n = len(arr)
+                h_col = arr[:, 0]
+                mm_t[pos : pos + n] = arr[:, 1]
 
-    tmp_hashes.replace(hashes_p)
-    tmp_track_t.replace(track_t_p)
+                change_pos: list[np.ndarray] = []
+                if prev_hash is None or int(h_col[0]) != prev_hash:
+                    change_pos.append(np.asarray([0], dtype=np.int64))
+                if n > 1:
+                    inner = np.flatnonzero(h_col[1:] != h_col[:-1]) + 1
+                    if inner.size:
+                        change_pos.append(inner)
+                if change_pos:
+                    idx_arr = (
+                        change_pos[0]
+                        if len(change_pos) == 1
+                        else np.concatenate(change_pos)
+                    )
+                    uniq_chunks.append(h_col[idx_arr].astype(np.uint32))
+                    off_chunks.append((idx_arr + pos).astype(np.uint32))
 
+                prev_hash = int(h_col[-1])
+                pos += n
+            mm_t.flush()
+        finally:
+            _close_mmap_array(mm_t)
+            del mm_t
+
+        uniq_arr = np.concatenate(uniq_chunks) if uniq_chunks else np.empty((0,), dtype=np.uint32)
+        off_arr = (
+            np.concatenate([*off_chunks, np.asarray([pos], dtype=np.uint32)])
+            if off_chunks
+            else np.zeros((1,), dtype=np.uint32)
+        )
+        uniq_count = int(uniq_arr.size)
+        np.save(str(tmp_uniq), uniq_arr)
+        np.save(str(tmp_off), off_arr)
+
+    tmp_uniq.replace(uniq_p)
+    tmp_off.replace(off_p)
+    tmp_tt.replace(tt_p)
+
+    size_mb = round(
+        (uniq_p.stat().st_size + off_p.stat().st_size + tt_p.stat().st_size)
+        / (1024 * 1024),
+        2,
+    )
     meta = {
+        "index_version": INDEX_VERSION,
         "total_fingerprints": indexed_sum if indexed_sum > 0 else count,
         "rows_written": count,
+        "unique_hashes": uniq_count,
         "dsp_version": DSP_VERSION,
+        "size_mb": size_mb,
+        "files": {
+            "uniq_hashes": uniq_p.name,
+            "offsets": off_p.name,
+            "track_t": tt_p.name,
+        },
     }
-    meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    size_mb = round((hashes_p.stat().st_size + track_t_p.stat().st_size) / (1024 * 1024), 2)
-    meta["size_mb"] = size_mb
+    tmp_meta = Path(f"{meta_p}.tmp")
+    tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    tmp_meta.replace(meta_p)
+
+    # Best-effort cleanup of older index generations and legacy hashes.npy
+    active_names = {uniq_p.name, off_p.name, tt_p.name}
+    for old_p in db_path.parent.glob(f"{stem}.*.npy"):
+        if old_p.name not in active_names:
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError:
+                pass
     return meta

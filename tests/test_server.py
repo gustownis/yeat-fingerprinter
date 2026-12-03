@@ -56,8 +56,11 @@ class TestHTTPServer(unittest.TestCase):
                     ) as client:
                         r_health = await client.get("/health")
                         self.assertEqual(r_health.status_code, 200)
-                        self.assertEqual(r_health.json()["unique_songs"], 1)
-                        self.assertTrue(r_health.json()["fast_index_ready"])
+                        hjson = r_health.json()
+                        self.assertEqual(hjson["unique_songs"], 1)
+                        self.assertTrue(hjson["fast_index_ready"])
+                        self.assertEqual(hjson["fast_index_version"], 2)
+                        self.assertEqual(hjson["unreleased_clips"], 1)
 
                         self.assertEqual((await client.get("/stats")).status_code, 401)
                         self.assertEqual(
@@ -74,15 +77,22 @@ class TestHTTPServer(unittest.TestCase):
                         )
                         self.assertEqual(r_bad.status_code, 400)
 
-                        r_ok = await client.post(
-                            "/identify",
-                            headers={"X-API-Key": "secret123"},
-                            files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+                        # Parallel /identify requests verify thread-safety
+                        concurrent = await asyncio.gather(
+                            *[
+                                client.post(
+                                    "/identify",
+                                    headers={"X-API-Key": "secret123"},
+                                    files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+                                )
+                                for _ in range(4)
+                            ]
                         )
-                        self.assertEqual(r_ok.status_code, 200)
-                        payload = r_ok.json()
-                        self.assertTrue(payload["matched"])
-                        self.assertEqual(payload["best"]["name"], "Song Alpha")
+                        for r_ok in concurrent:
+                            self.assertEqual(r_ok.status_code, 200)
+                            payload = r_ok.json()
+                            self.assertTrue(payload["matched"])
+                            self.assertEqual(payload["best"]["name"], "Song Alpha")
 
             asyncio.run(_run())
 

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -351,6 +354,268 @@ def _download_ytdlp_to_file(
         shutil.rmtree(tmpdir, ignore_errors=True)
         return final_path, True
     return downloaded, False
+
+
+_TRACK_LEN_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})$")
+_YT_BRACKET_RE = re.compile(r"[\[\(][^\]\)]*[\]\)]")
+_YT_FORBIDDEN_WORDS = (
+    r"\bslowed\b",
+    r"\breverb\b",
+    r"\bsped\s*up\b",
+    r"\bspeed\s*up\b",
+    r"\bnightcore\b",
+    r"\bremix\b",
+    r"\binstrumental\b",
+    r"\bkaraoke\b",
+    r"\b8d\b",
+    r"\btype\s*beat\b",
+    r"\blive\b",
+    r"\bconcert\b",
+    r"\breaction\b",
+    r"\bsnippet\b",
+    r"\bloop(?:ed)?\b",
+    r"\bclean\s*version\b",
+    r"\bacapella\b",
+    r"\bbass\s*boosted\b",
+    r"\bmashup\b",
+    r"\bchopped\b",
+    r"\bcover\b",
+)
+
+
+def parse_track_length_sec(track_length: str) -> float | None:
+    """Parse a tracker 'Track Length' string (e.g. '2:34' or '1:02:05') into seconds."""
+    text = (track_length or "").strip()
+    if not text:
+        return None
+    m = _TRACK_LEN_RE.match(text)
+    if not m:
+        return None
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2))
+    seconds = int(m.group(3))
+    if seconds >= 60 or minutes >= 60:
+        return None
+    total = hours * 3600 + minutes * 60 + seconds
+    return float(total) if total > 0 else None
+
+
+def _norm_yt_text(text: str) -> str:
+    s = unicodedata.normalize("NFKD", text)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
+    s = re.sub(r"['\"]", "", s)
+    return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
+
+
+def clean_song_title_for_search(track_name: str) -> str:
+    """Extract clean song title from a tracker Name cell for YouTube lookup."""
+    first_line = (track_name or "").splitlines()[0].strip()
+    stripped = _YT_BRACKET_RE.sub(" ", first_line)
+    # Remove leading non-alphanumeric prefixes (emojis like ⭐️, ✨, etc.)
+    stripped = re.sub(r"^[^a-zA-Z0-9]+", "", stripped)
+    return " ".join(stripped.split())
+
+
+_NOISE_YT_TOKENS = frozenset(
+    {
+        "yeat",
+        "official",
+        "audio",
+        "version",
+        "lyric",
+        "lyrics",
+        "visualizer",
+        "video",
+        "music",
+        "hd",
+        "hq",
+        "explicit",
+        "clean",
+        "topic",
+        "song",
+        "track",
+        "feat",
+        "ft",
+        "with",
+        "prod",
+        "by",
+        "x",
+    }
+)
+
+
+def select_best_youtube_candidate(
+    candidates: list[dict[str, Any]],
+    track_name: str,
+    expected_duration_sec: float | None,
+) -> dict[str, Any] | None:
+    """Pick the cleanest Official Audio / Topic YouTube candidate matching title & duration."""
+    clean_title = clean_song_title_for_search(track_name)
+    norm_song = _norm_yt_text(clean_title)
+    if not norm_song:
+        return None
+    song_tokens = norm_song.split()
+    song_token_set = set(song_tokens)
+    all_name_tokens = set(_norm_yt_text(track_name).split())
+    raw_low = (track_name or "").lower()
+
+    best_cand: dict[str, Any] | None = None
+    best_score = float("-inf")
+
+    for cand in candidates:
+        title = str(cand.get("title") or "").strip()
+        if not title:
+            continue
+        title_low = title.lower()
+
+        # Reject altered uploads unless the tracker song title itself asks for them
+        blocked = False
+        for pat in _YT_FORBIDDEN_WORDS:
+            if re.search(pat, title_low) and not re.search(pat, raw_low):
+                blocked = True
+                break
+        if blocked:
+            continue
+
+        dur_raw = cand.get("duration")
+        if dur_raw is None:
+            continue
+        try:
+            dur = float(dur_raw)
+        except (TypeError, ValueError):
+            continue
+        if dur <= 45.0 or dur >= 600.0:
+            continue
+        if expected_duration_sec is not None and expected_duration_sec >= 40.0:
+            if abs(dur - expected_duration_sec) > 15.0:
+                continue
+
+        channel = str(cand.get("channel") or cand.get("uploader") or "").lower()
+        artist = str(cand.get("artist") or "").lower()
+        norm_cand = _norm_yt_text(title)
+        cand_no_brackets = _norm_yt_text(_YT_BRACKET_RE.sub(" ", title))
+        cand_tokens = set(norm_cand.split())
+
+        # Require Yeat context unless uploader/artist is explicitly Yeat
+        has_yeat = "yeat" in cand_tokens or "yeat" in channel or "yeat" in artist
+        if not has_yeat:
+            continue
+
+        # Require all song tokens to match (or contiguous substring)
+        token_hits = sum(1 for tok in song_tokens if tok in cand_tokens)
+        if len(song_tokens) <= 2:
+            if token_hits < len(song_tokens) and norm_song not in cand_no_brackets:
+                continue
+        else:
+            if token_hits < len(song_tokens) and (
+                token_hits / len(song_tokens) < 0.85 and norm_song not in cand_no_brackets
+            ):
+                continue
+
+        # Reject candidates whose unbracketed core title introduces unrequested words
+        # (e.g. "King Tonka" must NOT match "Tonka", "Tonka 2" must NOT match "Tonka")
+        core_cand_tokens = (
+            set(cand_no_brackets.split()) - _NOISE_YT_TOKENS - (all_name_tokens - song_token_set)
+        )
+        if core_cand_tokens:
+            precision = len(song_token_set & core_cand_tokens) / float(len(core_cand_tokens))
+            min_precision = 0.8 if len(song_token_set) <= 2 else 0.65
+            if precision < min_precision and norm_song != cand_no_brackets:
+                continue
+
+        score = 0.0
+        if "topic" in channel and "yeat" in channel:
+            score += 45.0
+        elif "yeat" in channel:
+            score += 25.0
+        if "official audio" in title_low:
+            score += 22.0
+        elif "official" in title_low or "visualizer" in title_low:
+            score += 10.0
+        if norm_cand == norm_song or norm_cand == f"yeat {norm_song}":
+            score += 15.0
+        if expected_duration_sec is not None and expected_duration_sec >= 40.0:
+            score -= abs(dur - expected_duration_sec)
+
+        if score > best_score:
+            best_score = score
+            best_cand = cand
+
+    return best_cand
+
+
+def download_youtube_official_fallback(
+    track_name: str,
+    era: str = "",
+    expected_duration_sec: float | None = None,
+    keep_audio_dir: Path | None = None,
+    *,
+    dry_run: bool = False,
+) -> tuple[DownloadResult | None, dict[str, Any] | None]:
+    """Search YouTube via yt-dlp for clean Official Audio matching track_name and duration."""
+    ytdlp = shutil.which("yt-dlp")
+    if not ytdlp:
+        raise DownloadError("Install yt-dlp on PATH to search YouTube fallbacks.")
+
+    clean_title = clean_song_title_for_search(track_name)
+    if not clean_title:
+        return None, None
+    query = f"ytsearch5:Yeat {clean_title} Official Audio"
+    search_cmd = [
+        ytdlp,
+        "--dump-json",
+        "--no-playlist",
+        "--no-warnings",
+        "--ignore-errors",
+        "-q",
+        query,
+    ]
+    proc = subprocess.run(
+        search_cmd, capture_output=True, text=True, timeout=35, check=False
+    )
+    candidates: list[dict[str, Any]] = []
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            candidates.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+
+    if not candidates and "bot" in (proc.stderr or "").lower():
+        raise DownloadError("YouTube bot/captcha verification required")
+
+    chosen = select_best_youtube_candidate(
+        candidates, track_name=track_name, expected_duration_sec=expected_duration_sec
+    )
+    if chosen is None:
+        return None, None
+
+    page_url = str(
+        chosen.get("webpage_url")
+        or (f"https://www.youtube.com/watch?v={chosen['id']}" if chosen.get("id") else "")
+    )
+    if not page_url:
+        return None, None
+
+    meta = {
+        "url": page_url,
+        "title": chosen.get("title") or "",
+        "channel": chosen.get("channel") or chosen.get("uploader") or "",
+        "duration": chosen.get("duration"),
+    }
+    if dry_run:
+        return None, meta
+
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", clean_title).strip("_")[:64] or "yt"
+    base_dest = (keep_audio_dir / f"ytfb_{safe_stem}") if keep_audio_dir is not None else None
+    path, is_temp = _download_ytdlp_to_file(page_url, base_dest)
+    return (
+        DownloadResult(audio_path=path, source_used="ytdlp_yt_fallback", is_temp=is_temp),
+        meta,
+    )
 
 
 def decode_audio_to_pcm(

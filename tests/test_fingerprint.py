@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from yeat_fp.api import YeatFingerprinter
 from yeat_fp.config import SAMPLE_RATE
 from yeat_fp.db import FingerprintDB, import_snapshot
+from yeat_fp.downloader import DownloadResult
+from yeat_fp.fast_index import csr_paths_for, index_paths_for
 from yeat_fp.fingerprint import (
     extract_peaks,
     fingerprint_pcm,
     generate_landmarks,
     resample_for_speed,
 )
-from yeat_fp.sheet import TrackEntry
+from yeat_fp.sheet import SheetParseResult, TrackEntry
+from yeat_fp.sync import sync_sheet
 
 
 def _make_song(seed: int, duration_sec: float = 20.0) -> np.ndarray:
@@ -372,6 +377,166 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(matches[0].sheet_tab, "Released")
                 self.assertEqual(matches[0].sheet_row, 340)
                 self.assertTrue(matches[0].is_confident)
+
+    def test_csr_v2_parity_optimize_and_hot_reload(self) -> None:
+        song_a = _make_song(seed=111, duration_sec=22.0)
+        song_b = _make_song(seed=222, duration_sec=22.0)
+        song_c = _make_song(seed=333, duration_sec=22.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "csr_test.db"
+            # Separate reader instance simulating long-lived bot/HTTP server
+            reader_db = FingerprintDB(db_path)
+            writer_db = FingerprintDB(db_path)
+            try:
+                writer_db.upsert_indexed_track(_dummy_entry(1, "Alpha"), "pillows_get", 22.0, fingerprint_pcm(song_a))
+                writer_db.upsert_indexed_track(_dummy_entry(2, "Beta"), "pillows_get", 22.0, fingerprint_pcm(song_b))
+                clip_b = fingerprint_pcm(song_b[int(3.0 * SAMPLE_RATE) : int(13.0 * SAMPLE_RATE)])
+
+                # Compare SQLite fallback vs CSR v2
+                sql_res = writer_db.identify(clip_b, top_k=3)
+                meta = writer_db.build_fast_index()
+                self.assertEqual(meta["index_version"], 2)
+                uniq_p, off_p, tt_p, meta_p = csr_paths_for(db_path)
+                legacy_h, _, _ = index_paths_for(db_path)
+                self.assertTrue(uniq_p.is_file() and off_p.is_file() and tt_p.is_file() and meta_p.is_file())
+                self.assertFalse(legacy_h.exists())
+
+                csr_res = writer_db.identify(clip_b, top_k=3)
+                self.assertEqual(csr_res[0].track_id, sql_res[0].track_id)
+                self.assertEqual(csr_res[0].aligned_hits, sql_res[0].aligned_hits)
+                self.assertEqual(csr_res[0].exact_hits, sql_res[0].exact_hits)
+
+                # Hot-reload: writer indexes Song C + rebuilds, reader picks it up automatically
+                writer_db.upsert_indexed_track(_dummy_entry(3, "Gamma"), "pillows_get", 22.0, fingerprint_pcm(song_c))
+                writer_db.build_fast_index()
+                clip_c = fingerprint_pcm(song_c[int(4.0 * SAMPLE_RATE) : int(12.0 * SAMPLE_RATE)])
+                reloaded = reader_db.identify(clip_c, top_k=3)
+                self.assertTrue(reloaded and reloaded[0].name == "Gamma" and reloaded[0].is_confident)
+
+                # Optimize roundtrip
+                writer_db.delete_track(1)
+                opt = writer_db.optimize()
+                self.assertGreater(opt["unique_hashes"], 0)
+                self.assertEqual(writer_db.stats()["fast_index_version"], 2)
+            finally:
+                reader_db.close()
+                writer_db.close()
+
+    def test_multi_window_consensus_and_timeline_silence_gate(self) -> None:
+        song_long = _make_song(seed=515, duration_sec=60.0)
+        rng = np.random.default_rng(909)
+        noisy = (song_long + rng.normal(0.0, 0.08, size=len(song_long))).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with YeatFingerprinter(Path(tmpdir) / "cons.db") as fp:
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(1, "Consensus Song"),
+                    "pillows_get",
+                    60.0,
+                    fingerprint_pcm(song_long),
+                )
+                fp.db.build_fast_index()
+
+                # 45s noisy clip exercises single-pass landmarking + multi-window consensus
+                q = noisy[int(5.0 * SAMPLE_RATE) : int(50.0 * SAMPLE_RATE)]
+                res = fp._identify_pcm(q, len(q) / SAMPLE_RATE, top_k=3, speed_search=False, pitch_search=False)
+                self.assertTrue(res.matched)
+                assert res.best is not None
+                self.assertEqual(res.best.name, "Consensus Song")
+
+                # Timeline with 20s true silence + 18s song -> silence skipped safely, song matched
+                silence = np.zeros(int(20.0 * SAMPLE_RATE), dtype=np.float32)
+                tl_audio = np.concatenate([silence, song_long[: int(18.0 * SAMPLE_RATE)]])
+                tl = fp.identify_timeline_pcm(tl_audio, len(tl_audio) / SAMPLE_RATE)
+                self.assertTrue(any(seg.match.name == "Consensus Song" for seg in tl.segments))
+
+    def test_sync_prunes_old_snippets_when_full_cdq_leaks(self) -> None:
+        song_a = _make_song(seed=701, duration_sec=20.0)
+        song_b = _make_song(seed=702, duration_sec=20.0)
+        song_c = _make_song(seed=703, duration_sec=20.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            db_path = root / "prune_test.db"
+            dummy_audio = root / "dummy.wav"
+            dummy_audio.write_bytes(b"RIFF0000")
+
+            snip_a1 = _dummy_entry(10, "Song A")
+            snip_a1.available_length = "Snippet"
+            snip_a1.source_key = "pillows:" + ("a" * 31) + "1"
+            snip_a1.group_key = "song:" + snip_a1.source_key
+            snip_a2 = _dummy_entry(10, "Song A")
+            snip_a2.available_length = "Snippet"
+            snip_a2.source_key = "pillows:" + ("a" * 31) + "2"
+            snip_a2.group_key = snip_a1.group_key
+
+            snip_b1 = _dummy_entry(11, "Song B")
+            snip_b1.available_length = "Snippet"
+            snip_b1.source_key = "pillows:" + ("b" * 31) + "1"
+            snip_b1.group_key = "song:" + snip_b1.source_key
+
+            extra_c = _dummy_entry(12, "Song C")
+            extra_c.available_length = "Full"
+            extra_c.source_key = "pillows:" + ("c" * 31) + "1"
+            extra_c.group_key = "song:" + extra_c.source_key
+
+            full_a = _dummy_entry(10, "Song A")
+            full_a.available_length = "Full"
+            full_a.source_key = "pillows:" + ("a" * 31) + "9"
+            full_a.group_key = "song:" + full_a.source_key
+
+            full_b_fail = _dummy_entry(11, "Song B")
+            full_b_fail.available_length = "Full"
+            full_b_fail.source_key = "pillows:" + ("b" * 31) + "9"
+            full_b_fail.group_key = "song:" + full_b_fail.source_key
+
+            parse_1 = SheetParseResult(
+                entries=[snip_a1, snip_a2, snip_b1, extra_c],
+                excluded_non_yeat=[],
+                skipped_no_link=[],
+                total_matching_length=4,
+            )
+            parse_2 = SheetParseResult(
+                entries=[full_a, full_b_fail, extra_c],
+                excluded_non_yeat=[],
+                skipped_no_link=[],
+                total_matching_length=3,
+            )
+
+            async def _fake_dl(entry: TrackEntry, *_: object, **__: object) -> DownloadResult:
+                if entry.source_key.endswith("b" * 31 + "9"):
+                    raise RuntimeError("HTTP 404")
+                return DownloadResult(audio_path=dummy_audio, source_used="pillows_get", is_temp=False)
+
+            def _fake_decode(path: Path, max_seconds: float | None = None):
+                return song_a, 20.0
+
+            with mock.patch("yeat_fp.sync.download_track_audio", side_effect=_fake_dl), mock.patch(
+                "yeat_fp.sync.decode_audio_to_pcm", side_effect=_fake_decode
+            ):
+                with mock.patch("yeat_fp.sync.fetch_unreleased_tracks", return_value=parse_1):
+                    s1 = asyncio.run(sync_sheet(db_path=db_path, show_progress=False))
+                self.assertEqual(s1.newly_indexed, 4)
+                self.assertEqual(s1.pruned_stale, 0)
+
+                # Song A leaks in full CDQ (succeeds -> old 2 snippets pruned);
+                # Song B's new full link fails -> old snippet b1 MUST be kept!
+                with mock.patch("yeat_fp.sync.fetch_unreleased_tracks", return_value=parse_2):
+                    s2 = asyncio.run(sync_sheet(db_path=db_path, show_progress=False))
+
+                self.assertEqual(s2.newly_indexed, 1)
+                self.assertEqual(s2.failed, 1)
+                self.assertEqual(s2.pruned_stale, 2)
+
+            with FingerprintDB(db_path) as db:
+                statuses = db.get_existing_statuses()
+                self.assertNotIn(snip_a1.source_key, statuses)
+                self.assertNotIn(snip_a2.source_key, statuses)
+                self.assertEqual(statuses.get(full_a.source_key), "indexed")
+                self.assertEqual(statuses.get(snip_b1.source_key), "indexed")
+                self.assertEqual(statuses.get(extra_c.source_key), "indexed")
+                self.assertEqual(db.stats()["indexed_tracks"], 3)
 
 
 if __name__ == "__main__":

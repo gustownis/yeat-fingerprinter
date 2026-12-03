@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .config import (
+    HOP_LENGTH,
     MAX_QUERY_SECONDS,
     PITCH_SEARCH_SEMITONES,
     SAMPLE_RATE,
@@ -23,10 +26,22 @@ from .downloader import (
 from .fingerprint import (
     extract_peaks,
     fingerprint_pcm,
+    generate_landmarks,
     generate_landmarks_pitch_shifted,
     pick_highest_energy_window,
     resample_for_speed,
 )
+
+
+def _slice_landmarks(
+    landmarks: list[tuple[int, int]], start_frame: int, end_frame: int
+) -> list[tuple[int, int]]:
+    """Slice precomputed (hash, frame) landmarks and rebase frames to start_frame=0."""
+    return [
+        (h, t - start_frame)
+        for h, t in landmarks
+        if start_frame <= t < end_frame
+    ]
 
 
 @dataclass(slots=True)
@@ -169,31 +184,72 @@ class YeatFingerprinter:
                 best_speed = speed
                 best_pitch = pitch
 
-        if duration_sec <= 16.0:
+        if duration_sec <= 20.0:
             matched, candidates, lm_count = self._query_slice(pcm, top_k)
             _consider(matched, candidates, lm_count, 0.0)
         else:
-            # 1. Fast progressive 14s check for quick identification of normal clips.
-            fast_end = int(14.0 * SAMPLE_RATE)
-            matched, candidates, lm_count = self._query_slice(pcm[:fast_end], top_k)
-            _consider(matched, candidates, lm_count, 0.0)
+            # 1. Extract peaks & landmarks ONCE, then scan non-redundant time windows.
+            all_peaks = extract_peaks(pcm)
+            all_landmarks = generate_landmarks(all_peaks)
+            frames_per_sec = float(SAMPLE_RATE) / float(HOP_LENGTH)
 
-            # 2. Sliding-window scan when clip has a talking/silent intro or weak start.
-            if not (best_matched and best_candidates[0].accuracy_pct >= 80.0):
-                win_samples = int(20.0 * SAMPLE_RATE)
-                stride_samples = int(15.0 * SAMPLE_RATE)
-                start = 0
-                while start < len(pcm):
-                    end = min(len(pcm), start + win_samples)
-                    if end - start < int(4.0 * SAMPLE_RATE) and start > 0:
+            windows: list[tuple[float, float]] = [(0.0, min(duration_sec, 16.0))]
+            w_start = 15.0
+            while w_start < duration_sec:
+                w_end = min(duration_sec, w_start + 20.0)
+                if w_end - w_start < 4.0:
+                    break
+                windows.append((w_start, w_end))
+                if w_end >= duration_sec:
+                    break
+                w_start += 15.0
+
+            window_hits: list[tuple[float, float, MatchResult]] = []
+            for ws, we in windows:
+                f0 = int(round(ws * frames_per_sec))
+                f1 = int(round(we * frames_per_sec))
+                win_lms = _slice_landmarks(all_landmarks, f0, f1)
+                if not win_lms:
+                    continue
+                cands = self.db.identify(win_lms, top_k=top_k)
+                m = bool(cands and cands[0].is_confident)
+                _consider(m, cands, len(win_lms), ws)
+                if cands:
+                    window_hits.append((ws, we, cands[0]))
+                if best_matched and best_candidates:
+                    top1 = best_candidates[0]
+                    top2_hits = best_candidates[1].aligned_hits if len(best_candidates) > 1 else 0
+                    if top1.accuracy_pct >= 75.0 or (
+                        top1.aligned_hits >= 35
+                        and top1.aligned_hits / max(1, top2_hits) >= 4.5
+                    ):
                         break
-                    m, cands, lms = self._query_slice(pcm[start:end], top_k)
-                    _consider(m, cands, lms, start / float(SAMPLE_RATE))
-                    if best_matched and best_candidates[0].accuracy_pct >= 80.0:
-                        break
-                    if end >= len(pcm):
-                        break
-                    start += stride_samples
+
+            # 2. Multi-window offset consensus fusion when multiple slices agree.
+            if (
+                len(window_hits) >= 2
+                and best_candidates
+                and best_candidates[0].accuracy_pct < 75.0
+            ):
+                anchor_cand = best_candidates[0]
+                anchor_key = anchor_cand.group_key or anchor_cand.source_key
+                anchor_global_off = anchor_cand.match_time_sec - best_offset_sec
+                agreeing = [
+                    (ws, we)
+                    for ws, we, cand in window_hits
+                    if (cand.group_key or cand.source_key) == anchor_key
+                    and abs((cand.match_time_sec - ws) - anchor_global_off) <= 0.6
+                ]
+                if len(agreeing) >= 2:
+                    span_start = min(ws for ws, _ in agreeing)
+                    span_end = max(we for _, we in agreeing)
+                    f0 = int(round(span_start * frames_per_sec))
+                    f1 = int(round(span_end * frames_per_sec))
+                    span_lms = _slice_landmarks(all_landmarks, f0, f1)
+                    if span_lms:
+                        span_cands = self.db.identify(span_lms, top_k=top_k)
+                        span_matched = bool(span_cands and span_cands[0].is_confident)
+                        _consider(span_matched, span_cands, len(span_lms), span_start)
 
         # 3. Sped-up / slowed fallback search over the highest-energy 12s window.
         win_pcm = None
@@ -263,16 +319,33 @@ class YeatFingerprinter:
         start = 0
         while start < len(pcm):
             end = min(len(pcm), start + win_samples)
+            seg = pcm[start:end]
             seg_dur = (end - start) / float(SAMPLE_RATE)
             if seg_dur < 3.0 and start > 0:
                 break
+            rms = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
+            if rms < 0.008:
+                if end >= len(pcm):
+                    break
+                start += step_samples
+                continue
+
             res = self._identify_pcm(
-                pcm[start:end],
+                seg,
                 seg_dur,
                 top_k=2,
-                speed_search=speed_search,
-                pitch_search=pitch_search,
+                speed_search=False,
+                pitch_search=False,
             )
+            if not res.matched and (speed_search or pitch_search) and rms >= 0.015:
+                if len(extract_peaks(seg)) >= 40:
+                    res = self._identify_pcm(
+                        seg,
+                        seg_dur,
+                        top_k=2,
+                        speed_search=speed_search,
+                        pitch_search=pitch_search,
+                    )
             start_s = start / float(SAMPLE_RATE)
             end_s = end / float(SAMPLE_RATE)
             if res.matched and res.best is not None:

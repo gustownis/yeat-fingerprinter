@@ -10,8 +10,8 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
-from yeat_fp.api import IdentifyResponse
-from yeat_fp.bot import YeatIdentifyCog, build_identify_embed
+from yeat_fp.api import IdentifyResponse, TimelineResponse, TimelineSegment
+from yeat_fp.bot import YeatIdentifyCog, build_identify_embed, build_timeline_embed
 from yeat_fp.db import MatchResult
 
 
@@ -115,9 +115,28 @@ class TestDiscordBot(unittest.TestCase):
 
         names = asyncio.run(_check())
         self.assertIn("identify", names)
+        self.assertIn("timeline", names)
         self.assertIn("stats", names)
         self.assertIn("sync", names)
         self.assertIn("Identify Song", names)
+
+    def test_build_timeline_embed(self) -> None:
+        m = _sample_match("Off Tha Lot", hits=40, pct=64.2, confident=True)
+        m.sheet_tab = "Released"
+        m.era = "4L"
+        tl = TimelineResponse(
+            duration_sec=120.0,
+            segments=[TimelineSegment(start_sec=0.0, end_sec=35.0, match=m, speed_factor=1.12)],
+            elapsed_ms=140.0,
+        )
+        embed = build_timeline_embed(tl)
+        self.assertIn("1 song", embed.title or "")
+        self.assertIn("Off Tha Lot", embed.description or "")
+        self.assertIn("Released", embed.description or "")
+        self.assertIn("1.12x", embed.description or "")
+
+        empty_embed = build_timeline_embed(TimelineResponse(duration_sec=30.0, segments=[], elapsed_ms=20.0))
+        self.assertEqual(empty_embed.title, "No Songs Matched in Timeline")
 
 
 if __name__ == "__main__":

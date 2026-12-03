@@ -56,11 +56,16 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, Any]:
         st = _get_fp().stats()
+        tabs = st.get("by_sheet_tab", {})
         return {
             "status": "ok",
             "unique_songs": st["unique_songs"],
             "indexed_clips": st["indexed_tracks"],
+            "released_clips": tabs.get("Released", 0),
+            "unreleased_clips": tabs.get("Unreleased", 0),
             "fast_index_ready": st["fast_index_ready"],
+            "fast_index_version": st.get("fast_index_version"),
+            "fast_index_size_mb": st.get("fast_index_size_mb", 0.0),
         }
 
     @app.get("/stats")

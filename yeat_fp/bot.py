@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from .api import IdentifyResponse, YeatFingerprinter
+from .api import IdentifyResponse, TimelineResponse, YeatFingerprinter
 from .config import MAX_DOWNLOAD_BYTES, MAX_QUERY_SECONDS, get_db_path, load_env
 from .sync import sync_sheet
 
@@ -149,6 +149,52 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
     return embed
 
 
+def build_timeline_embed(response: TimelineResponse) -> discord.Embed:
+    """Format a multi-song TimelineResponse into a concise Discord Embed."""
+    if not response.segments:
+        embed = discord.Embed(
+            title="No Songs Matched in Timeline",
+            description="Could not confidently match any segments in this recording.",
+            color=discord.Color.orange(),
+        )
+        embed.set_footer(
+            text=f"Scanned {_fmt_mmss(response.duration_sec)} · {response.elapsed_ms:.0f} ms"
+        )
+        return embed
+
+    lines: list[str] = []
+    for seg in response.segments:
+        m = seg.match
+        mods: list[str] = []
+        if abs(seg.speed_factor - 1.0) >= 0.01:
+            mods.append(f"~{seg.speed_factor:.2f}x")
+        if abs(seg.pitch_semitones) >= 0.5:
+            sign = "+" if seg.pitch_semitones > 0 else ""
+            mods.append(f"{sign}{seg.pitch_semitones:.0f}st")
+        mod_txt = f" ({', '.join(mods)})" if mods else ""
+        tab = m.sheet_tab or "Unreleased"
+        link_txt = f" · [Sheet]({m.sheet_url})" if m.sheet_url else ""
+        lines.append(
+            f"`{_fmt_mmss(seg.start_sec)} – {_fmt_mmss(seg.end_sec)}` "
+            f"**{_truncate(m.name, 55)}**{mod_txt} · {m.era or '?'} · {tab} · "
+            f"{_fmt_pct(m.accuracy_pct)}{link_txt}"
+        )
+
+    desc = "\n".join(lines)
+    if len(desc) > 4000:
+        desc = desc[:3990].rsplit("\n", 1)[0] + "\n..."
+
+    embed = discord.Embed(
+        title=f"Timeline ({len(response.segments)} song{'s' if len(response.segments) != 1 else ''})",
+        description=desc,
+        color=discord.Color.green(),
+    )
+    embed.set_footer(
+        text=f"Duration {_fmt_mmss(response.duration_sec)} · {response.elapsed_ms:.0f} ms"
+    )
+    return embed
+
+
 class YeatIdentifyCog(commands.Cog):
     """Drop-in discord.py Cog adding /identify, Identify Song, /stats, and /sync."""
 
@@ -259,6 +305,13 @@ class YeatIdentifyCog(commands.Cog):
         embed.add_field(
             name="Indexed Clips", value=str(data["indexed_tracks"]), inline=True
         )
+        tabs = data.get("by_sheet_tab", {})
+        if tabs:
+            embed.add_field(
+                name="Released / Unreleased",
+                value=f"{tabs.get('Released', 0)} / {tabs.get('Unreleased', 0)}",
+                inline=True,
+            )
         embed.add_field(
             name="Total Landmarks",
             value=f"{data['total_fingerprints']:,}",
@@ -286,15 +339,67 @@ class YeatIdentifyCog(commands.Cog):
         await interaction.response.defer(thinking=True, ephemeral=True)
         try:
             summary = await sync_sheet(db_path=self.db_path, show_progress=False)
+            pruned_txt = (
+                f", **{summary.pruned_stale}** old clips pruned"
+                if summary.pruned_stale > 0
+                else ""
+            )
             await interaction.followup.send(
                 f"Sync complete: **{summary.newly_indexed}** newly indexed, "
-                f"**{summary.already_indexed}** already cached, "
+                f"**{summary.already_indexed}** already cached{pruned_txt}, "
                 f"**{summary.failed}** failed.",
                 ephemeral=True,
             )
         except Exception as exc:
             await interaction.followup.send(
                 f"Sync failed: `{exc}`", ephemeral=True
+            )
+
+    @app_commands.command(
+        name="timeline",
+        description="Scan a long clip or IG Live (up to 10 min) and list every song found.",
+    )
+    @app_commands.describe(
+        file="Long audio/video recording to scan (up to 50 MB)",
+        url="Direct audio URL, pillows.su, imgur.gg, or social/video URL",
+    )
+    async def timeline_cmd(
+        self,
+        interaction: discord.Interaction,
+        file: discord.Attachment | None = None,
+        url: str | None = None,
+    ) -> None:
+        if file is None and not url:
+            await interaction.response.send_message(
+                "Provide either an audio/video `file` attachment or a `url`.",
+                ephemeral=True,
+            )
+            return
+
+        if file is not None and file.size > MAX_DOWNLOAD_BYTES:
+            await interaction.response.send_message(
+                f"Attachment exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            if file is not None:
+                data = await file.read()
+                suffix = Path(file.filename).suffix or ".bin"
+                response = await asyncio.to_thread(
+                    self.fp.identify_timeline_bytes,
+                    data,
+                    suffix=suffix,
+                )
+            else:
+                assert url is not None
+                response = await self.fp.identify_timeline_url(url.strip())
+            await interaction.followup.send(embed=build_timeline_embed(response))
+        except Exception as exc:
+            await interaction.followup.send(
+                f"Failed to scan timeline: `{exc}`", ephemeral=True
             )
 
     async def _identify_message_ctx(

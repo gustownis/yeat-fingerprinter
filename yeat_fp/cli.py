@@ -97,6 +97,11 @@ def sync(
     keep_audio: Optional[Path] = typer.Option(
         None, "--keep-audio", help="Optional directory to keep downloaded audio files."
     ),
+    prune_stale: bool = typer.Option(
+        True,
+        "--prune/--no-prune",
+        help="Automatically delete old snippet clips replaced by full leaks or removed from sheet.",
+    ),
     no_index: bool = typer.Option(
         False, "--no-index", help="Skip rebuilding the fast memory-mapped NumPy index."
     ),
@@ -122,6 +127,7 @@ def sync(
                 force=force,
                 prefer_raw=raw,
                 keep_audio_dir=keep_audio,
+                prune_stale=prune_stale,
                 rebuild_index=not no_index,
                 console=console,
             )
@@ -138,6 +144,7 @@ def sync(
     table.add_row("Skipped (no supported link)", str(summary.skipped_no_link))
     table.add_row("Already indexed (metadata refreshed)", str(summary.already_indexed))
     table.add_row("Newly indexed", str(summary.newly_indexed))
+    table.add_row("Pruned stale/replaced clips", str(summary.pruned_stale))
     table.add_row("Failed (this run)", str(summary.failed))
     table.add_row("Skipped previous failures", str(summary.skipped_previous_failures))
     table.add_row("Landmarks added", f"{summary.total_landmarks_added:,}")
@@ -348,7 +355,12 @@ def stats(
     table.add_column("Metric", style="cyan")
     table.add_column("Value", justify="right", style="bold")
     table.add_row("DB Size", f"{data['db_size_mb']} MB")
-    table.add_row("Fast Mmap Index", "Ready" if data["fast_index_ready"] else "Not built")
+    idx_label = (
+        f"Ready (CSR v{data.get('fast_index_version') or 2}, {data.get('fast_index_size_mb', 0.0)} MB)"
+        if data["fast_index_ready"]
+        else "Not built"
+    )
+    table.add_row("Fast Mmap Index", idx_label)
     table.add_row("Unique Songs", str(data.get("unique_songs", data["indexed_tracks"])))
     table.add_row("Indexed Audio Clips", str(data["indexed_tracks"]))
     table.add_row("Failed Tracks", str(data["failed_tracks"]))
@@ -540,3 +552,96 @@ def promote_og_files(
     table.add_row("Duplicate OG files pruned", str(res["pruned_duplicates"]))
     table.add_row("Unmatched exports kept", str(res["unmatched_kept"]))
     console.print(table)
+
+
+@app.command()
+def optimize(
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite fingerprint database."
+    ),
+) -> None:
+    """VACUUM SQLite, checkpoint WAL, and rebuild the compact CSR v2 mmap index."""
+    resolved_db = get_db_path(db)
+    if not resolved_db.exists():
+        console.print(f"[red]Database not found:[/red] {resolved_db}")
+        raise typer.Exit(code=1)
+
+    with console.status("Optimizing SQLite DB and rebuilding CSR v2 index..."):
+        with FingerprintDB(resolved_db) as fp_db:
+            res = fp_db.optimize()
+
+    table = Table(title="Optimize Summary")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Before", justify="right")
+    table.add_column("After", justify="right", style="bold green")
+    table.add_row("SQLite DB", f"{res['db_size_before_mb']} MB", f"{res['db_size_after_mb']} MB")
+    table.add_row(
+        "Fast Mmap Index",
+        f"{res['index_size_before_mb']} MB",
+        f"{res['index_size_after_mb']} MB",
+    )
+    table.add_row("Landmarks", "-", f"{res['rows_written']:,}")
+    table.add_row("Unique Hashes", "-", f"{res['unique_hashes']:,}")
+    console.print(table)
+
+
+@app.command("upgrade-previews")
+def upgrade_previews(
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite fingerprint database."
+    ),
+    limit: Optional[int] = typer.Option(
+        None, "--limit", min=1, help="Upgrade at most N tracks."
+    ),
+    concurrency: int = typer.Option(
+        4, "--concurrency", min=1, max=8, help="Concurrent YouTube lookups/downloads."
+    ),
+    include_failed: bool = typer.Option(
+        True,
+        "--include-failed/--previews-only",
+        help="Also rescue failed Released tracks (dead SoundCloud/404 links).",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Search and validate matches without modifying DB."
+    ),
+) -> None:
+    """Replace 30s Released previews and dead links via guarded YouTube Official Audio."""
+    from .sync import upgrade_released_previews
+
+    summary = asyncio.run(
+        upgrade_released_previews(
+            db_path=db,
+            concurrency=concurrency,
+            limit=limit,
+            include_failed=include_failed,
+            dry_run=dry_run,
+            console=console,
+        )
+    )
+    table = Table(title="Upgrade Previews Summary" + (" (Dry Run)" if dry_run else ""))
+    table.add_column("Metric", style="cyan")
+    table.add_column("Count", justify="right", style="bold")
+    table.add_row("Candidates inspected", str(summary.candidates))
+    table.add_row("30s previews upgraded", str(summary.upgraded_previews))
+    table.add_row("Failed Released rescued", str(summary.rescued_failed))
+    table.add_row("No clean YT match", str(summary.no_match))
+    table.add_row("Errors", str(summary.errors))
+    table.add_row("Landmarks added", f"{summary.landmarks_added:,}")
+    console.print(table)
+
+    if summary.sample_matches:
+        sample = Table(title="Sample Upgraded Matches")
+        sample.add_column("Track")
+        sample.add_column("Era")
+        sample.add_column("New Dur", justify="right")
+        sample.add_column("YouTube Match")
+        sample.add_column("Channel")
+        for m in summary.sample_matches[:15]:
+            sample.add_row(
+                m["name"],
+                m["era"] or "-",
+                f"{m['new_dur']}s",
+                m["yt_title"],
+                m["yt_channel"],
+            )
+        console.print(sample)

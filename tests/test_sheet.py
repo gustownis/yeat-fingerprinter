@@ -6,6 +6,7 @@ import csv
 import io
 import unittest
 
+from yeat_fp.downloader import parse_track_length_sec, select_best_youtube_candidate
 from yeat_fp.sheet import (
     format_display_name,
     has_yeat_vocals,
@@ -223,6 +224,59 @@ class TestSheetFilter(unittest.TestCase):
         assert m is not None
         self.assertEqual(m.name, "Off Tha Lot")
         self.assertEqual(m.sheet_row, 2)
+
+    def test_youtube_official_fallback_guardrails(self) -> None:
+        self.assertEqual(parse_track_length_sec("2:34"), 154.0)
+        self.assertEqual(parse_track_length_sec("1:02:05"), 3725.0)
+        self.assertIsNone(parse_track_length_sec("?"))
+
+        cands = [
+            {
+                "id": "bad1",
+                "title": "Yeat - Talk (Slowed + Reverb)",
+                "channel": "Random Slowed",
+                "duration": 175.0,
+            },
+            {
+                "id": "bad2",
+                "title": "Yeat - Talk (Official Audio)",
+                "channel": "Yeat - Topic",
+                "duration": 29.0,  # too short (30s preview)
+            },
+            {
+                "id": "bad3",
+                "title": "Yeat - Talk (Live Concert)",
+                "channel": "Rap Live",
+                "duration": 154.0,
+            },
+            {
+                "id": "good1",
+                "title": "Talk",
+                "channel": "Yeat - Topic",
+                "artist": "Yeat",
+                "duration": 155.0,
+            },
+        ]
+        chosen = select_best_youtube_candidate(cands, "⭐️ Talk", 154.0)
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen["id"], "good1")
+
+        # Duration mismatch (> 15s off expected) is rejected
+        wrong_dur = select_best_youtube_candidate(
+            [{"id": "wrong", "title": "Talk", "channel": "Yeat - Topic", "duration": 210.0}],
+            "Talk",
+            154.0,
+        )
+        self.assertIsNone(wrong_dur)
+
+        # Distinct song containing target word ("King Tonka" vs "Tonka") is rejected
+        wrong_song = select_best_youtube_candidate(
+            [{"id": "king", "title": "Yeat - King Tonka (Official Audio)", "channel": "Yeat Audio", "duration": 173.0}],
+            "Tonka",
+            None,
+        )
+        self.assertIsNone(wrong_song)
 
 
 if __name__ == "__main__":

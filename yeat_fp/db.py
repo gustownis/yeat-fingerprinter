@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import lzma
 import math
@@ -9,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -26,7 +28,12 @@ from .config import (
     SAMPLE_RATE,
     SQLITE_MMAP_BYTES,
 )
-from .fast_index import FastMmapIndex, build_mmap_index_from_conn
+from .fast_index import (
+    FastMmapIndex,
+    build_mmap_index_from_conn,
+    csr_paths_for,
+    index_paths_for,
+)
 from .sheet import (
     TrackEntry,
     is_released_file_export,
@@ -182,10 +189,12 @@ class FingerprintDB:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._fast_index: FastMmapIndex | None = None
         self._fast_index_checked: bool = False
+        self._fast_index_sig: tuple[int, int] | None = None
         self._configure_pragmas()
         self._init_schema()
 
@@ -289,28 +298,50 @@ class FingerprintDB:
         )
         self.conn.commit()
 
+    def _release_fast_index(self) -> None:
+        if self._fast_index is not None:
+            self._fast_index.close()
+        self._fast_index = None
+        self._fast_index_checked = False
+        self._fast_index_sig = None
+        gc.collect()
+
     def _get_fast_index(self) -> FastMmapIndex | None:
-        if not self._fast_index_checked:
+        with self._lock:
+            meta_p = csr_paths_for(self.db_path)[3]
+            sig: tuple[int, int] | None = None
+            if meta_p.is_file():
+                try:
+                    st = meta_p.stat()
+                    sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    sig = None
+            if self._fast_index_checked and sig == self._fast_index_sig:
+                return self._fast_index
+
+            self._release_fast_index()
             row = self.conn.execute(
                 "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
             ).fetchone()
             expected = int(row["total_fp"]) if row else 0
             self._fast_index = FastMmapIndex.load_if_fresh(self.db_path, expected)
+            self._fast_index_sig = sig
             self._fast_index_checked = True
-        return self._fast_index
+            return self._fast_index
 
     def build_fast_index(self) -> dict[str, Any]:
-        """Build or rebuild the memory-mapped NumPy sidecar index."""
-        self.conn.commit()
-        meta = build_mmap_index_from_conn(self.conn, self.db_path)
-        self._fast_index = None
-        self._fast_index_checked = False
-        self._get_fast_index()
-        return meta
+        """Build or rebuild the CSR v2 memory-mapped NumPy sidecar index."""
+        with self._lock:
+            self._release_fast_index()
+            self.conn.commit()
+            meta = build_mmap_index_from_conn(self.conn, self.db_path)
+            self._get_fast_index()
+            return meta
 
     def close(self) -> None:
-        self._fast_index = None
-        self.conn.close()
+        with self._lock:
+            self._release_fast_index()
+            self.conn.close()
 
     def __enter__(self) -> FingerprintDB:
         return self
@@ -320,19 +351,21 @@ class FingerprintDB:
 
     def get_existing_statuses(self) -> dict[str, str]:
         """Return mapping of source_key -> status for all rows in tracks."""
-        rows = self.conn.execute("SELECT source_key, status FROM tracks").fetchall()
+        with self._lock:
+            rows = self.conn.execute("SELECT source_key, status FROM tracks").fetchall()
         return {r["source_key"]: r["status"] for r in rows}
 
     def get_indexed_sheet_rows(self, sheet_tab: str) -> set[int]:
         """Return sheet_row numbers already indexed for a given sheet tab."""
-        rows = self.conn.execute(
-            "SELECT sheet_row FROM tracks WHERE status = 'indexed' AND sheet_tab = ? AND sheet_row > 0",
-            (sheet_tab,),
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT sheet_row FROM tracks WHERE status = 'indexed' AND sheet_tab = ? AND sheet_row > 0",
+                (sheet_tab,),
+            ).fetchall()
         return {int(r["sheet_row"]) for r in rows}
 
     def set_sync_meta(self, key: str, value: str) -> None:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
                 (key, value),
@@ -351,9 +384,8 @@ class FingerprintDB:
         group_key = entry.group_key or entry.source_key
         sheet_tab = entry.sheet_tab or "Unreleased"
         sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
-        self._fast_index = None
-        self._fast_index_checked = False
-        with self.conn:
+        self._release_fast_index()
+        with self._lock, self.conn:
             existing = self.conn.execute(
                 "SELECT id FROM tracks WHERE source_key = ?", (entry.source_key,)
             ).fetchone()
@@ -470,7 +502,7 @@ class FingerprintDB:
         group_key = entry.group_key or entry.source_key
         sheet_tab = entry.sheet_tab or "Unreleased"
         sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 UPDATE tracks SET
@@ -513,7 +545,7 @@ class FingerprintDB:
         group_key = entry.group_key or entry.source_key
         sheet_tab = entry.sheet_tab or "Unreleased"
         sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO tracks (
@@ -574,73 +606,77 @@ class FingerprintDB:
         if not query_landmarks:
             return []
 
-        hash_to_qtimes: dict[int, list[int]] = defaultdict(list)
         seen_pairs: set[tuple[int, int]] = set()
         for h, qt in query_landmarks:
             pair = (h, qt)
             if pair not in seen_pairs:
                 seen_pairs.add(pair)
-                hash_to_qtimes[h].append(qt)
 
-        unique_hashes = list(hash_to_qtimes.keys())
+        raw_limit = max(top_k * 5, 25)
         fast_idx = self._get_fast_index()
         if fast_idx is not None:
-            offsets = fast_idx.query_offsets(list(seen_pairs))
+            raw_top = fast_idx.query_top_tracks(list(seen_pairs), raw_limit=raw_limit)
         else:
-            offsets = defaultdict(Counter)
+            hash_to_qtimes: dict[int, list[int]] = defaultdict(list)
+            for h, qt in seen_pairs:
+                hash_to_qtimes[h].append(qt)
+
+            unique_hashes = list(hash_to_qtimes.keys())
+            offsets: dict[int, Counter[int]] = defaultdict(Counter)
             batch_size = 900
 
-            for start in range(0, len(unique_hashes), batch_size):
-                chunk = unique_hashes[start : start + batch_size]
-                placeholders = ",".join("?" for _ in chunk)
-                rows = self.conn.execute(
-                    f"SELECT hash, track_t FROM fingerprints WHERE hash IN ({placeholders})",
-                    chunk,
-                ).fetchall()
-                for row in rows:
-                    h = row[0]
-                    track_t = row[1]
-                    track_id = track_t >> 16
-                    db_t = track_t & 0xFFFF
-                    track_offsets = offsets[track_id]
-                    for qt in hash_to_qtimes[h]:
-                        track_offsets[db_t - qt] += 1
+            with self._lock:
+                for start in range(0, len(unique_hashes), batch_size):
+                    chunk = unique_hashes[start : start + batch_size]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = self.conn.execute(
+                        f"SELECT hash, track_t FROM fingerprints WHERE hash IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        h = row[0]
+                        track_t = row[1]
+                        track_id = track_t >> 16
+                        db_t = track_t & 0xFFFF
+                        track_offsets = offsets[track_id]
+                        for qt in hash_to_qtimes[h]:
+                            track_offsets[db_t - qt] += 1
 
-        if not offsets:
-            return []
+            if not offsets:
+                return []
 
-        scored: list[tuple[int, int, int, int, int]] = []
-        for track_id, counter in offsets.items():
-            best_dt = 0
-            best_smoothed = 0
-            best_exact = 0
-            for dt, exact in counter.items():
-                smoothed = exact + counter.get(dt - 1, 0) + counter.get(dt + 1, 0)
-                if smoothed > best_smoothed or (
-                    smoothed == best_smoothed and exact > best_exact
-                ):
-                    best_smoothed = smoothed
-                    best_exact = exact
-                    best_dt = dt
-            total_hits = sum(counter.values())
-            scored.append((best_smoothed, best_exact, total_hits, best_dt, track_id))
+            scored: list[tuple[int, int, int, int, int]] = []
+            for track_id, counter in offsets.items():
+                best_dt = 0
+                best_smoothed = 0
+                best_exact = 0
+                for dt, exact in counter.items():
+                    smoothed = exact + counter.get(dt - 1, 0) + counter.get(dt + 1, 0)
+                    if smoothed > best_smoothed or (
+                        smoothed == best_smoothed and exact > best_exact
+                    ):
+                        best_smoothed = smoothed
+                        best_exact = exact
+                        best_dt = dt
+                total_hits = sum(counter.values())
+                scored.append((best_smoothed, best_exact, total_hits, best_dt, track_id))
 
-        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        raw_limit = min(len(scored), max(top_k * 5, 25))
-        raw_top = scored[:raw_limit]
+            scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            raw_top = scored[: min(len(scored), raw_limit)]
+
         if not raw_top:
             return []
 
         track_ids = [item[4] for item in raw_top]
         placeholders = ",".join("?" for _ in track_ids)
-        meta_rows = self.conn.execute(
-            f"SELECT * FROM tracks WHERE id IN ({placeholders})", track_ids
-        ).fetchall()
+        with self._lock:
+            meta_rows = self.conn.execute(
+                f"SELECT * FROM tracks WHERE id IN ({placeholders})", track_ids
+            ).fetchall()
+            sync_rows = self.conn.execute(
+                "SELECT key, value FROM sync_meta WHERE key IN ('sheet_id', 'sheet_gid')"
+            ).fetchall()
         meta_by_id = {int(r["id"]): r for r in meta_rows}
-
-        sync_rows = self.conn.execute(
-            "SELECT key, value FROM sync_meta WHERE key IN ('sheet_id', 'sheet_gid')"
-        ).fetchall()
         sync_info = {r["key"]: r["value"] for r in sync_rows}
         sheet_id = sync_info.get("sheet_id") or DEFAULT_SHEET_ID
         sheet_gid = sync_info.get("sheet_gid") or DEFAULT_SHEET_GID
@@ -823,33 +859,51 @@ class FingerprintDB:
         return results
 
     def list_failed_tracks(self, limit: int = 25) -> list[dict[str, str]]:
-        rows = self.conn.execute(
-            "SELECT source_key, name, primary_url, error_message FROM tracks "
-            "WHERE status = 'failed' ORDER BY sheet_row LIMIT ?",
-            (limit,),
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT source_key, name, primary_url, error_message FROM tracks "
+                "WHERE status = 'failed' ORDER BY sheet_row LIMIT ?",
+                (limit,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def delete_track(self, track_id: int) -> None:
         """Delete a track and all of its packed fingerprints atomically."""
         lo = track_id << 16
         hi = ((track_id + 1) << 16) - 1
-        self._fast_index = None
-        self._fast_index_checked = False
-        with self.conn:
+        with self._lock, self.conn:
+            self._release_fast_index()
             self.conn.execute(
                 "DELETE FROM fingerprints WHERE track_t BETWEEN ? AND ?",
                 (lo, hi),
             )
             self.conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
 
+    def delete_fingerprints_bulk(self, track_ids: set[int]) -> None:
+        """Delete fingerprints for many track IDs in one table scan, keeping tracks rows."""
+        if not track_ids:
+            return
+        with self._lock, self.conn:
+            self._release_fast_index()
+            self.conn.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _del_fp_ids (id INTEGER PRIMARY KEY)"
+            )
+            self.conn.execute("DELETE FROM _del_fp_ids")
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO _del_fp_ids (id) VALUES (?)",
+                [(int(tid),) for tid in track_ids],
+            )
+            self.conn.execute(
+                "DELETE FROM fingerprints WHERE (track_t >> 16) IN (SELECT id FROM _del_fp_ids)"
+            )
+            self.conn.execute("DROP TABLE IF EXISTS _del_fp_ids")
+
     def delete_tracks_bulk(self, track_ids: set[int]) -> None:
         """Delete multiple tracks and their fingerprints in a single table scan."""
         if not track_ids:
             return
-        self._fast_index = None
-        self._fast_index_checked = False
-        with self.conn:
+        with self._lock, self.conn:
+            self._release_fast_index()
             self.conn.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS _del_track_ids (id INTEGER PRIMARY KEY)"
             )
@@ -866,190 +920,226 @@ class FingerprintDB:
             )
             self.conn.execute("DROP TABLE IF EXISTS _del_track_ids")
 
+    def optimize(self) -> dict[str, Any]:
+        """Truncate WAL, VACUUM SQLite, run PRAGMA optimize, and rebuild CSR v2 index."""
+        def _db_bytes() -> int:
+            total = 0
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{self.db_path}{suffix}")
+                if p.exists():
+                    total += p.stat().st_size
+            return total
+
+        def _index_bytes() -> int:
+            legacy_h, _, _ = index_paths_for(self.db_path)
+            uniq_p, off_p, tt_p, _ = csr_paths_for(self.db_path)
+            seen_paths = {legacy_h, uniq_p, off_p, tt_p}
+            return sum(p.stat().st_size for p in seen_paths if p.exists())
+
+        with self._lock:
+            db_before_mb = round(_db_bytes() / (1024 * 1024), 2)
+            idx_before_mb = round(_index_bytes() / (1024 * 1024), 2)
+            self._release_fast_index()
+            self.conn.commit()
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.conn.execute("PRAGMA optimize")
+            idx_meta = self.build_fast_index()
+            db_after_mb = round(_db_bytes() / (1024 * 1024), 2)
+            return {
+                "db_size_before_mb": db_before_mb,
+                "db_size_after_mb": db_after_mb,
+                "index_size_before_mb": idx_before_mb,
+                "index_size_after_mb": idx_meta["size_mb"],
+                "rows_written": idx_meta["rows_written"],
+                "unique_hashes": idx_meta.get("unique_hashes", 0),
+            }
+
     def promote_released_og_files(
         self, released_rows: list[TrackEntry]
     ) -> dict[str, int]:
         """Promote Unreleased OG File / Master / Pre-mp3cut rows into Released rows."""
-        unrel_rows = self.conn.execute(
-            "SELECT * FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Unreleased'"
-        ).fetchall()
+        with self._lock:
+            unrel_rows = self.conn.execute(
+                "SELECT * FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Unreleased'"
+            ).fetchall()
 
-        promoted = 0
-        replaced_previews = 0
-        pruned_duplicates = 0
-        unmatched_kept = 0
-        ids_to_delete: set[int] = set()
+            promoted = 0
+            replaced_previews = 0
+            pruned_duplicates = 0
+            unmatched_kept = 0
+            ids_to_delete: set[int] = set()
 
-        for u in unrel_rows:
-            utype = u["track_type"] or ""
-            notes = u["notes"] or ""
-            if not is_released_file_export(utype, notes):
-                continue
+            for u in unrel_rows:
+                utype = u["track_type"] or ""
+                notes = u["notes"] or ""
+                if not is_released_file_export(utype, notes):
+                    continue
 
-            matched = match_export_to_released(
-                u["full_name_cell"] or u["name"],
-                notes,
-                u["era"] or "",
-                released_rows,
-            )
-            if matched is None:
-                unmatched_kept += 1
-                continue
-
-            uid = int(u["id"])
-            udur = float(u["duration_sec"] or 0.0)
-            existing_rel = [
-                r
-                for r in self.conn.execute(
-                    "SELECT id, status, download_source, duration_sec FROM tracks "
-                    "WHERE sheet_tab = 'Released' AND sheet_row = ?",
-                    (matched.sheet_row,),
-                ).fetchall()
-                if int(r["id"]) not in ids_to_delete
-            ]
-
-            keep_existing = False
-            replaced_ytdlp = False
-            for r in existing_rel:
-                rstat = r["status"]
-                rsrc = r["download_source"] or ""
-                rdur = float(r["duration_sec"] or 0.0)
-                if rstat == "indexed":
-                    if rsrc == "local_rip":
-                        keep_existing = True
-                        break
-                    if rsrc == "ytdlp" and rdur <= 35.0 and udur > 45.0:
-                        replaced_ytdlp = True
-                        continue
-                    if rdur >= udur - 15.0:
-                        keep_existing = True
-                        break
-
-            if keep_existing:
-                ids_to_delete.add(uid)
-                pruned_duplicates += 1
-                continue
-
-            for r in existing_rel:
-                ids_to_delete.add(int(r["id"]))
-
-            try:
-                u_urls = json.loads(u["all_urls_json"] or "[]")
-            except json.JSONDecodeError:
-                u_urls = []
-            merged_urls = list(
-                dict.fromkeys([*(u_urls if isinstance(u_urls, list) else []), *matched.all_urls])
-            )
-
-            self._fast_index = None
-            self._fast_index_checked = False
-            with self.conn:
-                self.conn.execute(
-                    """
-                    UPDATE tracks SET
-                        sheet_tab = 'Released',
-                        sheet_gid = ?,
-                        sheet_row = ?,
-                        name = ?,
-                        full_name_cell = ?,
-                        era = ?,
-                        notes = ?,
-                        track_length = ?,
-                        leak_date = ?,
-                        og_file_leak_date = 'N/A',
-                        track_type = ?,
-                        available_length = 'Released',
-                        quality = ?,
-                        group_key = ?,
-                        link_index = 1,
-                        link_count = 1,
-                        all_urls_json = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        matched.sheet_gid,
-                        matched.sheet_row,
-                        matched.name,
-                        matched.full_name_cell,
-                        matched.era,
-                        matched.notes,
-                        matched.track_length,
-                        matched.leak_date,
-                        matched.track_type,
-                        matched.quality,
-                        f"song:released:row:{matched.sheet_row}",
-                        json.dumps(merged_urls, ensure_ascii=False),
-                        uid,
-                    ),
+                matched = match_export_to_released(
+                    u["full_name_cell"] or u["name"],
+                    notes,
+                    u["era"] or "",
+                    released_rows,
                 )
-            promoted += 1
-            if replaced_ytdlp:
-                replaced_previews += 1
+                if matched is None:
+                    unmatched_kept += 1
+                    continue
 
-        if ids_to_delete:
-            self.delete_tracks_bulk(ids_to_delete)
+                uid = int(u["id"])
+                udur = float(u["duration_sec"] or 0.0)
+                existing_rel = [
+                    r
+                    for r in self.conn.execute(
+                        "SELECT id, status, download_source, duration_sec FROM tracks "
+                        "WHERE sheet_tab = 'Released' AND sheet_row = ?",
+                        (matched.sheet_row,),
+                    ).fetchall()
+                    if int(r["id"]) not in ids_to_delete
+                ]
 
-        if promoted > 0 or pruned_duplicates > 0:
-            self.build_fast_index()
+                keep_existing = False
+                replaced_ytdlp = False
+                for r in existing_rel:
+                    rstat = r["status"]
+                    rsrc = r["download_source"] or ""
+                    rdur = float(r["duration_sec"] or 0.0)
+                    if rstat == "indexed":
+                        if rsrc == "local_rip":
+                            keep_existing = True
+                            break
+                        if rsrc == "ytdlp" and rdur <= 35.0 and udur > 45.0:
+                            replaced_ytdlp = True
+                            continue
+                        if rdur >= udur - 15.0:
+                            keep_existing = True
+                            break
 
-        return {
-            "promoted": promoted,
-            "replaced_previews": replaced_previews,
-            "pruned_duplicates": pruned_duplicates,
-            "unmatched_kept": unmatched_kept,
-        }
+                if keep_existing:
+                    ids_to_delete.add(uid)
+                    pruned_duplicates += 1
+                    continue
+
+                for r in existing_rel:
+                    ids_to_delete.add(int(r["id"]))
+
+                try:
+                    u_urls = json.loads(u["all_urls_json"] or "[]")
+                except json.JSONDecodeError:
+                    u_urls = []
+                merged_urls = list(
+                    dict.fromkeys([*(u_urls if isinstance(u_urls, list) else []), *matched.all_urls])
+                )
+
+                self._release_fast_index()
+                with self.conn:
+                    self.conn.execute(
+                        """
+                        UPDATE tracks SET
+                            sheet_tab = 'Released',
+                            sheet_gid = ?,
+                            sheet_row = ?,
+                            name = ?,
+                            full_name_cell = ?,
+                            era = ?,
+                            notes = ?,
+                            track_length = ?,
+                            leak_date = ?,
+                            og_file_leak_date = 'N/A',
+                            track_type = ?,
+                            available_length = 'Released',
+                            quality = ?,
+                            group_key = ?,
+                            link_index = 1,
+                            link_count = 1,
+                            all_urls_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            matched.sheet_gid,
+                            matched.sheet_row,
+                            matched.name,
+                            matched.full_name_cell,
+                            matched.era,
+                            matched.notes,
+                            matched.track_length,
+                            matched.leak_date,
+                            matched.track_type,
+                            matched.quality,
+                            f"song:released:row:{matched.sheet_row}",
+                            json.dumps(merged_urls, ensure_ascii=False),
+                            uid,
+                        ),
+                    )
+                promoted += 1
+                if replaced_ytdlp:
+                    replaced_previews += 1
+
+            if ids_to_delete:
+                self.delete_tracks_bulk(ids_to_delete)
+
+            if promoted > 0 or pruned_duplicates > 0:
+                self.build_fast_index()
+
+            return {
+                "promoted": promoted,
+                "replaced_previews": replaced_previews,
+                "pruned_duplicates": pruned_duplicates,
+                "unmatched_kept": unmatched_kept,
+            }
 
     def stats(self) -> dict[str, Any]:
         """Return database summary counts, size on disk, and metadata breakdowns."""
-        status_rows = self.conn.execute(
-            "SELECT status, COUNT(*) AS cnt FROM tracks GROUP BY status"
-        ).fetchall()
-        by_status = {r["status"]: int(r["cnt"]) for r in status_rows}
+        with self._lock:
+            status_rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM tracks GROUP BY status"
+            ).fetchall()
+            by_status = {r["status"]: int(r["cnt"]) for r in status_rows}
 
-        fp_row = self.conn.execute(
-            "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
-        ).fetchone()
-        total_fingerprints = int(fp_row["total_fp"]) if fp_row else 0
+            fp_row = self.conn.execute(
+                "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
+            ).fetchone()
+            total_fingerprints = int(fp_row["total_fp"]) if fp_row else 0
 
-        uniq_row = self.conn.execute(
-            "SELECT COUNT(DISTINCT COALESCE(NULLIF(group_key, ''), source_key)) AS uniq "
-            "FROM tracks WHERE status = 'indexed'"
-        ).fetchone()
-        unique_songs = int(uniq_row["uniq"]) if uniq_row else 0
+            uniq_row = self.conn.execute(
+                "SELECT COUNT(DISTINCT COALESCE(NULLIF(group_key, ''), source_key)) AS uniq "
+                "FROM tracks WHERE status = 'indexed'"
+            ).fetchone()
+            unique_songs = int(uniq_row["uniq"]) if uniq_row else 0
 
-        avail_rows = self.conn.execute(
-            "SELECT available_length, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY available_length"
-        ).fetchall()
-        by_available_length = {r["available_length"]: int(r["cnt"]) for r in avail_rows}
+            avail_rows = self.conn.execute(
+                "SELECT available_length, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY available_length"
+            ).fetchall()
+            by_available_length = {r["available_length"]: int(r["cnt"]) for r in avail_rows}
 
-        qual_rows = self.conn.execute(
-            "SELECT quality, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY quality"
-        ).fetchall()
-        by_quality = {r["quality"]: int(r["cnt"]) for r in qual_rows}
+            qual_rows = self.conn.execute(
+                "SELECT quality, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY quality"
+            ).fetchall()
+            by_quality = {r["quality"]: int(r["cnt"]) for r in qual_rows}
 
-        src_rows = self.conn.execute(
-            "SELECT download_source, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY download_source"
-        ).fetchall()
-        by_download_source = {
-            (r["download_source"] or "unknown"): int(r["cnt"]) for r in src_rows
-        }
+            src_rows = self.conn.execute(
+                "SELECT download_source, COUNT(*) AS cnt FROM tracks WHERE status = 'indexed' GROUP BY download_source"
+            ).fetchall()
+            by_download_source = {
+                (r["download_source"] or "unknown"): int(r["cnt"]) for r in src_rows
+            }
 
-        tab_rows = self.conn.execute(
-            "SELECT COALESCE(NULLIF(sheet_tab, ''), 'Unreleased') AS tab, COUNT(*) AS cnt "
-            "FROM tracks WHERE status = 'indexed' GROUP BY tab"
-        ).fetchall()
-        by_sheet_tab = {r["tab"]: int(r["cnt"]) for r in tab_rows}
+            tab_rows = self.conn.execute(
+                "SELECT COALESCE(NULLIF(sheet_tab, ''), 'Unreleased') AS tab, COUNT(*) AS cnt "
+                "FROM tracks WHERE status = 'indexed' GROUP BY tab"
+            ).fetchall()
+            by_sheet_tab = {r["tab"]: int(r["cnt"]) for r in tab_rows}
 
-        meta_rows = self.conn.execute("SELECT key, value FROM sync_meta").fetchall()
-        meta = {r["key"]: r["value"] for r in meta_rows}
+            meta_rows = self.conn.execute("SELECT key, value FROM sync_meta").fetchall()
+            meta = {r["key"]: r["value"] for r in meta_rows}
 
-        size_bytes = 0
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(f"{self.db_path}{suffix}")
-            if p.exists():
-                size_bytes += p.stat().st_size
+            size_bytes = 0
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{self.db_path}{suffix}")
+                if p.exists():
+                    size_bytes += p.stat().st_size
 
-        fast_idx = self._get_fast_index()
+            fast_idx = self._get_fast_index()
         return {
             "db_path": str(self.db_path),
             "db_size_mb": round(size_bytes / (1024 * 1024), 2),
@@ -1058,6 +1148,9 @@ class FingerprintDB:
             "failed_tracks": by_status.get("failed", 0),
             "total_fingerprints": total_fingerprints,
             "fast_index_ready": fast_idx is not None,
+            "fast_index_version": fast_idx.index_version if fast_idx is not None else None,
+            "fast_index_size_mb": fast_idx.size_mb if fast_idx is not None else 0.0,
+            "fast_index_unique_hashes": len(fast_idx.uniq_hashes) if fast_idx is not None else 0,
             "by_sheet_tab": by_sheet_tab,
             "by_available_length": by_available_length,
             "by_quality": by_quality,
@@ -1076,9 +1169,10 @@ class FingerprintDB:
         tmp_db = Path(tmp_raw)
         tmp_db.unlink(missing_ok=True)
         try:
-            self.conn.commit()
-            escaped = str(tmp_db).replace("'", "''")
-            self.conn.execute(f"VACUUM INTO '{escaped}'")
+            with self._lock:
+                self.conn.commit()
+                escaped = str(tmp_db).replace("'", "''")
+                self.conn.execute(f"VACUUM INTO '{escaped}'")
             if out.suffix.lower() == ".xz":
                 with tmp_db.open("rb") as src, lzma.open(
                     out, "wb", preset=6

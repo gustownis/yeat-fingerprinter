@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import json
+import random
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import httpx
 from rich.console import Console
@@ -25,8 +28,13 @@ from .config import (
     get_sheet_gid,
     get_sheet_id,
 )
-from .db import FingerprintDB
-from .downloader import decode_audio_to_pcm, download_track_audio
+from .db import FingerprintDB, _norm_clean_title
+from .downloader import (
+    decode_audio_to_pcm,
+    download_track_audio,
+    download_youtube_official_fallback,
+    parse_track_length_sec,
+)
 from .fingerprint import fingerprint_pcm
 from .sheet import (
     SheetParseResult,
@@ -50,6 +58,7 @@ class SyncSummary:
     failed: int
     skipped_previous_failures: int
     total_landmarks_added: int
+    pruned_stale: int = 0
 
 
 async def _process_one(
@@ -117,6 +126,7 @@ async def sync_sheet(
     force: bool = False,
     prefer_raw: bool = False,
     keep_audio_dir: Path | None = None,
+    prune_stale: bool = True,
     rebuild_index: bool = True,
     show_progress: bool = True,
     console: Console | None = None,
@@ -214,6 +224,7 @@ async def sync_sheet(
         to_process: list[TrackEntry] = []
         already_indexed = 0
         skipped_prev_failed = 0
+        unready_norm_names: set[str] = set()
 
         for entry in parsed.entries:
             status = existing.get(entry.source_key)
@@ -230,6 +241,9 @@ async def sync_sheet(
                 continue
             if status == "failed" and not retry_failed and not force:
                 skipped_prev_failed += 1
+                norm_n = _norm_clean_title(entry.name)
+                if norm_n:
+                    unready_norm_names.add(norm_n)
                 continue
             to_process.append(entry)
 
@@ -239,6 +253,7 @@ async def sync_sheet(
         newly_indexed = 0
         failed = 0
         total_landmarks_added = 0
+        pruned_stale = 0
 
         if to_process:
             sem = asyncio.Semaphore(max(1, concurrency))
@@ -288,6 +303,9 @@ async def sync_sheet(
                             else:
                                 db.mark_track_failed(entry, err or "Unknown error")
                                 failed += 1
+                                norm_n = _norm_clean_title(entry.name)
+                                if norm_n:
+                                    unready_norm_names.add(norm_n)
                             progress.advance(p_task)
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     for t in tasks:
@@ -296,13 +314,52 @@ async def sync_sheet(
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
 
+        # Auto-prune stale/replaced clips (e.g. old snippets once full CDQ is indexed)
+        if prune_stale and limit is None and categories is None:
+            synced_tabs: list[str] = []
+            if norm_tab in {"unreleased", "all"}:
+                synced_tabs.append("Unreleased")
+            if norm_tab in {"released", "all"}:
+                synced_tabs.append("Released")
+
+            stale_ids: set[int] = set()
+            for tab_name in synced_tabs:
+                active_keys = {
+                    e.source_key for e in parsed.entries if e.sheet_tab == tab_name
+                }
+                with db._lock:
+                    existing_rows = db.conn.execute(
+                        "SELECT id, source_key, name, download_source "
+                        "FROM tracks WHERE status = 'indexed' AND sheet_tab = ?",
+                        (tab_name,),
+                    ).fetchall()
+                if not existing_rows:
+                    continue
+                # Safety floor against empty/truncated CSV responses
+                if len(active_keys) < max(1, int(0.5 * len(existing_rows))):
+                    continue
+                for r in existing_rows:
+                    if (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}:
+                        continue
+                    if r["source_key"] in active_keys:
+                        continue
+                    if _norm_clean_title(r["name"] or "") in unready_norm_names:
+                        continue
+                    stale_ids.add(int(r["id"]))
+
+            if stale_ids:
+                db.delete_tracks_bulk(stale_ids)
+                pruned_stale = len(stale_ids)
+
         db.set_sync_meta("last_sync_at", datetime.now(timezone.utc).isoformat())
         db.set_sync_meta("sheet_id", resolved_sheet_id)
         db.set_sync_meta("sheet_gid", resolved_gid)
         db.set_sync_meta("excluded_non_yeat", str(len(parsed.excluded_non_yeat)))
         db.set_sync_meta("skipped_no_link", str(len(parsed.skipped_no_link)))
 
-        if rebuild_index and (newly_indexed > 0 or not db.stats()["fast_index_ready"]):
+        if rebuild_index and (
+            newly_indexed > 0 or pruned_stale > 0 or not db.stats()["fast_index_ready"]
+        ):
             db.build_fast_index()
     finally:
         db.close()
@@ -316,4 +373,237 @@ async def sync_sheet(
         failed=failed,
         skipped_previous_failures=skipped_prev_failed,
         total_landmarks_added=total_landmarks_added,
+        pruned_stale=pruned_stale,
+    )
+
+
+@dataclass(slots=True)
+class UpgradeSummary:
+    """Summary counts produced by upgrade_released_previews."""
+
+    candidates: int
+    upgraded_previews: int
+    rescued_failed: int
+    no_match: int
+    errors: int
+    landmarks_added: int
+    sample_matches: list[dict[str, Any]] = field(default_factory=list)
+
+
+async def upgrade_released_previews(
+    *,
+    db_path: Path | str | None = None,
+    concurrency: int = 4,
+    limit: int | None = None,
+    include_failed: bool = True,
+    dry_run: bool = False,
+    show_progress: bool = True,
+    console: Console | None = None,
+) -> UpgradeSummary:
+    """Replace 30s Released SoundCloud previews / dead links via guarded YouTube Official Audio."""
+    resolved_db = get_db_path(db_path)
+    out_console = console or Console()
+
+    db = FingerprintDB(resolved_db)
+    try:
+        with db._lock:
+            sql = (
+                "SELECT id, sheet_row, era, name, full_name_cell, track_length, "
+                "status, download_source, duration_sec, all_urls_json "
+                "FROM tracks WHERE sheet_tab = 'Released' AND ("
+                "(status = 'indexed' AND download_source = 'ytdlp' AND duration_sec <= 35.0)"
+            )
+            if include_failed:
+                sql += " OR status = 'failed'"
+            sql += ") ORDER BY CASE WHEN status = 'indexed' THEN 0 ELSE 1 END, sheet_row"
+            rows = db.conn.execute(sql).fetchall()
+
+        candidates = [dict(r) for r in rows]
+        if limit is not None and limit >= 0:
+            candidates = candidates[:limit]
+
+        if not candidates:
+            return UpgradeSummary(0, 0, 0, 0, 0, 0, [])
+
+        sem = asyncio.Semaphore(max(1, concurrency))
+        bot_block_flag = False
+
+        async def _upgrade_one(
+            cand: dict[str, Any],
+        ) -> tuple[
+            dict[str, Any],
+            float,
+            list[tuple[int, int]] | None,
+            dict[str, Any] | None,
+            str | None,
+        ]:
+            nonlocal bot_block_flag
+            async with sem:
+                if bot_block_flag:
+                    return cand, 0.0, None, None, "Skipped due to YouTube bot check"
+                await asyncio.sleep(random.uniform(0.15, 0.45))
+                expected_dur = parse_track_length_sec(cand.get("track_length") or "")
+                try:
+                    dl, meta = await asyncio.to_thread(
+                        download_youtube_official_fallback,
+                        cand.get("full_name_cell") or cand["name"],
+                        cand.get("era") or "",
+                        expected_dur,
+                        dry_run=dry_run,
+                    )
+                    if meta is None:
+                        return cand, 0.0, None, None, None
+                    if dry_run:
+                        return cand, float(meta.get("duration") or 0.0), None, meta, None
+                    assert dl is not None
+                    try:
+                        pcm, dur_sec = await asyncio.to_thread(
+                            decode_audio_to_pcm, dl.audio_path, None
+                        )
+                        lms = await asyncio.to_thread(fingerprint_pcm, pcm)
+                        if not lms:
+                            return cand, 0.0, None, meta, "Extracted 0 fingerprint landmarks"
+                        return cand, dur_sec, lms, meta, None
+                    finally:
+                        dl.cleanup()
+                except Exception as exc:
+                    return cand, 0.0, None, None, str(exc)
+
+        upgraded_previews = 0
+        rescued_failed = 0
+        no_match = 0
+        errors = 0
+        landmarks_added = 0
+        sample_matches: list[dict[str, Any]] = []
+        pending_batch: list[tuple[dict[str, Any], float, list[tuple[int, int]], dict[str, Any]]] = []
+        consecutive_bot_errs = 0
+
+        def _flush_batch() -> None:
+            nonlocal upgraded_previews, rescued_failed, landmarks_added
+            if not pending_batch:
+                return
+            ids = {int(c["id"]) for c, _, _, _ in pending_batch}
+            db.delete_fingerprints_bulk(ids)
+            now = datetime.now(timezone.utc).isoformat()
+            with db._lock, db.conn:
+                for c, dur_sec, lms, meta in pending_batch:
+                    tid = int(c["id"])
+                    packed = list({(h, (tid << 16) | (t & 0xFFFF)) for h, t in lms})
+                    if packed:
+                        db.conn.executemany(
+                            "INSERT OR IGNORE INTO fingerprints (hash, track_t) VALUES (?, ?)",
+                            packed,
+                        )
+                    try:
+                        prev_urls = json.loads(c.get("all_urls_json") or "[]")
+                    except json.JSONDecodeError:
+                        prev_urls = []
+                    yt_url = str(meta.get("url") or "")
+                    merged_urls = list(
+                        dict.fromkeys(
+                            [*(prev_urls if isinstance(prev_urls, list) else []), *([yt_url] if yt_url else [])]
+                        )
+                    )
+                    db.conn.execute(
+                        """
+                        UPDATE tracks SET
+                            download_source = 'ytdlp_yt_fallback',
+                            duration_sec = ?,
+                            fingerprint_count = ?,
+                            status = 'indexed',
+                            error_message = NULL,
+                            indexed_at = ?,
+                            all_urls_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            dur_sec,
+                            len(packed),
+                            now,
+                            json.dumps(merged_urls, ensure_ascii=False),
+                            tid,
+                        ),
+                    )
+                    landmarks_added += len(packed)
+                    if c["status"] == "indexed":
+                        upgraded_previews += 1
+                    else:
+                        rescued_failed += 1
+            pending_batch.clear()
+
+        tasks = [asyncio.create_task(_upgrade_one(c)) for c in candidates]
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=out_console,
+            disable=not show_progress,
+        )
+        try:
+            with progress:
+                p_task = progress.add_task(
+                    "Upgrading Released previews", total=len(tasks)
+                )
+                for fut in asyncio.as_completed(tasks):
+                    cand, dur_sec, lms, meta, err = await fut
+                    if err is not None:
+                        errors += 1
+                        if "bot" in err.lower() or "captcha" in err.lower():
+                            consecutive_bot_errs += 1
+                            if consecutive_bot_errs >= 5 and upgraded_previews + rescued_failed == 0:
+                                bot_block_flag = True
+                        else:
+                            consecutive_bot_errs = 0
+                    elif meta is None:
+                        no_match += 1
+                        consecutive_bot_errs = 0
+                    else:
+                        consecutive_bot_errs = 0
+                        if len(sample_matches) < 25:
+                            sample_matches.append(
+                                {
+                                    "name": cand["name"],
+                                    "era": cand.get("era") or "",
+                                    "old_status": cand["status"],
+                                    "old_dur": cand.get("duration_sec"),
+                                    "new_dur": round(dur_sec, 1),
+                                    "yt_title": meta.get("title") or "",
+                                    "yt_channel": meta.get("channel") or "",
+                                    "yt_url": meta.get("url") or "",
+                                }
+                            )
+                        if dry_run:
+                            if cand["status"] == "indexed":
+                                upgraded_previews += 1
+                            else:
+                                rescued_failed += 1
+                        elif lms is not None:
+                            pending_batch.append((cand, dur_sec, lms, meta))
+                            if len(pending_batch) >= 25:
+                                _flush_batch()
+                    progress.advance(p_task)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            _flush_batch()
+            raise
+
+        _flush_batch()
+        if not dry_run and (upgraded_previews + rescued_failed) > 0:
+            db.build_fast_index()
+    finally:
+        db.close()
+
+    return UpgradeSummary(
+        candidates=len(candidates),
+        upgraded_previews=upgraded_previews,
+        rescued_failed=rescued_failed,
+        no_match=no_match,
+        errors=errors,
+        landmarks_added=landmarks_added,
+        sample_matches=sample_matches,
     )
