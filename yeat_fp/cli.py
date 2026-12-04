@@ -264,17 +264,21 @@ def identify(
                 pitch_search=pitch_search,
             )
 
+    _print_identify_response(resp, json_out=json_out)
+
+
+def _print_identify_response(resp: object, *, json_out: bool) -> None:
     if json_out:
-        typer.echo(json.dumps(resp.to_dict(), indent=2, ensure_ascii=False))
+        typer.echo(json.dumps(resp.to_dict(), indent=2, ensure_ascii=False))  # type: ignore[attr-defined]
         return
 
-    if not resp.candidates:
+    if not resp.candidates:  # type: ignore[attr-defined]
         console.print("[yellow]No fingerprint matches found.[/yellow]")
         return
 
-    best = resp.best
-    if resp.matched and best is not None:
-        mod_note = _fmt_modifiers(resp.speed_factor, resp.pitch_semitones)
+    best = resp.best  # type: ignore[attr-defined]
+    if resp.matched and best is not None:  # type: ignore[attr-defined]
+        mod_note = _fmt_modifiers(resp.speed_factor, resp.pitch_semitones)  # type: ignore[attr-defined]
         clip_note = (
             f", clip {best.link_index}/{best.link_count}"
             if best.link_count > 1
@@ -286,7 +290,7 @@ def identify(
             f"([cyan]{best.era or 'Unknown Era'}[/cyan]){tab_badge} "
             f"@ [bold]{_fmt_mmss(best.match_time_sec)}[/bold] "
             f"([bold]{_fmt_pct(best.accuracy_pct)}[/bold] match, "
-            f"{best.confidence} confidence{mod_note}{clip_note}, {resp.elapsed_ms:.1f} ms)"
+            f"{best.confidence} confidence{mod_note}{clip_note}, {resp.elapsed_ms:.1f} ms)"  # type: ignore[attr-defined]
         )
         if best.primary_url:
             console.print(f"  Audio: {best.primary_url}", soft_wrap=True)
@@ -297,8 +301,8 @@ def identify(
             )
     else:
         console.print(
-            f"[yellow]No confident match[/yellow] (query {resp.query_duration_sec:.1f}s, "
-            f"{resp.elapsed_ms:.1f} ms). Top candidates:"
+            f"[yellow]No confident match[/yellow] (query {resp.query_duration_sec:.1f}s, "  # type: ignore[attr-defined]
+            f"{resp.elapsed_ms:.1f} ms). Top candidates:"  # type: ignore[attr-defined]
         )
 
     table = Table(show_header=True)
@@ -311,7 +315,7 @@ def identify(
     table.add_column("Type / Quality")
     table.add_column("Row", justify="right")
     table.add_column("Link")
-    for idx, c in enumerate(resp.candidates, start=1):
+    for idx, c in enumerate(resp.candidates, start=1):  # type: ignore[attr-defined]
         avail_label = (
             f"{c.available_length} ({c.link_index}/{c.link_count})"
             if c.link_count > 1
@@ -468,11 +472,116 @@ def bot(
         min=0.5,
         help="Optional interval in hours to automatically sync new leaks from the sheet.",
     ),
+    notify_channel_id: Optional[int] = typer.Option(
+        None,
+        "--notify-channel-id",
+        help="Optional Discord channel ID to post new leak / CDQ upgrade alerts.",
+    ),
 ) -> None:
-    """Start the Discord bot (/identify, Identify Song context menu, /stats, /sync)."""
+    """Start the Discord bot (/identify, /timeline, Identify Song, /stats, /sync)."""
     from .bot import run_bot
 
-    run_bot(db_path=db, guild_id=guild_id, auto_sync_hours=auto_sync_hours)
+    run_bot(
+        db_path=db,
+        guild_id=guild_id,
+        auto_sync_hours=auto_sync_hours,
+        notify_channel_id=notify_channel_id,
+    )
+
+
+@app.command()
+def listen(
+    seconds: float = typer.Option(
+        8.0, "--seconds", min=2.0, max=30.0, help="Capture window length in seconds."
+    ),
+    device: Optional[str] = typer.Option(
+        None, "--device", help="Exact audio capture device name (see --list-devices)."
+    ),
+    mic: bool = typer.Option(
+        False, "--mic", help="Prefer microphone input instead of desktop loopback."
+    ),
+    list_devices_flag: bool = typer.Option(
+        False, "--list-devices", help="List available FFmpeg audio capture devices and exit."
+    ),
+    loop: bool = typer.Option(
+        False, "--loop", help="Keep listening continuously until a confident match or Ctrl+C."
+    ),
+    db: Optional[Path] = typer.Option(
+        None, "--db", help="Path to SQLite fingerprint database."
+    ),
+    top: int = typer.Option(5, "--top", min=1, max=20, help="Max candidates to show."),
+    speed_search: bool = typer.Option(
+        True, "--speed-search/--no-speed-search", help="Sped-up / slowed fallback."
+    ),
+    pitch_search: bool = typer.Option(
+        True, "--pitch-search/--no-pitch-search", help="Semitone shift fallback."
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Listen to live desktop audio or microphone ('Shazam mode') and identify it."""
+    from .listen import list_audio_devices, pick_default_device, record_audio_pcm
+
+    if list_devices_flag:
+        devices = list_audio_devices()
+        if not devices:
+            console.print("[yellow]No FFmpeg audio capture devices found.[/yellow]")
+            raise typer.Exit(code=1)
+        default_dev = pick_default_device(devices, prefer_loopback=not mic)
+        tbl = Table(title="Audio Capture Devices")
+        tbl.add_column("Default", justify="center")
+        tbl.add_column("Device")
+        tbl.add_column("Type")
+        tbl.add_column("Backend")
+        for d in devices:
+            mark = "yes" if default_dev is d else ""
+            tbl.add_row(
+                mark,
+                d.name,
+                "Loopback (desktop)" if d.is_loopback else "Microphone",
+                d.backend,
+            )
+        console.print(tbl)
+        return
+
+    resolved_db = get_db_path(db)
+    if not resolved_db.exists():
+        console.print(f"[red]Database not found:[/red] {resolved_db}")
+        raise typer.Exit(code=1)
+
+    with YeatFingerprinter(resolved_db) as fp:
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                if not json_out:
+                    with console.status(f"Listening for {seconds:.0f}s..."):
+                        pcm, dur, dev_label = record_audio_pcm(
+                            device, seconds=seconds, prefer_loopback=not mic
+                        )
+                    if attempt == 1:
+                        console.print(f"[dim]Captured {dur:.1f}s from {dev_label}[/dim]")
+                else:
+                    pcm, dur, _ = record_audio_pcm(
+                        device, seconds=seconds, prefer_loopback=not mic
+                    )
+            except RuntimeError as exc:
+                console.print(f"[red]{exc}[/red]")
+                raise typer.Exit(code=1)
+
+            resp = fp.identify_pcm(
+                pcm,
+                dur,
+                top_k=top,
+                speed_search=speed_search,
+                pitch_search=pitch_search,
+            )
+            if not loop or resp.matched:
+                _print_identify_response(resp, json_out=json_out)
+                break
+            if not json_out:
+                console.print(
+                    f"[yellow]Pass {attempt}: no confident match ({resp.elapsed_ms:.0f} ms). Listening again...[/yellow]"
+                )
 
 
 @app.command("index-local")

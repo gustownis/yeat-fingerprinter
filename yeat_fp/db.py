@@ -90,6 +90,13 @@ def _norm_name_tokens(full_name_cell: str) -> set[str]:
     return tokens
 
 
+def _shares_song_identity(meta_a: sqlite3.Row, meta_b: sqlite3.Row) -> bool:
+    """Return True if two tracks share normalized song/alt-title tokens."""
+    toks_a = _norm_name_tokens(meta_a["full_name_cell"] or meta_a["name"])
+    toks_b = _norm_name_tokens(meta_b["full_name_cell"] or meta_b["name"])
+    return bool(toks_a & toks_b)
+
+
 def _is_cross_tab_duplicate(
     kept_meta: sqlite3.Row,
     cand_meta: sqlite3.Row,
@@ -109,9 +116,7 @@ def _is_cross_tab_duplicate(
     if utype in _KEEP_UNRELEASED_TYPES:
         return False
 
-    rel_tokens = _norm_name_tokens(rel_meta["full_name_cell"] or rel_meta["name"])
-    unrel_tokens = _norm_name_tokens(unrel_meta["full_name_cell"] or unrel_meta["name"])
-    if rel_tokens & unrel_tokens:
+    if _shares_song_identity(rel_meta, unrel_meta):
         return True
     if utype == "og file" and cand_hits >= 0.55 * max(1, kept_hits):
         return True
@@ -751,10 +756,6 @@ class FingerprintDB:
                 (aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey, cand_urls)
             )
 
-        grouped_reps = grouped_reps[:top_k]
-        if not grouped_reps:
-            return []
-
         def _calc_accuracy_pct(aligned_hits: int, exact_hits: int) -> float:
             effective_hits = max(0.0, aligned_hits - noise_floor)
             effective_ratio = min(1.0, effective_hits / float(q))
@@ -768,8 +769,41 @@ class FingerprintDB:
                 pct = min(99.9, max(0.5, 100.0 * density * volume))
             return round(pct, 1)
 
+        # Prefer Released over a sibling Unreleased OG/Demo/Remix/Ref Track when
+        # the Released track is also a strong match (>=75% confidence or >=70% of top1 hits).
+        if len(grouped_reps) >= 2:
+            top_meta = grouped_reps[0][5]
+            top_tab = (top_meta["sheet_tab"] or "Unreleased").strip()
+            top_type = (top_meta["track_type"] or "").strip().lower()
+            if top_tab == "Unreleased" and top_type in _KEEP_UNRELEASED_TYPES:
+                top_hits = grouped_reps[0][0]
+                for j in range(1, len(grouped_reps)):
+                    c_hits = grouped_reps[j][0]
+                    c_exact = grouped_reps[j][1]
+                    c_meta = grouped_reps[j][5]
+                    if (
+                        (c_meta["sheet_tab"] or "Unreleased").strip() == "Released"
+                        and _shares_song_identity(top_meta, c_meta)
+                        and c_hits > noise_floor * 2.5
+                        and (
+                            _calc_accuracy_pct(c_hits, c_exact) >= 75.0
+                            or c_hits >= max(15, int(0.70 * top_hits))
+                        )
+                    ):
+                        grouped_reps.insert(0, grouped_reps.pop(j))
+                        break
+
+        grouped_reps = grouped_reps[:top_k]
+        if not grouped_reps:
+            return []
+
         top1_hits = grouped_reps[0][0]
-        top2_hits = grouped_reps[1][0] if len(grouped_reps) > 1 else 0
+        top1_meta = grouped_reps[0][5]
+        top2_hits = 0
+        for cand in grouped_reps[1:]:
+            if not _shares_song_identity(top1_meta, cand[5]):
+                top2_hits = cand[0]
+                break
         ratio = top1_hits / max(top2_hits, 1)
 
         results: list[MatchResult] = []

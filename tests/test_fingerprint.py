@@ -18,7 +18,10 @@ from yeat_fp.fast_index import csr_paths_for, index_paths_for
 from yeat_fp.fingerprint import (
     extract_peaks,
     fingerprint_pcm,
+    fingerprint_pcm_half_hop,
     generate_landmarks,
+    generate_landmarks_speed_scaled,
+    preemphasize_pcm,
     resample_for_speed,
 )
 from yeat_fp.sheet import SheetParseResult, TrackEntry
@@ -537,6 +540,90 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(statuses.get(snip_b1.source_key), "indexed")
                 self.assertEqual(statuses.get(extra_c.source_key), "indexed")
                 self.assertEqual(db.stats()["indexed_tracks"], 3)
+
+    def test_released_preferred_over_sibling_og_demo_when_close(self) -> None:
+        song_rel = _make_song(seed=801, duration_sec=24.0)
+        # Synthesize an OG/Demo with the shared beat + slightly higher amplitude at a closer frame offset
+        song_demo = song_rel.copy()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "pref.db") as db:
+                e_demo = _dummy_entry(1, "2 Rich [V1]")
+                e_demo.full_name_cell = "2 Rich [V1]\n(Flawless)"
+                e_demo.sheet_tab = "Unreleased"
+                e_demo.track_type = "Demo"
+                db.upsert_indexed_track(
+                    e_demo, "pillows_get", 24.0, fingerprint_pcm(song_demo)
+                )
+
+                # Slightly altered Released version so Demo gets marginally more raw hits
+                rng = np.random.default_rng(12)
+                e_rel = _dummy_entry(2, "Flawless")
+                e_rel.full_name_cell = "Flawless\n(2 Rich)"
+                e_rel.sheet_tab = "Released"
+                e_rel.track_type = "EP Track"
+                song_rel_mod = (song_rel + rng.normal(0.0, 0.015, size=len(song_rel))).astype(np.float32)
+                db.upsert_indexed_track(
+                    e_rel, "local_rip", 24.0, fingerprint_pcm(song_rel_mod)
+                )
+                db.build_fast_index()
+
+                q = song_demo[int(4.0 * SAMPLE_RATE) : int(14.0 * SAMPLE_RATE)]
+                matches = db.identify(fingerprint_pcm(q), top_k=5)
+                self.assertEqual(len(matches), 2)
+                self.assertEqual(matches[0].name, "Flawless")
+                self.assertEqual(matches[0].sheet_tab, "Released")
+                self.assertTrue(matches[0].is_confident)
+                self.assertEqual(matches[1].name, "2 Rich [V1]")
+                self.assertEqual(matches[1].sheet_tab, "Unreleased")
+
+                # Exclusive OG section (only in Demo) still ranks Demo #1
+                rng2 = np.random.default_rng(99)
+                solo_only = _make_song(seed=999, duration_sec=24.0)
+                e_og_solo = _dummy_entry(3, "2 Rich [OG Verse]")
+                e_og_solo.full_name_cell = "2 Rich [OG Verse]\n(Flawless)"
+                e_og_solo.sheet_tab = "Unreleased"
+                e_og_solo.track_type = "OG"
+                db.upsert_indexed_track(
+                    e_og_solo, "pillows_get", 24.0, fingerprint_pcm(solo_only)
+                )
+                db.build_fast_index()
+                q_solo = (solo_only + rng2.normal(0.0, 0.01, size=len(solo_only))).astype(np.float32)
+                matches_solo = db.identify(
+                    fingerprint_pcm(q_solo[int(2.0 * SAMPLE_RATE) : int(12.0 * SAMPLE_RATE)]),
+                    top_k=5,
+                )
+                self.assertEqual(matches_solo[0].name, "2 Rich [OG Verse]")
+                self.assertEqual(matches_solo[0].sheet_tab, "Unreleased")
+
+    def test_half_hop_preemphasis_peak_speed_and_timeline_gap_merge(self) -> None:
+        song = _make_song(seed=616, duration_sec=40.0)
+        hh = fingerprint_pcm_half_hop(song[: int(10.0 * SAMPLE_RATE)])
+        pe = preemphasize_pcm(song[: int(5.0 * SAMPLE_RATE)])
+        self.assertGreater(len(hh), 50)
+        self.assertEqual(pe.shape, song[: int(5.0 * SAMPLE_RATE)].shape)
+
+        sped = resample_for_speed(song[: int(18.0 * SAMPLE_RATE)], 1.0 / 1.15)
+        ps_lms = generate_landmarks_speed_scaled(extract_peaks(sped), 1.15)
+        self.assertGreater(len(ps_lms), 50)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with YeatFingerprinter(Path(tmpdir) / "gap.db") as fp:
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(1, "Long Live Song"), "pillows_get", 40.0, fingerprint_pcm(song)
+                )
+                fp.db.build_fast_index()
+
+                # Same song with an 8s silent pause in the middle merges into 1 segment
+                part1 = song[: int(16.0 * SAMPLE_RATE)]
+                pause = np.zeros(int(8.0 * SAMPLE_RATE), dtype=np.float32)
+                part2 = song[int(24.0 * SAMPLE_RATE) :]
+                live = np.concatenate([part1, pause, part2])
+                tl = fp.identify_timeline_pcm(
+                    live, len(live) / SAMPLE_RATE, merge_gap_sec=25.0, speed_search=False
+                )
+                self.assertEqual(len(tl.segments), 1)
+                self.assertEqual(tl.segments[0].match.name, "Long Live Song")
 
 
 if __name__ == "__main__":

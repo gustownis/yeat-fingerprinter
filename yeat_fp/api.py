@@ -26,11 +26,16 @@ from .downloader import (
 from .fingerprint import (
     extract_peaks,
     fingerprint_pcm,
+    fingerprint_pcm_half_hop,
     generate_landmarks,
     generate_landmarks_pitch_shifted,
+    generate_landmarks_speed_scaled,
     pick_highest_energy_window,
+    preemphasize_pcm,
     resample_for_speed,
 )
+
+_TIMELINE_COARSE_SPEEDS = (1.15, 0.85, 1.10, 0.90, 1.20, 1.05, 0.95, 1.12)
 
 
 def _slice_landmarks(
@@ -251,11 +256,30 @@ class YeatFingerprinter:
                         span_matched = bool(span_cands and span_cands[0].is_confident)
                         _consider(span_matched, span_cands, len(span_lms), span_start)
 
-        # 3. Sped-up / slowed fallback search over the highest-energy 12s window.
+        # 3. Query-only half-hop + dense peak / pre-emphasis recovery on hard snippets.
         win_pcm = None
         win_offset = 0.0
+        if not best_matched and duration_sec >= 2.0:
+            win_pcm, win_offset = pick_highest_energy_window(pcm, 14.0)
+            hh_lms = fingerprint_pcm_half_hop(win_pcm)
+            if hh_lms:
+                hh_cands = self.db.identify(hh_lms, top_k=top_k)
+                hh_matched = bool(hh_cands and hh_cands[0].is_confident)
+                _consider(hh_matched, hh_cands, len(hh_lms), win_offset)
+            if not best_matched:
+                pe_peaks = extract_peaks(preemphasize_pcm(win_pcm), peak_percentile=60.0)
+                pe_lms = generate_landmarks(pe_peaks, fan_out=7)
+                if pe_lms:
+                    pe_cands = self.db.identify(pe_lms, top_k=top_k)
+                    pe_matched = bool(pe_cands and pe_cands[0].is_confident)
+                    _consider(pe_matched, pe_cands, len(pe_lms), win_offset)
+
+        # 4. Sped-up / slowed fallback search over the highest-energy window.
         if not best_matched and (speed_search or pitch_search) and duration_sec >= 3.0:
-            win_pcm, win_offset = pick_highest_energy_window(pcm, 12.0)
+            if win_pcm is None:
+                win_pcm, win_offset = pick_highest_energy_window(pcm, 12.0)
+            elif len(win_pcm) > int(12.0 * SAMPLE_RATE):
+                win_pcm, win_offset = pick_highest_energy_window(pcm, 12.0)
 
         if not best_matched and speed_search and win_pcm is not None:
             for speed in SPEED_SEARCH_GRID:
@@ -274,7 +298,7 @@ class YeatFingerprinter:
                                 )
                     break
 
-        # 4. Pitch-only shift fallback (copyright-evasion uploads without tempo change).
+        # 5. Pitch-only shift fallback (copyright-evasion uploads without tempo change).
         if not best_matched and pitch_search and win_pcm is not None:
             win_peaks = extract_peaks(win_pcm)
             for st in PITCH_SEARCH_SEMITONES:
@@ -307,76 +331,162 @@ class YeatFingerprinter:
         *,
         window_sec: float = 18.0,
         step_sec: float = 10.0,
+        merge_gap_sec: float = 25.0,
         speed_search: bool = True,
         pitch_search: bool = True,
     ) -> TimelineResponse:
-        """Scan a long recording (IG Live / compilation) and return all songs found."""
+        """Scan a long recording once via single-pass STFT + peak-space speed gating."""
         t0 = time.perf_counter()
         win_samples = int(round(window_sec * SAMPLE_RATE))
         step_samples = max(SAMPLE_RATE, int(round(step_sec * SAMPLE_RATE)))
-        segments: list[TimelineSegment] = []
+        frames_per_sec = float(SAMPLE_RATE) / float(HOP_LENGTH)
 
+        all_peaks = extract_peaks(pcm)
+        all_landmarks = generate_landmarks(all_peaks)
+
+        windows: list[tuple[int, int, float, float, int, int]] = []
         start = 0
         while start < len(pcm):
             end = min(len(pcm), start + win_samples)
-            seg = pcm[start:end]
             seg_dur = (end - start) / float(SAMPLE_RATE)
             if seg_dur < 3.0 and start > 0:
                 break
-            rms = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
-            if rms < 0.008:
-                if end >= len(pcm):
-                    break
-                start += step_samples
-                continue
-
-            res = self._identify_pcm(
-                seg,
-                seg_dur,
-                top_k=2,
-                speed_search=False,
-                pitch_search=False,
-            )
-            if not res.matched and (speed_search or pitch_search) and rms >= 0.015:
-                if len(extract_peaks(seg)) >= 40:
-                    res = self._identify_pcm(
-                        seg,
-                        seg_dur,
-                        top_k=2,
-                        speed_search=speed_search,
-                        pitch_search=pitch_search,
-                    )
             start_s = start / float(SAMPLE_RATE)
             end_s = end / float(SAMPLE_RATE)
-            if res.matched and res.best is not None:
-                gkey = res.best.group_key or res.best.source_key
-                if segments and (
-                    (segments[-1].match.group_key or segments[-1].match.source_key)
-                    == gkey
-                    and start_s <= segments[-1].end_sec + 1.0
-                ):
-                    prev = segments[-1]
-                    prev.end_sec = max(prev.end_sec, end_s)
-                    if (res.best.accuracy_pct, res.best.aligned_hits) > (
-                        prev.match.accuracy_pct,
-                        prev.match.aligned_hits,
-                    ):
-                        prev.match = res.best
-                        prev.speed_factor = res.speed_factor
-                        prev.pitch_semitones = res.pitch_semitones
-                else:
-                    segments.append(
-                        TimelineSegment(
-                            start_sec=start_s,
-                            end_sec=end_s,
-                            match=res.best,
-                            speed_factor=res.speed_factor,
-                            pitch_semitones=res.pitch_semitones,
-                        )
-                    )
+            f0 = int(round(start_s * frames_per_sec))
+            f1 = int(round(end_s * frames_per_sec))
+            windows.append((start, end, start_s, end_s, f0, f1))
             if end >= len(pcm):
                 break
             start += step_samples
+
+        # Pass 1: single-pass 1.0x matching across all windows.
+        win_results: list[tuple[float, float, MatchResult | None, float, float]] = []
+        for s_samp, e_samp, start_s, end_s, f0, f1 in windows:
+            seg = pcm[s_samp:e_samp]
+            rms = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
+            if rms < 0.008:
+                win_results.append((start_s, end_s, None, 1.0, 0.0))
+                continue
+
+            win_lms = _slice_landmarks(all_landmarks, f0, f1)
+            if len(win_lms) < 40 and rms >= 0.015:
+                win_lms = fingerprint_pcm(seg)
+            if not win_lms:
+                win_results.append((start_s, end_s, None, 1.0, 0.0))
+                continue
+
+            cands = self.db.identify(win_lms, top_k=2)
+            if cands and cands[0].is_confident:
+                win_results.append((start_s, end_s, cands[0], 1.0, 0.0))
+            else:
+                win_results.append((start_s, end_s, None, 1.0, 0.0))
+
+        # Pass 2: tonality-gated peak-space coarse fallback only on unmatched music windows.
+        if speed_search or pitch_search:
+            has_peaks = len(all_peaks) > 0
+            peak_times = all_peaks[:, 0] if has_peaks else np.empty((0,), dtype=np.int32)
+            for idx, (s_samp, e_samp, start_s, end_s, f0, f1) in enumerate(windows):
+                if win_results[idx][2] is not None:
+                    continue
+                if (idx > 0 and win_results[idx - 1][2] is not None) or (
+                    idx + 1 < len(win_results) and win_results[idx + 1][2] is not None
+                ):
+                    continue
+
+                seg = pcm[s_samp:e_samp]
+                rms = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
+                if rms < 0.02:
+                    continue
+
+                if has_peaks:
+                    pmask = (peak_times >= f0) & (peak_times < f1)
+                    win_peaks = all_peaks[pmask].copy()
+                    if len(win_peaks):
+                        win_peaks[:, 0] -= f0
+                else:
+                    win_peaks = np.empty((0, 2), dtype=np.int32)
+                if len(win_peaks) < 60:
+                    win_peaks = extract_peaks(seg)
+                if len(win_peaks) < 55:
+                    continue
+
+                best_cand: MatchResult | None = None
+                best_spd = 1.0
+                best_pit = 0.0
+
+                if speed_search:
+                    best_ps: tuple[int, int, float, MatchResult] | None = None
+                    for spd in _TIMELINE_COARSE_SPEEDS:
+                        ps_lms = generate_landmarks_speed_scaled(win_peaks, spd)
+                        if not ps_lms:
+                            continue
+                        ps_cands = self.db.identify(ps_lms, top_k=2)
+                        if ps_cands:
+                            score = (1 if ps_cands[0].is_confident else 0, ps_cands[0].aligned_hits)
+                            if best_ps is None or score > (best_ps[0], best_ps[1]):
+                                best_ps = (score[0], score[1], spd, ps_cands[0])
+                    if best_ps is not None and (best_ps[0] == 1 or best_ps[1] >= 14):
+                        cand_spd = best_ps[2]
+                        adj = resample_for_speed(seg, cand_spd)
+                        m, pcm_cands, _ = self._query_slice(adj, 2)
+                        if m and pcm_cands:
+                            best_cand = pcm_cands[0]
+                            best_spd = cand_spd
+                            if best_cand.accuracy_pct < 65.0:
+                                for delta in (-0.02, 0.02):
+                                    fine_spd = round(cand_spd + delta, 2)
+                                    adj_f = resample_for_speed(seg, fine_spd)
+                                    mf, fcands, _ = self._query_slice(adj_f, 2)
+                                    if mf and fcands and (
+                                        fcands[0].accuracy_pct,
+                                        fcands[0].aligned_hits,
+                                    ) > (best_cand.accuracy_pct, best_cand.aligned_hits):
+                                        best_cand = fcands[0]
+                                        best_spd = fine_spd
+
+                if best_cand is None and pitch_search:
+                    for st in PITCH_SEARCH_SEMITONES:
+                        p_lms = generate_landmarks_pitch_shifted(win_peaks, st)
+                        if not p_lms:
+                            continue
+                        p_cands = self.db.identify(p_lms, top_k=2)
+                        if p_cands and p_cands[0].is_confident:
+                            best_cand = p_cands[0]
+                            best_pit = st
+                            break
+
+                if best_cand is not None:
+                    win_results[idx] = (start_s, end_s, best_cand, best_spd, best_pit)
+
+        segments: list[TimelineSegment] = []
+        for start_s, end_s, cand, spd, pit in win_results:
+            if cand is None:
+                continue
+            gkey = cand.group_key or cand.source_key
+            if segments and (
+                (segments[-1].match.group_key or segments[-1].match.source_key) == gkey
+                and start_s <= segments[-1].end_sec + merge_gap_sec
+            ):
+                prev = segments[-1]
+                prev.end_sec = max(prev.end_sec, end_s)
+                if (cand.accuracy_pct, cand.aligned_hits) > (
+                    prev.match.accuracy_pct,
+                    prev.match.aligned_hits,
+                ):
+                    prev.match = cand
+                    prev.speed_factor = spd
+                    prev.pitch_semitones = pit
+            else:
+                segments.append(
+                    TimelineSegment(
+                        start_sec=start_s,
+                        end_sec=end_s,
+                        match=cand,
+                        speed_factor=spd,
+                        pitch_semitones=pit,
+                    )
+                )
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return TimelineResponse(
@@ -394,6 +504,25 @@ class YeatFingerprinter:
     ) -> IdentifyResponse:
         """Identify a local audio or video file."""
         pcm, dur = decode_audio_to_pcm(Path(path), max_seconds=max_seconds)
+        return self._identify_pcm(
+            pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
+        )
+
+    def identify_pcm(
+        self,
+        pcm: Any,
+        duration_sec: float | None = None,
+        *,
+        top_k: int = 5,
+        speed_search: bool = True,
+        pitch_search: bool = True,
+    ) -> IdentifyResponse:
+        """Identify raw mono 11,025 Hz float32 PCM samples."""
+        dur = (
+            float(duration_sec)
+            if duration_sec is not None
+            else float(len(pcm)) / float(SAMPLE_RATE)
+        )
         return self._identify_pcm(
             pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
         )

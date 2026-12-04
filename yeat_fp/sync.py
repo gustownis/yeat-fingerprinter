@@ -59,6 +59,8 @@ class SyncSummary:
     skipped_previous_failures: int
     total_landmarks_added: int
     pruned_stale: int = 0
+    newly_indexed_tracks: list[dict[str, Any]] = field(default_factory=list)
+    pruned_stale_tracks: list[dict[str, Any]] = field(default_factory=list)
 
 
 async def _process_one(
@@ -254,6 +256,8 @@ async def sync_sheet(
         failed = 0
         total_landmarks_added = 0
         pruned_stale = 0
+        newly_indexed_tracks: list[dict[str, Any]] = []
+        pruned_stale_tracks: list[dict[str, Any]] = []
 
         if to_process:
             sem = asyncio.Semaphore(max(1, concurrency))
@@ -300,6 +304,18 @@ async def sync_sheet(
                                 )
                                 newly_indexed += 1
                                 total_landmarks_added += added
+                                newly_indexed_tracks.append(
+                                    {
+                                        "source_key": entry.source_key,
+                                        "name": entry.name,
+                                        "era": entry.era,
+                                        "sheet_tab": entry.sheet_tab,
+                                        "sheet_row": entry.sheet_row,
+                                        "available_length": entry.available_length,
+                                        "quality": entry.quality,
+                                        "primary_url": entry.primary_url,
+                                    }
+                                )
                             else:
                                 db.mark_track_failed(entry, err or "Unknown error")
                                 failed += 1
@@ -329,7 +345,7 @@ async def sync_sheet(
                 }
                 with db._lock:
                     existing_rows = db.conn.execute(
-                        "SELECT id, source_key, name, download_source "
+                        "SELECT id, source_key, name, era, sheet_tab, available_length, download_source "
                         "FROM tracks WHERE status = 'indexed' AND sheet_tab = ?",
                         (tab_name,),
                     ).fetchall()
@@ -346,6 +362,15 @@ async def sync_sheet(
                     if _norm_clean_title(r["name"] or "") in unready_norm_names:
                         continue
                     stale_ids.add(int(r["id"]))
+                    pruned_stale_tracks.append(
+                        {
+                            "source_key": r["source_key"],
+                            "name": r["name"],
+                            "era": r["era"] or "",
+                            "sheet_tab": r["sheet_tab"] or tab_name,
+                            "available_length": r["available_length"] or "",
+                        }
+                    )
 
             if stale_ids:
                 db.delete_tracks_bulk(stale_ids)
@@ -374,6 +399,8 @@ async def sync_sheet(
         skipped_previous_failures=skipped_prev_failed,
         total_landmarks_added=total_landmarks_added,
         pruned_stale=pruned_stale,
+        newly_indexed_tracks=newly_indexed_tracks,
+        pruned_stale_tracks=pruned_stale_tracks,
     )
 
 

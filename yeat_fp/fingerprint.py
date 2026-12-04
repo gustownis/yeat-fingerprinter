@@ -22,7 +22,12 @@ from .config import (
 )
 
 
-def extract_peaks(pcm: np.ndarray) -> np.ndarray:
+def extract_peaks(
+    pcm: np.ndarray,
+    *,
+    peak_percentile: float = PEAK_PERCENTILE,
+    neighborhood: tuple[int, int] = PEAK_NEIGHBORHOOD,
+) -> np.ndarray:
     """Extract sorted (time_frame, freq_bin) spectral peaks across 6 log bands."""
     if pcm.size < N_FFT:
         return np.empty((0, 2), dtype=np.int32)
@@ -40,7 +45,7 @@ def extract_peaks(pcm: np.ndarray) -> np.ndarray:
         return np.empty((0, 2), dtype=np.int32)
 
     spec = np.log1p(np.abs(zxx[FREQ_MIN_BIN:FREQ_MAX_BIN, :]) * 100.0)
-    local_max = ndimage.maximum_filter(spec, size=PEAK_NEIGHBORHOOD, mode="constant")
+    local_max = ndimage.maximum_filter(spec, size=neighborhood, mode="constant")
     is_max = (spec == local_max) & (spec > 0.0)
 
     peak_pairs: list[tuple[int, int]] = []
@@ -50,7 +55,7 @@ def extract_peaks(pcm: np.ndarray) -> np.ndarray:
         band_spec = spec[rel_start:rel_end, :]
         band_mask = is_max[rel_start:rel_end, :]
 
-        floor = max(float(np.percentile(band_spec, PEAK_PERCENTILE)), PEAK_MIN_MAG)
+        floor = max(float(np.percentile(band_spec, peak_percentile)), PEAK_MIN_MAG)
         valid_mask = band_mask & (band_spec > floor)
         if not np.any(valid_mask):
             continue
@@ -72,7 +77,9 @@ def extract_peaks(pcm: np.ndarray) -> np.ndarray:
     return peaks[order]
 
 
-def generate_landmarks(peaks: np.ndarray) -> list[tuple[int, int]]:
+def generate_landmarks(
+    peaks: np.ndarray, *, fan_out: int = FAN_OUT
+) -> list[tuple[int, int]]:
     """Pair constellation peaks into 25-bit (hash, anchor_time_frame) landmarks."""
     n = len(peaks)
     if n < 2:
@@ -100,10 +107,51 @@ def generate_landmarks(peaks: np.ndarray) -> list[tuple[int, int]]:
             h = (f1 << 16) | (f2 << 7) | dt
             landmarks.append((h, t1))
             paired += 1
-            if paired >= FAN_OUT:
+            if paired >= fan_out:
                 break
 
     return landmarks
+
+
+def generate_landmarks_speed_scaled(
+    peaks: np.ndarray, speed: float, *, fan_out: int = FAN_OUT
+) -> list[tuple[int, int]]:
+    """Approximate speed compensation in peak-space before PCM resampling."""
+    if len(peaks) < 2 or abs(speed - 1.0) < 1e-4:
+        return generate_landmarks(peaks, fan_out=fan_out)
+    t_new = np.rint(peaks[:, 0].astype(np.float64) * speed).astype(np.int32)
+    f_new = np.rint(peaks[:, 1].astype(np.float64) / speed).astype(np.int32)
+    mask = (
+        (f_new >= FREQ_MIN_BIN)
+        & (f_new < FREQ_MAX_BIN)
+        & (t_new >= 0)
+        & (t_new <= 0xFFFF)
+    )
+    if np.count_nonzero(mask) < 2:
+        return []
+    scaled = np.column_stack((t_new[mask], f_new[mask]))
+    order = np.lexsort((scaled[:, 1], scaled[:, 0]))
+    return generate_landmarks(scaled[order], fan_out=fan_out)
+
+
+def preemphasize_pcm(pcm: np.ndarray, coeff: float = 0.85) -> np.ndarray:
+    """Apply first-order high-pass pre-emphasis to lift vocals/synths above heavy bass."""
+    if pcm.size < 2:
+        return pcm
+    out = np.empty_like(pcm, dtype=np.float32)
+    out[0] = pcm[0]
+    out[1:] = pcm[1:] - np.float32(coeff) * pcm[:-1]
+    return out
+
+
+def fingerprint_pcm_half_hop(
+    pcm: np.ndarray, *, peak_percentile: float = 60.0, fan_out: int = 7
+) -> list[tuple[int, int]]:
+    """Query-only half-hop + denser peak fallback for short/clipped/noisy snippets."""
+    half = HOP_LENGTH // 2
+    shifted = pcm[half:] if pcm.size > half + N_FFT else pcm
+    peaks = extract_peaks(shifted, peak_percentile=peak_percentile)
+    return generate_landmarks(peaks, fan_out=fan_out)
 
 
 def generate_landmarks_pitch_shifted(

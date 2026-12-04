@@ -11,8 +11,14 @@ import discord
 from discord.ext import commands
 
 from yeat_fp.api import IdentifyResponse, TimelineResponse, TimelineSegment
-from yeat_fp.bot import YeatIdentifyCog, build_identify_embed, build_timeline_embed
+from yeat_fp.bot import (
+    YeatIdentifyCog,
+    build_identify_embed,
+    build_sync_alert_embed,
+    build_timeline_embed,
+)
 from yeat_fp.db import MatchResult
+from yeat_fp.sync import SyncSummary
 
 
 def _sample_match(
@@ -137,6 +143,52 @@ class TestDiscordBot(unittest.TestCase):
 
         empty_embed = build_timeline_embed(TimelineResponse(duration_sec=30.0, segments=[], elapsed_ms=20.0))
         self.assertEqual(empty_embed.title, "No Songs Matched in Timeline")
+
+    def test_build_sync_alert_embed(self) -> None:
+        noop = SyncSummary(100, 5, 2, 100, 0, 0, 0, 0, 0)
+        self.assertIsNone(build_sync_alert_embed(noop))
+
+        alert = SyncSummary(
+            total_matching_length=100,
+            excluded_non_yeat=5,
+            skipped_no_link=2,
+            already_indexed=98,
+            newly_indexed=2,
+            failed=0,
+            skipped_previous_failures=0,
+            total_landmarks_added=45000,
+            pruned_stale=1,
+            newly_indexed_tracks=[
+                {
+                    "name": "Grail Track",
+                    "era": "Lyfë",
+                    "sheet_tab": "Unreleased",
+                    "available_length": "Full",
+                    "primary_url": "https://pillows.su/f/" + ("a" * 32),
+                },
+                {
+                    "name": "Fresh Leak",
+                    "era": "ADL",
+                    "sheet_tab": "Unreleased",
+                    "available_length": "OG File",
+                    "primary_url": "https://pillows.su/f/" + ("b" * 32),
+                },
+            ],
+            pruned_stale_tracks=[
+                {
+                    "name": "Grail Track",
+                    "era": "Lyfë",
+                    "sheet_tab": "Unreleased",
+                    "available_length": "Snippet",
+                }
+            ],
+        )
+        embed = build_sync_alert_embed(alert)
+        self.assertIsNotNone(embed)
+        assert embed is not None
+        field_names = [f.name for f in embed.fields]
+        self.assertTrue(any("Upgraded to Full / CDQ" in fn for fn in field_names))
+        self.assertTrue(any("Newly Indexed" in fn for fn in field_names))
 
 
 if __name__ == "__main__":

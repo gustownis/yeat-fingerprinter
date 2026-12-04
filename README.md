@@ -6,8 +6,9 @@ Shazam-style acoustic fingerprinting, CLI, HTTP API, Python library, and Discord
 
 - **Tracker filtering & snippet grouping**: fetches `Unreleased` (`gid=1241081326`: `Full`, `OG File`, `Edited`, `Partial`, `Snippet`, `Tagged`) and `Released` (`gid=1617341558`), excludes non-Yeat tracks (other artists' solo demos, reference tracks, and tracks only produced by Yeat), automatically promotes `Unreleased` `OG File`/master exports onto matching `Released` rows, formats untitled `???` rows with alt names (`??? (Eyes Closed)`), groups multiple links per row under one song, and prunes old snippets automatically during `sync` once a full leak replaces them on the sheet.
 - **Direct API downloads & preview rescue**: resolves `pillows.su/f/<id>` via `https://api.pillows.su/api/get/<id>` (~1.0–1.7 MB Opus stream), with automatic fallback to `https://api.pillows.su/api/download/<id>` and `imgur.gg` mirrors (or `--raw` to prefer `/api/download/<id>` first), plus `yt-dlp` for SoundCloud/YouTube `Released` entries and `upgrade-previews` for replacing 30-second SoundCloud Go+ previews via guarded YouTube Official Audio lookup.
-- **CSR v2 Memory-mapped NumPy index**: compact sidecar `.uniq_hashes.npy` / `.offsets.npy` / `.track_t.npy` index (`build-index` / `optimize`) delivers sub-50 ms vectorized lookups with hot-reload across concurrent API/bot queries.
-- **Robust matching**: single-pass landmarking with multi-window offset consensus, energy-gated `--timeline` multi-song scanning for IG Lives/compilations (up to 10 min), sped-up/slowed (`0.82x–1.24x`) fallback, and pitch-only (`±1..3` semitones) fallback.
+- **CSR v2 Memory-mapped NumPy index**: compact sidecar `.uniq_hashes.npy` / `.offsets.npy` / `.track_t.npy` index (`build-index` / `optimize`) with `uint32` key sorting & sparse smoothing delivers sub-40 ms vectorized warm lookups with hot-reload across concurrent API/bot queries.
+- **Robust matching**: single-pass landmarking with multi-window offset consensus, `Released` vs sibling `OG`/`Demo` tie-breaking, query-only half-hop + bass pre-emphasis recovery, peak-space speed-gated `--timeline` multi-song scanning with gap merging, sped-up/slowed (`0.82x–1.24x`) fallback, and pitch-only (`±1..3` semitones) fallback.
+- **Live capture ("Shazam mode")**: `yeat_fp listen` records 8s of desktop loopback or microphone audio via FFmpeg (`--list-devices`, `--mic`, `--loop`) and identifies what is playing live.
 - **Social link queries**: `identify` handles local audio/video files, `pillows.su`, `imgur.gg`, direct URLs, and social links (TikTok, X, YouTube, Instagram, SoundCloud) when `yt-dlp` is on `PATH`.
 - **Snapshot export/import**: share a compressed `.db.xz` snapshot (`export-db` / `import-db`) instead of re-downloading thousands of files.
 
@@ -37,10 +38,12 @@ python -m yeat_fp build-index
 python -m yeat_fp optimize
 python -m yeat_fp upgrade-previews --dry-run
 
-# 2. Identify a clip, URL, or full IG Live timeline
+# 2. Identify a clip, URL, full IG Live timeline, or live desktop audio
 python -m yeat_fp identify path\to\snippet.mp3
 python -m yeat_fp identify path\to\ig_live.mp4 --timeline
 python -m yeat_fp identify https://pillows.su/f/<file_id> --json
+python -m yeat_fp listen
+python -m yeat_fp listen --list-devices
 
 # 3. Stats & compressed snapshot sharing
 python -m yeat_fp stats
@@ -68,7 +71,7 @@ if (data.matched) {
 
 ## Discord Bot Setup & Python Integration
 
-1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN`.
+1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN` (and optional `DISCORD_NOTIFY_CHANNEL_ID` for leak / CDQ upgrade alerts).
 2. Run `python -m yeat_fp bot --auto-sync-hours 12` (exposes `/identify`, `/timeline`, `Identify Song` context menu, `/stats`, and `/sync`).
 
 Drop-in Cog for an existing `discord.py` bot:

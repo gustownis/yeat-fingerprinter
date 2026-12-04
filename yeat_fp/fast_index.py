@@ -140,14 +140,23 @@ class FastMmapIndex:
     def _gather_hits(
         self, query_pairs: list[tuple[int, int]]
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Binary-search unique hashes and return matched (track_ids, shifted_delta_t)."""
-        if not query_pairs or len(self.uniq_hashes) == 0:
+        """Binary-search unique hashes and return (track_ids, shifted_delta_t)."""
+        out_tt, delta_shifted = self._gather_valid_deltas(query_pairs)
+        if out_tt.size == 0:
             empty = np.empty((0,), dtype=np.int64)
             return empty, empty
+        return (out_tt.astype(np.int64) >> 16), delta_shifted.astype(np.int64)
+
+    def _gather_valid_deltas(
+        self, query_pairs: list[tuple[int, int]]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Binary-search unique hashes and return (packed_track_t_uint32, delta_shifted_int32)."""
+        if not query_pairs or len(self.uniq_hashes) == 0:
+            return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
 
         q_arr = np.asarray(query_pairs, dtype=np.int64)
         q_h = q_arr[:, 0].astype(np.uint32)
-        q_t = q_arr[:, 1]
+        q_t = q_arr[:, 1].astype(np.int32)
 
         idx = np.searchsorted(self.uniq_hashes, q_h, side="left")
         valid = idx < len(self.uniq_hashes)
@@ -155,8 +164,7 @@ class FastMmapIndex:
             valid[valid] &= self.uniq_hashes[idx[valid]] == q_h[valid]
         idx = idx[valid]
         if idx.size == 0:
-            empty = np.empty((0,), dtype=np.int64)
-            return empty, empty
+            return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
         qt_v = q_t[valid]
 
         l_bounds = self.offsets[idx].astype(np.int64)
@@ -164,8 +172,7 @@ class FastMmapIndex:
         counts = r_bounds - l_bounds
         total_hits = int(counts.sum())
         if total_hits == 0:
-            empty = np.empty((0,), dtype=np.int64)
-            return empty, empty
+            return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
 
         out_tt = np.empty(total_hits, dtype=np.uint32)
         pos = 0
@@ -175,15 +182,13 @@ class FastMmapIndex:
             pos += n
 
         matched_qt = np.repeat(qt_v, counts)
-        out_i64 = out_tt.astype(np.int64)
-        track_ids = out_i64 >> 16
-        db_t = out_i64 & 0xFFFF
+        db_t = (out_tt & np.uint32(0xFFFF)).astype(np.int32)
         delta_shifted = db_t - matched_qt + 65536
         ok = (delta_shifted >= 0) & (delta_shifted < 131072)
         if not np.all(ok):
-            track_ids = track_ids[ok]
+            out_tt = out_tt[ok]
             delta_shifted = delta_shifted[ok]
-        return track_ids, delta_shifted
+        return out_tt, delta_shifted
 
     def query_top_tracks(
         self, query_pairs: list[tuple[int, int]], raw_limit: int = 25
@@ -192,23 +197,50 @@ class FastMmapIndex:
 
         Returns sorted list of (best_smoothed, best_exact, total_hits, best_dt, track_id).
         """
-        track_ids, delta_shifted = self._gather_hits(query_pairs)
-        if track_ids.size == 0:
+        out_tt, delta_shifted = self._gather_valid_deltas(query_pairs)
+        if out_tt.size == 0:
             return []
 
-        keys = (track_ids << 18) | delta_shifted
-        uk, uc = np.unique(keys, return_counts=True)
+        tids_u32 = out_tt >> np.uint32(16)
+        if int(tids_u32.max()) < 32768:
+            shift = 17
+            mask = 0x1FFFF
+            keys = (tids_u32 << np.uint32(shift)) | delta_shifted.astype(np.uint32)
+            one = np.uint32(1)
+            mask_val = np.uint32(mask)
+            max_delta = np.uint32(131071)
+        else:
+            shift = 18
+            mask = 0x3FFFF
+            keys = (tids_u32.astype(np.int64) << shift) | delta_shifted.astype(np.int64)
+            one = np.int64(1)
+            mask_val = np.int64(mask)
+            max_delta = np.int64(131071)
 
-        # ±1 frame smoothing directly on sorted (track_id << 18) | delta_shifted keys.
+        keys.sort()
+        diff = np.empty(keys.size, dtype=np.bool_)
+        diff[0] = True
+        if keys.size > 1:
+            diff[1:] = keys[1:] != keys[:-1]
+        starts = np.flatnonzero(diff)
+        uk = keys[starts]
+        uc = np.empty(starts.size, dtype=np.int32)
+        if starts.size > 1:
+            uc[:-1] = starts[1:] - starts[:-1]
+        uc[-1] = keys.size - starts[-1]
+
+        # Sparse ±1 frame smoothing directly on sorted (track_id << shift) | delta_shifted keys.
         # Since delta_shifted < 131072, uk[i] + 1 never crosses into the next track_id.
         sm = uc.copy()
         if uk.size > 1:
-            adj = (uk[1:] == uk[:-1] + 1) & ((uk[:-1] & 0x3FFFF) < 131071)
-            if np.any(adj):
-                sm[1:] += np.where(adj, uc[:-1], 0)
-                sm[:-1] += np.where(adj, uc[1:], 0)
+            adj_idx = np.flatnonzero(
+                (uk[1:] == uk[:-1] + one) & ((uk[:-1] & mask_val) < max_delta)
+            )
+            if adj_idx.size:
+                sm[adj_idx + 1] += uc[adj_idx]
+                sm[adj_idx] += uc[adj_idx + 1]
 
-        u_tids = uk >> 18
+        u_tids = uk >> shift
         t_change = np.empty(uk.size, dtype=np.bool_)
         t_change[0] = True
         if uk.size > 1:
@@ -241,7 +273,7 @@ class FastMmapIndex:
                     int(sub_sm[best_local]),
                     int(sub_uc[best_local]),
                     int(grp_totals[gi]),
-                    int((uk[s0 + best_local] & 0x3FFFF) - 65536),
+                    int((int(uk[s0 + best_local]) & mask) - 65536),
                     int(grp_tids[gi]),
                 )
             )

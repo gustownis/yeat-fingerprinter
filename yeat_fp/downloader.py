@@ -408,6 +408,20 @@ def _norm_yt_text(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
 
 
+def split_artist_and_title(track_name: str) -> tuple[str, str]:
+    """Split 'Artist - Title [tags]' into (lead_artist, clean_title)."""
+    first_line = (track_name or "").splitlines()[0].strip()
+    cleaned_line = re.sub(r"^[^a-zA-Z0-9]+", "", first_line).strip()
+    if " - " in cleaned_line:
+        artist_part, title_part = cleaned_line.split(" - ", 1)
+        lead_artist = " ".join(_YT_BRACKET_RE.sub(" ", artist_part).split())
+        raw_title = " ".join(_YT_BRACKET_RE.sub(" ", title_part).split())
+        raw_title = re.sub(r"^[^a-zA-Z0-9]+", "", raw_title).strip()
+        if raw_title:
+            return lead_artist, raw_title
+    return "", clean_song_title_for_search(track_name)
+
+
 def clean_song_title_for_search(track_name: str) -> str:
     """Extract clean song title from a tracker Name cell for YouTube lookup."""
     first_line = (track_name or "").splitlines()[0].strip()
@@ -451,14 +465,16 @@ def select_best_youtube_candidate(
     expected_duration_sec: float | None,
 ) -> dict[str, Any] | None:
     """Pick the cleanest Official Audio / Topic YouTube candidate matching title & duration."""
-    clean_title = clean_song_title_for_search(track_name)
+    lead_artist, clean_title = split_artist_and_title(track_name)
     norm_song = _norm_yt_text(clean_title)
     if not norm_song:
         return None
     song_tokens = norm_song.split()
     song_token_set = set(song_tokens)
     all_name_tokens = set(_norm_yt_text(track_name).split())
+    lead_artist_tokens = {t for t in _norm_yt_text(lead_artist).split() if len(t) >= 3}
     raw_low = (track_name or "").lower()
+    raw_speed_ok = ("speed" in raw_low) or ("sped" in raw_low)
 
     best_cand: dict[str, Any] | None = None
     best_score = float("-inf")
@@ -472,9 +488,12 @@ def select_best_youtube_candidate(
         # Reject altered uploads unless the tracker song title itself asks for them
         blocked = False
         for pat in _YT_FORBIDDEN_WORDS:
-            if re.search(pat, title_low) and not re.search(pat, raw_low):
-                blocked = True
-                break
+            if re.search(pat, title_low):
+                if pat in (r"\bsped\s*up\b", r"\bspeed\s*up\b") and raw_speed_ok:
+                    continue
+                if not re.search(pat, raw_low):
+                    blocked = True
+                    break
         if blocked:
             continue
 
@@ -493,13 +512,20 @@ def select_best_youtube_candidate(
 
         channel = str(cand.get("channel") or cand.get("uploader") or "").lower()
         artist = str(cand.get("artist") or "").lower()
+        channel_tokens = set(_norm_yt_text(channel).split())
+        artist_tokens = set(_norm_yt_text(artist).split())
         norm_cand = _norm_yt_text(title)
         cand_no_brackets = _norm_yt_text(_YT_BRACKET_RE.sub(" ", title))
         cand_tokens = set(norm_cand.split())
 
-        # Require Yeat context unless uploader/artist is explicitly Yeat
-        has_yeat = "yeat" in cand_tokens or "yeat" in channel or "yeat" in artist
-        if not has_yeat:
+        # Require Yeat context or matching lead collaborator
+        has_artist = (
+            "yeat" in cand_tokens
+            or "yeat" in channel
+            or "yeat" in artist
+            or bool(lead_artist_tokens & (cand_tokens | channel_tokens | artist_tokens))
+        )
+        if not has_artist:
             continue
 
         # Require all song tokens to match (or contiguous substring)
@@ -516,7 +542,10 @@ def select_best_youtube_candidate(
         # Reject candidates whose unbracketed core title introduces unrequested words
         # (e.g. "King Tonka" must NOT match "Tonka", "Tonka 2" must NOT match "Tonka")
         core_cand_tokens = (
-            set(cand_no_brackets.split()) - _NOISE_YT_TOKENS - (all_name_tokens - song_token_set)
+            set(cand_no_brackets.split())
+            - _NOISE_YT_TOKENS
+            - (all_name_tokens - song_token_set)
+            - lead_artist_tokens
         )
         if core_cand_tokens:
             precision = len(song_token_set & core_cand_tokens) / float(len(core_cand_tokens))
@@ -525,9 +554,9 @@ def select_best_youtube_candidate(
                 continue
 
         score = 0.0
-        if "topic" in channel and "yeat" in channel:
+        if "topic" in channel and ("yeat" in channel or bool(lead_artist_tokens & channel_tokens)):
             score += 45.0
-        elif "yeat" in channel:
+        elif "yeat" in channel or bool(lead_artist_tokens & channel_tokens):
             score += 25.0
         if "official audio" in title_low:
             score += 22.0
@@ -545,23 +574,7 @@ def select_best_youtube_candidate(
     return best_cand
 
 
-def download_youtube_official_fallback(
-    track_name: str,
-    era: str = "",
-    expected_duration_sec: float | None = None,
-    keep_audio_dir: Path | None = None,
-    *,
-    dry_run: bool = False,
-) -> tuple[DownloadResult | None, dict[str, Any] | None]:
-    """Search YouTube via yt-dlp for clean Official Audio matching track_name and duration."""
-    ytdlp = shutil.which("yt-dlp")
-    if not ytdlp:
-        raise DownloadError("Install yt-dlp on PATH to search YouTube fallbacks.")
-
-    clean_title = clean_song_title_for_search(track_name)
-    if not clean_title:
-        return None, None
-    query = f"ytsearch5:Yeat {clean_title} Official Audio"
+def _search_youtube_json(ytdlp: str, query: str) -> tuple[list[dict[str, Any]], str]:
     search_cmd = [
         ytdlp,
         "--dump-json",
@@ -583,13 +596,55 @@ def download_youtube_official_fallback(
             candidates.append(json.loads(line))
         except json.JSONDecodeError:
             continue
+    return candidates, proc.stderr or ""
 
-    if not candidates and "bot" in (proc.stderr or "").lower():
+
+def download_youtube_official_fallback(
+    track_name: str,
+    era: str = "",
+    expected_duration_sec: float | None = None,
+    keep_audio_dir: Path | None = None,
+    *,
+    dry_run: bool = False,
+) -> tuple[DownloadResult | None, dict[str, Any] | None]:
+    """Search YouTube via yt-dlp for clean Official Audio / Topic matching track_name."""
+    ytdlp = shutil.which("yt-dlp")
+    if not ytdlp:
+        raise DownloadError("Install yt-dlp on PATH to search YouTube fallbacks.")
+
+    lead_artist, clean_title = split_artist_and_title(track_name)
+    if not clean_title:
+        return None, None
+
+    first_line = (track_name or "").splitlines()[0].strip()
+    raw_low = first_line.lower()
+    queries: list[str] = []
+    if lead_artist:
+        if any(k in raw_low for k in ("slowed", "reverb", "speed", "sped")):
+            cleaned_full = re.sub(r"[\[\]\(\)]", " ", first_line)
+            queries.append(f"ytsearch5:{' '.join(cleaned_full.split())}")
+        queries.append(f"ytsearch5:{lead_artist} {clean_title} Official Audio")
+        queries.append(f"ytsearch5:{lead_artist} {clean_title} Topic")
+    else:
+        queries.append(f"ytsearch5:Yeat {clean_title} Official Audio")
+        queries.append(f"ytsearch5:Yeat {clean_title} Topic")
+
+    chosen: dict[str, Any] | None = None
+    last_stderr = ""
+    had_any_candidates = False
+    for q in dict.fromkeys(queries):
+        candidates, stderr = _search_youtube_json(ytdlp, q)
+        if candidates:
+            had_any_candidates = True
+        last_stderr = stderr
+        chosen = select_best_youtube_candidate(
+            candidates, track_name=track_name, expected_duration_sec=expected_duration_sec
+        )
+        if chosen is not None:
+            break
+
+    if not had_any_candidates and "bot" in last_stderr.lower():
         raise DownloadError("YouTube bot/captcha verification required")
-
-    chosen = select_best_youtube_candidate(
-        candidates, track_name=track_name, expected_duration_sec=expected_duration_sec
-    )
     if chosen is None:
         return None, None
 
