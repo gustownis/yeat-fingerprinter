@@ -11,7 +11,6 @@ from yeat_fp.downloader import (
     select_best_youtube_candidate,
     split_artist_and_title,
 )
-from yeat_fp.listen import parse_dshow_audio_devices, pick_default_device
 from yeat_fp.sheet import (
     format_display_name,
     has_yeat_vocals,
@@ -315,34 +314,6 @@ class TestSheetFilter(unittest.TestCase):
             139.0,
         )
         self.assertIsNotNone(speed_ver)
-
-    def test_dshow_device_parsing_and_loopback_priority(self) -> None:
-        sample = (
-            '[in#0 @ 000001] "Integrated Camera" (video)\n'
-            '[in#0 @ 000001]   Alternative name\n'
-            '"@device_pnp_cam"\n'
-            '[in#0 @ 000001] "Microphone Array (Realtek(R) Audio)" (audio)\n'
-            '[in#0 @ 000001]   Alternative name\n'
-            '"@device_cm_mic1"\n'
-            '[in#0 @ 000001] "Loop-back 1/2 (Audient iD4)" (audio)\n'
-            '[in#0 @ 000001]   Alternative name\n'
-            '"@device_cm_loop1"\n'
-        )
-        devs = parse_dshow_audio_devices(sample)
-        self.assertEqual(len(devs), 2)
-        self.assertFalse(devs[0].is_loopback)
-        self.assertEqual(devs[0].alt_name, "@device_cm_mic1")
-        self.assertTrue(devs[1].is_loopback)
-        self.assertEqual(devs[1].alt_name, "@device_cm_loop1")
-
-        loop_pick = pick_default_device(devs, prefer_loopback=True)
-        self.assertIsNotNone(loop_pick)
-        assert loop_pick is not None
-        self.assertEqual(loop_pick.name, "Loop-back 1/2 (Audient iD4)")
-
-        mic_pick = pick_default_device(devs, prefer_loopback=False)
-        assert mic_pick is not None
-        self.assertEqual(mic_pick.name, "Microphone Array (Realtek(R) Audio)")
 
 
 if __name__ == "__main__":

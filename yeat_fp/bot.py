@@ -196,8 +196,8 @@ def build_timeline_embed(response: TimelineResponse) -> discord.Embed:
     return embed
 
 
-def build_sync_alert_embed(summary: SyncSummary) -> discord.Embed | None:
-    """Build an announcement embed for newly indexed leaks or snippet->CDQ upgrades."""
+def build_sync_log_embed(summary: SyncSummary) -> discord.Embed | None:
+    """Build a DB changelog embed for log channels when tracks are added or pruned."""
     if summary.newly_indexed == 0 and summary.pruned_stale == 0:
         return None
 
@@ -206,9 +206,9 @@ def build_sync_alert_embed(summary: SyncSummary) -> discord.Embed | None:
         for t in summary.pruned_stale_tracks
         if (t.get("available_length") or "") in {"Snippet", "Partial", "Tagged"}
     }
-    upgraded_cdq: list[dict[str, object]] = []
-    brand_new: list[dict[str, object]] = []
-    seen_new_titles: set[str] = set()
+    replaced_full: list[dict[str, object]] = []
+    added_db: list[dict[str, object]] = []
+    replaced_norms: set[str] = set()
 
     for t in summary.newly_indexed_tracks:
         norm = _norm_clean_title(str(t.get("name") or ""))
@@ -217,13 +217,18 @@ def build_sync_alert_embed(summary: SyncSummary) -> discord.Embed | None:
             and norm in pruned_snippet_titles
             and (t.get("available_length") or "") in {"Full", "OG File", "Released"}
         ):
-            upgraded_cdq.append(t)
+            replaced_full.append(t)
+            replaced_norms.add(norm)
         else:
-            brand_new.append(t)
-        if norm:
-            seen_new_titles.add(norm)
+            added_db.append(t)
 
-    def _fmt_lines(items: list[dict[str, object]], cap: int = 12) -> str:
+    removed_other = [
+        t
+        for t in summary.pruned_stale_tracks
+        if _norm_clean_title(str(t.get("name") or "")) not in replaced_norms
+    ]
+
+    def _fmt_lines(items: list[dict[str, object]], cap: int = 15) -> str:
         lines: list[str] = []
         for item in items[:cap]:
             name = _truncate(str(item.get("name") or "Unknown"), 60)
@@ -238,27 +243,39 @@ def build_sync_alert_embed(summary: SyncSummary) -> discord.Embed | None:
         return _truncate("\n".join(lines), 1000)
 
     embed = discord.Embed(
-        title="Yeat Tracker Sync Update",
-        color=discord.Color.gold() if upgraded_cdq else discord.Color.green(),
+        title="Fingerprint DB Sync Log",
+        color=discord.Color.blurple(),
     )
-    if upgraded_cdq:
+    if replaced_full:
         embed.add_field(
-            name=f"Upgraded to Full / CDQ ({len(upgraded_cdq)})",
-            value=_fmt_lines(upgraded_cdq),
+            name=f"Replaced Snippets -> Full ({len(replaced_full)})",
+            value=_fmt_lines(replaced_full),
             inline=False,
         )
-    if brand_new:
+    if added_db:
         embed.add_field(
-            name=f"Newly Indexed ({len(brand_new)})",
-            value=_fmt_lines(brand_new),
+            name=f"Added to DB ({len(added_db)})",
+            value=_fmt_lines(added_db),
             inline=False,
         )
-    if not upgraded_cdq and not brand_new and summary.newly_indexed > 0:
-        embed.description = f"Indexed **{summary.newly_indexed}** new clip(s)."
+    if removed_other:
+        embed.add_field(
+            name=f"Removed / Pruned ({len(removed_other)})",
+            value=_fmt_lines(removed_other, cap=10),
+            inline=False,
+        )
+    if not replaced_full and not added_db and not removed_other:
+        embed.description = (
+            f"Indexed **{summary.newly_indexed}** clip(s), "
+            f"pruned **{summary.pruned_stale}** stale clip(s)."
+        )
 
-    footer_parts = [f"+{summary.newly_indexed} indexed", f"+{summary.total_landmarks_added:,} landmarks"]
-    if summary.pruned_stale > 0:
-        footer_parts.append(f"-{summary.pruned_stale} old snippets pruned")
+    footer_parts = [
+        f"+{summary.newly_indexed} indexed",
+        f"-{summary.pruned_stale} pruned",
+        f"+{summary.total_landmarks_added:,} landmarks",
+        f"{summary.failed} failed",
+    ]
     embed.set_footer(text=" · ".join(footer_parts))
     return embed
 
@@ -271,13 +288,13 @@ class YeatIdentifyCog(commands.Cog):
         bot: commands.Bot,
         db_path: Path | str | None = None,
         auto_sync_hours: float | None = None,
-        notify_channel_id: int | None = None,
+        log_channel_id: int | None = None,
     ) -> None:
         self.bot = bot
         self.db_path = get_db_path(db_path)
         self.fp = YeatFingerprinter(self.db_path)
         self.auto_sync_hours = auto_sync_hours
-        self.notify_channel_id = notify_channel_id
+        self.log_channel_id = log_channel_id
         self._ctx_menu = app_commands.ContextMenu(
             name="Identify Song", callback=self._identify_message_ctx
         )
@@ -300,18 +317,26 @@ class YeatIdentifyCog(commands.Cog):
             self._auto_sync_loop.cancel()
         self.fp.close()
 
+    async def _post_sync_log(self, summary: SyncSummary) -> None:
+        if self.log_channel_id is None:
+            return
+        embed = build_sync_log_embed(summary)
+        if embed is None:
+            return
+        try:
+            channel = self.bot.get_channel(self.log_channel_id)
+            if channel is None:
+                channel = await self.bot.fetch_channel(self.log_channel_id)
+            if hasattr(channel, "send"):
+                await channel.send(embed=embed)
+        except Exception:
+            pass
+
     async def _run_background_sync(self) -> None:
         await self.bot.wait_until_ready()
         try:
             summary = await sync_sheet(db_path=self.db_path, tab="all", show_progress=False)
-            if self.notify_channel_id is not None:
-                embed = build_sync_alert_embed(summary)
-                if embed is not None:
-                    channel = self.bot.get_channel(self.notify_channel_id)
-                    if channel is None:
-                        channel = await self.bot.fetch_channel(self.notify_channel_id)
-                    if hasattr(channel, "send"):
-                        await channel.send(embed=embed)
+            await self._post_sync_log(summary)
         except Exception:
             pass
 
@@ -416,7 +441,8 @@ class YeatIdentifyCog(commands.Cog):
     async def sync_cmd(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True, ephemeral=True)
         try:
-            summary = await sync_sheet(db_path=self.db_path, show_progress=False)
+            summary = await sync_sheet(db_path=self.db_path, tab="all", show_progress=False)
+            await self._post_sync_log(summary)
             pruned_txt = (
                 f", **{summary.pruned_stale}** old clips pruned"
                 if summary.pruned_stale > 0
@@ -550,14 +576,14 @@ class YeatBot(commands.Bot):
         db_path: Path | str | None = None,
         guild_id: int | None = None,
         auto_sync_hours: float | None = None,
-        notify_channel_id: int | None = None,
+        log_channel_id: int | None = None,
     ) -> None:
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
         self.db_path = get_db_path(db_path)
         self.guild_id = guild_id
         self.auto_sync_hours = auto_sync_hours
-        self.notify_channel_id = notify_channel_id
+        self.log_channel_id = log_channel_id
 
     async def setup_hook(self) -> None:
         await self.add_cog(
@@ -565,7 +591,7 @@ class YeatBot(commands.Bot):
                 self,
                 db_path=self.db_path,
                 auto_sync_hours=self.auto_sync_hours,
-                notify_channel_id=self.notify_channel_id,
+                log_channel_id=self.log_channel_id,
             )
         )
         if self.guild_id is not None:
@@ -580,7 +606,7 @@ def run_bot(
     db_path: Path | str | None = None,
     guild_id: int | None = None,
     auto_sync_hours: float | None = None,
-    notify_channel_id: int | None = None,
+    log_channel_id: int | None = None,
 ) -> None:
     """Load token from environment/.env and launch the Discord bot."""
     load_env()
@@ -593,16 +619,16 @@ def run_bot(
     resolved_guild = (
         guild_id if guild_id is not None else (int(env_guild) if env_guild else None)
     )
-    env_notify = os.environ.get("DISCORD_NOTIFY_CHANNEL_ID", "").strip()
-    resolved_notify = (
-        notify_channel_id
-        if notify_channel_id is not None
-        else (int(env_notify) if env_notify else None)
+    env_log = os.environ.get("DISCORD_LOG_CHANNEL_ID", "").strip()
+    resolved_log = (
+        log_channel_id
+        if log_channel_id is not None
+        else (int(env_log) if env_log else None)
     )
     bot = YeatBot(
         db_path=db_path,
         guild_id=resolved_guild,
         auto_sync_hours=auto_sync_hours,
-        notify_channel_id=resolved_notify,
+        log_channel_id=resolved_log,
     )
     bot.run(token)

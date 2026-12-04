@@ -14,7 +14,7 @@ from yeat_fp.api import IdentifyResponse, TimelineResponse, TimelineSegment
 from yeat_fp.bot import (
     YeatIdentifyCog,
     build_identify_embed,
-    build_sync_alert_embed,
+    build_sync_log_embed,
     build_timeline_embed,
 )
 from yeat_fp.db import MatchResult
@@ -144,11 +144,11 @@ class TestDiscordBot(unittest.TestCase):
         empty_embed = build_timeline_embed(TimelineResponse(duration_sec=30.0, segments=[], elapsed_ms=20.0))
         self.assertEqual(empty_embed.title, "No Songs Matched in Timeline")
 
-    def test_build_sync_alert_embed(self) -> None:
+    def test_build_sync_log_embed(self) -> None:
         noop = SyncSummary(100, 5, 2, 100, 0, 0, 0, 0, 0)
-        self.assertIsNone(build_sync_alert_embed(noop))
+        self.assertIsNone(build_sync_log_embed(noop))
 
-        alert = SyncSummary(
+        sync_res = SyncSummary(
             total_matching_length=100,
             excluded_non_yeat=5,
             skipped_no_link=2,
@@ -167,7 +167,7 @@ class TestDiscordBot(unittest.TestCase):
                     "primary_url": "https://pillows.su/f/" + ("a" * 32),
                 },
                 {
-                    "name": "Fresh Leak",
+                    "name": "Fresh Track",
                     "era": "ADL",
                     "sheet_tab": "Unreleased",
                     "available_length": "OG File",
@@ -183,12 +183,13 @@ class TestDiscordBot(unittest.TestCase):
                 }
             ],
         )
-        embed = build_sync_alert_embed(alert)
+        embed = build_sync_log_embed(sync_res)
         self.assertIsNotNone(embed)
         assert embed is not None
+        self.assertEqual(embed.title, "Fingerprint DB Sync Log")
         field_names = [f.name for f in embed.fields]
-        self.assertTrue(any("Upgraded to Full / CDQ" in fn for fn in field_names))
-        self.assertTrue(any("Newly Indexed" in fn for fn in field_names))
+        self.assertTrue(any("Replaced Snippets -> Full" in fn for fn in field_names))
+        self.assertTrue(any("Added to DB" in fn for fn in field_names))
 
 
 if __name__ == "__main__":
