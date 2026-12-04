@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from .fingerprint import (
     generate_landmarks_pitch_shifted,
     generate_landmarks_speed_scaled,
     pick_highest_energy_window,
+    pick_top_energy_windows,
     preemphasize_pcm,
     resample_for_speed,
 )
@@ -209,28 +211,66 @@ class YeatFingerprinter:
                     break
                 w_start += 15.0
 
-            window_hits: list[tuple[float, float, MatchResult]] = []
-            for ws, we in windows:
-                f0 = int(round(ws * frames_per_sec))
-                f1 = int(round(we * frames_per_sec))
-                win_lms = _slice_landmarks(all_landmarks, f0, f1)
-                if not win_lms:
-                    continue
-                cands = self.db.identify(win_lms, top_k=top_k)
-                m = bool(cands and cands[0].is_confident)
-                _consider(m, cands, len(win_lms), ws)
-                if cands:
-                    window_hits.append((ws, we, cands[0]))
-                if best_matched and best_candidates:
-                    top1 = best_candidates[0]
-                    top2_hits = best_candidates[1].aligned_hits if len(best_candidates) > 1 else 0
-                    if top1.accuracy_pct >= 75.0 or (
-                        top1.aligned_hits >= 35
-                        and top1.aligned_hits / max(1, top2_hits) >= 4.5
-                    ):
-                        break
+            def _strong_enough() -> bool:
+                if not (best_matched and best_candidates):
+                    return False
+                top1 = best_candidates[0]
+                top2_hits = best_candidates[1].aligned_hits if len(best_candidates) > 1 else 0
+                return top1.accuracy_pct >= 75.0 or (
+                    top1.aligned_hits >= 35
+                    and top1.aligned_hits / max(1, top2_hits) >= 4.5
+                )
 
-            # 2. Multi-window offset consensus fusion when multiple slices agree.
+            window_hits: list[tuple[float, float, MatchResult]] = []
+            # Check initial [0..16s] window first for immediate exit on normal clips.
+            ws0, we0 = windows[0]
+            lms0 = _slice_landmarks(
+                all_landmarks,
+                int(round(ws0 * frames_per_sec)),
+                int(round(we0 * frames_per_sec)),
+            )
+            if lms0:
+                cands0 = self.db.identify(lms0, top_k=top_k)
+                m0 = bool(cands0 and cands0[0].is_confident)
+                _consider(m0, cands0, len(lms0), ws0)
+                if cands0:
+                    window_hits.append((ws0, we0, cands0[0]))
+
+            if not _strong_enough() and len(windows) > 1:
+                rest_slices = [
+                    (
+                        ws,
+                        we,
+                        _slice_landmarks(
+                            all_landmarks,
+                            int(round(ws * frames_per_sec)),
+                            int(round(we * frames_per_sec)),
+                        ),
+                    )
+                    for ws, we in windows[1:]
+                ]
+                non_empty = [item for item in rest_slices if item[2]]
+                if len(non_empty) >= 2 and self.db._get_fast_index() is not None:
+                    with ThreadPoolExecutor(max_workers=min(4, len(non_empty))) as ex:
+                        batch_cands = list(
+                            ex.map(lambda it: self.db.identify(it[2], top_k=top_k), non_empty)
+                        )
+                    for (ws, we, win_lms), cands in zip(non_empty, batch_cands):
+                        m = bool(cands and cands[0].is_confident)
+                        _consider(m, cands, len(win_lms), ws)
+                        if cands:
+                            window_hits.append((ws, we, cands[0]))
+                else:
+                    for ws, we, win_lms in non_empty:
+                        cands = self.db.identify(win_lms, top_k=top_k)
+                        m = bool(cands and cands[0].is_confident)
+                        _consider(m, cands, len(win_lms), ws)
+                        if cands:
+                            window_hits.append((ws, we, cands[0]))
+                        if _strong_enough():
+                            break
+
+            # 2. Multi-window offset consensus fusion using signed unclamped offsets.
             if (
                 len(window_hits) >= 2
                 and best_candidates
@@ -238,12 +278,12 @@ class YeatFingerprinter:
             ):
                 anchor_cand = best_candidates[0]
                 anchor_key = anchor_cand.group_key or anchor_cand.source_key
-                anchor_global_off = anchor_cand.match_time_sec - best_offset_sec
+                anchor_global_off = anchor_cand.raw_offset_sec - best_offset_sec
                 agreeing = [
                     (ws, we)
                     for ws, we, cand in window_hits
                     if (cand.group_key or cand.source_key) == anchor_key
-                    and abs((cand.match_time_sec - ws) - anchor_global_off) <= 0.6
+                    and abs((cand.raw_offset_sec - ws) - anchor_global_off) <= 0.6
                 ]
                 if len(agreeing) >= 2:
                     span_start = min(ws for ws, _ in agreeing)
@@ -257,57 +297,66 @@ class YeatFingerprinter:
                         _consider(span_matched, span_cands, len(span_lms), span_start)
 
         # 3. Query-only half-hop + dense peak / pre-emphasis recovery on hard snippets.
-        win_pcm = None
-        win_offset = 0.0
+        fallback_windows: list[tuple[Any, float]] = []
         if not best_matched and duration_sec >= 2.0:
-            win_pcm, win_offset = pick_highest_energy_window(pcm, 14.0)
-            hh_lms = fingerprint_pcm_half_hop(win_pcm)
-            if hh_lms:
-                hh_cands = self.db.identify(hh_lms, top_k=top_k)
-                hh_matched = bool(hh_cands and hh_cands[0].is_confident)
-                _consider(hh_matched, hh_cands, len(hh_lms), win_offset)
-            if not best_matched:
+            max_fb_win = 2 if duration_sec >= 28.0 else 1
+            fallback_windows = pick_top_energy_windows(pcm, 14.0, max_windows=max_fb_win)
+            for win_pcm, win_offset in fallback_windows:
+                hh_lms = fingerprint_pcm_half_hop(win_pcm)
+                if hh_lms:
+                    hh_cands = self.db.identify(hh_lms, top_k=top_k)
+                    hh_matched = bool(hh_cands and hh_cands[0].is_confident)
+                    _consider(hh_matched, hh_cands, len(hh_lms), win_offset)
+                if best_matched:
+                    break
                 pe_peaks = extract_peaks(preemphasize_pcm(win_pcm), peak_percentile=60.0)
                 pe_lms = generate_landmarks(pe_peaks, fan_out=7)
                 if pe_lms:
                     pe_cands = self.db.identify(pe_lms, top_k=top_k)
                     pe_matched = bool(pe_cands and pe_cands[0].is_confident)
                     _consider(pe_matched, pe_cands, len(pe_lms), win_offset)
+                if best_matched:
+                    break
 
-        # 4. Sped-up / slowed fallback search over the highest-energy window.
+        # 4. Sped-up / slowed fallback search over up to 2 non-overlapping candidate windows.
+        speed_windows: list[tuple[Any, float]] = []
         if not best_matched and (speed_search or pitch_search) and duration_sec >= 3.0:
-            if win_pcm is None:
-                win_pcm, win_offset = pick_highest_energy_window(pcm, 12.0)
-            elif len(win_pcm) > int(12.0 * SAMPLE_RATE):
-                win_pcm, win_offset = pick_highest_energy_window(pcm, 12.0)
+            max_sp_win = 2 if duration_sec >= 28.0 else 1
+            speed_windows = pick_top_energy_windows(pcm, 12.0, max_windows=max_sp_win)
 
-        if not best_matched and speed_search and win_pcm is not None:
-            for speed in SPEED_SEARCH_GRID:
-                adj = resample_for_speed(win_pcm, speed)
-                m, cands, lms = self._query_slice(adj, top_k)
-                if m and cands:
-                    _consider(m, cands, lms, win_offset, speed=speed)
-                    if cands[0].accuracy_pct < 65.0:
-                        for delta in (-0.02, 0.02):
-                            fine_speed = round(speed + delta, 2)
-                            adj_f = resample_for_speed(win_pcm, fine_speed)
-                            mf, cands_f, lms_f = self._query_slice(adj_f, top_k)
-                            if mf and cands_f:
-                                _consider(
-                                    mf, cands_f, lms_f, win_offset, speed=fine_speed
-                                )
+        if not best_matched and speed_search and speed_windows:
+            for win_pcm, win_offset in speed_windows:
+                for speed in SPEED_SEARCH_GRID:
+                    adj = resample_for_speed(win_pcm, speed)
+                    m, cands, lms = self._query_slice(adj, top_k)
+                    if m and cands:
+                        _consider(m, cands, lms, win_offset, speed=speed)
+                        if cands[0].accuracy_pct < 65.0:
+                            for delta in (-0.02, 0.02):
+                                fine_speed = round(speed + delta, 2)
+                                adj_f = resample_for_speed(win_pcm, fine_speed)
+                                mf, cands_f, lms_f = self._query_slice(adj_f, top_k)
+                                if mf and cands_f:
+                                    _consider(
+                                        mf, cands_f, lms_f, win_offset, speed=fine_speed
+                                    )
+                        break
+                if best_matched:
                     break
 
         # 5. Pitch-only shift fallback (copyright-evasion uploads without tempo change).
-        if not best_matched and pitch_search and win_pcm is not None:
-            win_peaks = extract_peaks(win_pcm)
-            for st in PITCH_SEARCH_SEMITONES:
-                lm = generate_landmarks_pitch_shifted(win_peaks, st)
-                if not lm:
-                    continue
-                cands = self.db.identify(lm, top_k=top_k)
-                if cands and cands[0].is_confident:
-                    _consider(True, cands, len(lm), win_offset, pitch=st)
+        if not best_matched and pitch_search and speed_windows:
+            for win_pcm, win_offset in speed_windows:
+                win_peaks = extract_peaks(win_pcm)
+                for st in PITCH_SEARCH_SEMITONES:
+                    lm = generate_landmarks_pitch_shifted(win_peaks, st)
+                    if not lm:
+                        continue
+                    cands = self.db.identify(lm, top_k=top_k)
+                    if cands and cands[0].is_confident:
+                        _consider(True, cands, len(lm), win_offset, pitch=st)
+                        break
+                if best_matched:
                     break
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -360,39 +409,55 @@ class YeatFingerprinter:
                 break
             start += step_samples
 
-        # Pass 1: single-pass 1.0x matching across all windows.
-        win_results: list[tuple[float, float, MatchResult | None, float, float]] = []
-        for s_samp, e_samp, start_s, end_s, f0, f1 in windows:
+        # Pass 1: single-pass 1.0x matching across all windows (parallel on fast mmap index).
+        win_results: list[tuple[float, float, MatchResult | None, float, float]] = [
+            (start_s, end_s, None, 1.0, 0.0) for _, _, start_s, end_s, _, _ in windows
+        ]
+        active_tasks: list[tuple[int, list[tuple[int, int]]]] = []
+        for idx, (s_samp, e_samp, start_s, end_s, f0, f1) in enumerate(windows):
             seg = pcm[s_samp:e_samp]
             rms = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
             if rms < 0.008:
-                win_results.append((start_s, end_s, None, 1.0, 0.0))
                 continue
-
             win_lms = _slice_landmarks(all_landmarks, f0, f1)
             if len(win_lms) < 40 and rms >= 0.015:
                 win_lms = fingerprint_pcm(seg)
-            if not win_lms:
-                win_results.append((start_s, end_s, None, 1.0, 0.0))
-                continue
+            if win_lms:
+                active_tasks.append((idx, win_lms))
 
-            cands = self.db.identify(win_lms, top_k=2)
-            if cands and cands[0].is_confident:
-                win_results.append((start_s, end_s, cands[0], 1.0, 0.0))
-            else:
-                win_results.append((start_s, end_s, None, 1.0, 0.0))
+        if len(active_tasks) >= 4 and self.db._get_fast_index() is not None:
+            with ThreadPoolExecutor(max_workers=min(4, len(active_tasks))) as ex:
+                batch_cands = list(
+                    ex.map(lambda it: self.db.identify(it[1], top_k=2), active_tasks)
+                )
+            for (idx, _), cands in zip(active_tasks, batch_cands):
+                if cands and cands[0].is_confident:
+                    start_s, end_s = windows[idx][2], windows[idx][3]
+                    win_results[idx] = (start_s, end_s, cands[0], 1.0, 0.0)
+        else:
+            for idx, win_lms in active_tasks:
+                cands = self.db.identify(win_lms, top_k=2)
+                if cands and cands[0].is_confident:
+                    start_s, end_s = windows[idx][2], windows[idx][3]
+                    win_results[idx] = (start_s, end_s, cands[0], 1.0, 0.0)
 
         # Pass 2: tonality-gated peak-space coarse fallback only on unmatched music windows.
         if speed_search or pitch_search:
             has_peaks = len(all_peaks) > 0
             peak_times = all_peaks[:, 0] if has_peaks else np.empty((0,), dtype=np.int32)
+            pass2_jobs: list[tuple[int, float, float, Any, Any]] = []
             for idx, (s_samp, e_samp, start_s, end_s, f0, f1) in enumerate(windows):
                 if win_results[idx][2] is not None:
                     continue
-                if (idx > 0 and win_results[idx - 1][2] is not None) or (
-                    idx + 1 < len(win_results) and win_results[idx + 1][2] is not None
-                ):
-                    continue
+                # Only skip if BOTH neighbors matched the exact same 1.0x song (internal pause).
+                if idx > 0 and idx + 1 < len(win_results):
+                    prev_m = win_results[idx - 1][2]
+                    next_m = win_results[idx + 1][2]
+                    if prev_m is not None and next_m is not None:
+                        if (prev_m.group_key or prev_m.source_key) == (
+                            next_m.group_key or next_m.source_key
+                        ):
+                            continue
 
                 seg = pcm[s_samp:e_samp]
                 rms = float(np.sqrt(np.mean(seg * seg))) if seg.size else 0.0
@@ -410,7 +475,12 @@ class YeatFingerprinter:
                     win_peaks = extract_peaks(seg)
                 if len(win_peaks) < 55:
                     continue
+                pass2_jobs.append((idx, start_s, end_s, seg, win_peaks))
 
+            def _scan_pass2_job(
+                job: tuple[int, float, float, Any, Any],
+            ) -> tuple[int, float, float, MatchResult | None, float, float]:
+                idx, start_s, end_s, seg, win_peaks = job
                 best_cand: MatchResult | None = None
                 best_spd = 1.0
                 best_pit = 0.0
@@ -456,6 +526,15 @@ class YeatFingerprinter:
                             best_pit = st
                             break
 
+                return idx, start_s, end_s, best_cand, best_spd, best_pit
+
+            if len(pass2_jobs) >= 2 and self.db._get_fast_index() is not None:
+                with ThreadPoolExecutor(max_workers=min(4, len(pass2_jobs))) as ex:
+                    p2_out = list(ex.map(_scan_pass2_job, pass2_jobs))
+            else:
+                p2_out = [_scan_pass2_job(job) for job in pass2_jobs]
+
+            for idx, start_s, end_s, best_cand, best_spd, best_pit in p2_out:
                 if best_cand is not None:
                     win_results[idx] = (start_s, end_s, best_cand, best_spd, best_pit)
 

@@ -185,6 +185,35 @@ def resample_for_speed(pcm: np.ndarray, speed: float) -> np.ndarray:
     return np.interp(x_new, x_old, pcm).astype(np.float32)
 
 
+def pick_top_energy_windows(
+    pcm: np.ndarray, window_sec: float = 12.0, max_windows: int = 2
+) -> list[tuple[np.ndarray, float]]:
+    """Return up to max_windows non-overlapping highest-RMS slices (slice, start_sec)."""
+    win_samples = int(round(window_sec * SAMPLE_RATE))
+    if pcm.size <= win_samples or max_windows <= 1:
+        seg, off = pick_highest_energy_window(pcm, window_sec)
+        return [(seg, off)]
+
+    step_samples = SAMPLE_RATE  # 1-second stride
+    scored: list[tuple[float, int]] = []
+    for start in range(0, pcm.size - win_samples + 1, step_samples):
+        seg = pcm[start : start + win_samples]
+        scored.append((float(np.dot(seg, seg)), start))
+    scored.sort(key=lambda item: item[0], reverse=True)
+
+    picked: list[tuple[np.ndarray, float]] = []
+    picked_starts: list[int] = []
+    min_sep = int(round(win_samples * 0.9))
+    for _, start in scored:
+        if any(abs(start - ps) < min_sep for ps in picked_starts):
+            continue
+        picked_starts.append(start)
+        picked.append((pcm[start : start + win_samples], start / float(SAMPLE_RATE)))
+        if len(picked) >= max_windows:
+            break
+    return picked or [(pcm[:win_samples], 0.0)]
+
+
 def pick_highest_energy_window(
     pcm: np.ndarray, window_sec: float = 12.0
 ) -> tuple[np.ndarray, float]:

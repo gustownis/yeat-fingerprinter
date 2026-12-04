@@ -596,6 +596,8 @@ def optimize(
     )
     table.add_row("Landmarks", "-", f"{res['rows_written']:,}")
     table.add_row("Unique Hashes", "-", f"{res['unique_hashes']:,}")
+    if res.get("deduped_released", 0) > 0:
+        table.add_row("Duplicate Released pruned", "-", str(res["deduped_released"]))
     console.print(table)
 
 

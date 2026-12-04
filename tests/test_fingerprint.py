@@ -12,7 +12,7 @@ import numpy as np
 
 from yeat_fp.api import YeatFingerprinter
 from yeat_fp.config import SAMPLE_RATE
-from yeat_fp.db import FingerprintDB, import_snapshot
+from yeat_fp.db import FingerprintDB, _is_cross_tab_duplicate, import_snapshot
 from yeat_fp.downloader import DownloadResult
 from yeat_fp.fast_index import csr_paths_for, index_paths_for
 from yeat_fp.fingerprint import (
@@ -21,6 +21,7 @@ from yeat_fp.fingerprint import (
     fingerprint_pcm_half_hop,
     generate_landmarks,
     generate_landmarks_speed_scaled,
+    pick_top_energy_windows,
     preemphasize_pcm,
     resample_for_speed,
 )
@@ -624,6 +625,182 @@ class TestFingerprintAndDB(unittest.TestCase):
                 )
                 self.assertEqual(len(tl.segments), 1)
                 self.assertEqual(tl.segments[0].match.name, "Long Live Song")
+
+    def test_cross_tab_duplicate_requires_acoustic_agreement(self) -> None:
+        rel_row = {
+            "sheet_tab": "Released",
+            "track_type": "Album Track",
+            "name": "WYA",
+            "full_name_cell": "WYA",
+        }
+        unrel_row = {
+            "sheet_tab": "Unreleased",
+            "track_type": "Throwaway",
+            "name": "WYA",
+            "full_name_cell": "WYA",
+        }
+        # Same title across tabs with weak noise hits MUST NOT collapse
+        self.assertFalse(_is_cross_tab_duplicate(rel_row, unrel_row, 100, 8, 2.0))
+        self.assertFalse(_is_cross_tab_duplicate(rel_row, unrel_row, 100, 30, 2.0))
+        # Strong acoustic agreement (>= 35% of kept_hits and >= 12) collapses as duplicate
+        self.assertTrue(_is_cross_tab_duplicate(rel_row, unrel_row, 100, 45, 2.0))
+
+    def test_dedupe_released_rows_keeps_best_and_merges_urls(self) -> None:
+        song = _make_song(seed=777, duration_sec=22.0)
+        lms = fingerprint_pcm(song)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "dedupe.db") as db:
+                # Mirror 1: shorter pillows copy
+                e1 = _dummy_entry(1, "PROJECT LYFESTYLE")
+                e1.sheet_tab = "Released"
+                e1.sheet_row = 728
+                e1.source_key = "pillows:" + ("1" * 32)
+                e1.primary_url = "https://pillows.su/f/" + ("1" * 32)
+                e1.all_urls = [e1.primary_url]
+                db.upsert_indexed_track(e1, "pillows_get", 18.0, lms[: len(lms) // 2])
+
+                # Mirror 2: higher-priority local_rip on the same sheet_row
+                e2 = _dummy_entry(2, "PROJECT LYFESTYLE")
+                e2.sheet_tab = "Released"
+                e2.sheet_row = 728
+                e2.source_key = "local:proj_lyfestyle"
+                e2.primary_url = "https://pillows.su/f/" + ("2" * 32)
+                e2.all_urls = [e2.primary_url]
+                db.upsert_indexed_track(e2, "local_rip", 22.0, lms)
+
+                # Mirror 3: another pillows mirror on the same sheet_row
+                e3 = _dummy_entry(3, "PROJECT LYFESTYLE")
+                e3.sheet_tab = "Released"
+                e3.sheet_row = 728
+                e3.source_key = "pillows:" + ("3" * 32)
+                e3.primary_url = "https://pillows.su/f/" + ("3" * 32)
+                e3.all_urls = [e3.primary_url]
+                db.upsert_indexed_track(e3, "pillows_get", 22.0, lms)
+
+                removed = db.dedupe_released_rows()
+                self.assertEqual(removed, 2)
+                self.assertEqual(db.stats()["indexed_tracks"], 1)
+                row = db.conn.execute(
+                    "SELECT source_key, group_key, link_index, link_count, all_urls_json FROM tracks"
+                ).fetchone()
+                self.assertEqual(row["source_key"], "local:proj_lyfestyle")
+                self.assertEqual(row["group_key"], "song:released:row:728")
+                self.assertEqual(row["link_index"], 1)
+                self.assertEqual(row["link_count"], 1)
+                self.assertIn("1" * 32, row["all_urls_json"])
+                self.assertIn("3" * 32, row["all_urls_json"])
+
+    def test_sync_all_protects_promoted_released_and_unmatched_exports(self) -> None:
+        song_a = _make_song(seed=811, duration_sec=20.0)
+        song_b = _make_song(seed=812, duration_sec=20.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            db_path = root / "sync_all_safe.db"
+
+            # Pre-seed DB with:
+            # 1) A promoted OG-file Released row whose source_key is pillows:* while Released sheet only has ytdlp:*
+            promoted_rel = _dummy_entry(1, "Off Tha Lot")
+            promoted_rel.sheet_tab = "Released"
+            promoted_rel.sheet_row = 340
+            promoted_rel.era = "4L"
+            promoted_rel.available_length = "Released"
+            promoted_rel.source_key = "pillows:" + ("a" * 32)
+            promoted_rel.group_key = "song:released:row:340"
+
+            # 2) An unmatched Unreleased export (e.g. blood on the field [V2])
+            unmatched_exp = _dummy_entry(2, "blood on the field [V2]")
+            unmatched_exp.sheet_tab = "Unreleased"
+            unmatched_exp.sheet_row = 950
+            unmatched_exp.era = "2093"
+            unmatched_exp.track_type = "OG File"
+            unmatched_exp.source_key = "pillows:" + ("b" * 32)
+            unmatched_exp.group_key = "song:" + unmatched_exp.source_key
+
+            with FingerprintDB(db_path) as db:
+                db.upsert_indexed_track(promoted_rel, "pillows_get", 20.0, fingerprint_pcm(song_a))
+                db.upsert_indexed_track(unmatched_exp, "pillows_get", 20.0, fingerprint_pcm(song_b))
+
+            # Released sheet has row 340 under a different ytdlp source_key (and NO matching row for blood on the field)
+            rel_sheet_entry = _dummy_entry(3, "Off Tha Lot")
+            rel_sheet_entry.sheet_tab = "Released"
+            rel_sheet_entry.sheet_row = 340
+            rel_sheet_entry.era = "4L"
+            rel_sheet_entry.available_length = "Released"
+            rel_sheet_entry.source_key = "ytdlp:sc_off_tha_lot"
+            rel_sheet_entry.group_key = "song:released:row:340"
+
+            unrel_parse = SheetParseResult(
+                entries=[],
+                excluded_non_yeat=[],
+                skipped_no_link=[],
+                total_matching_length=1,
+                released_exports=[unmatched_exp],
+            )
+            rel_parse = SheetParseResult(
+                entries=[rel_sheet_entry],
+                excluded_non_yeat=[],
+                skipped_no_link=[],
+                total_matching_length=1,
+            )
+
+            with mock.patch("yeat_fp.sync.fetch_unreleased_tracks", return_value=unrel_parse), mock.patch(
+                "yeat_fp.sync.fetch_released_tracks", return_value=rel_parse
+            ), mock.patch(
+                "yeat_fp.sync.fetch_all_released_yeat_rows", return_value=[rel_sheet_entry]
+            ):
+                summary = asyncio.run(
+                    sync_sheet(db_path=db_path, tab="all", show_progress=False)
+                )
+
+            self.assertEqual(summary.pruned_stale, 0)
+            self.assertEqual(summary.newly_indexed, 0)
+            with FingerprintDB(db_path) as db:
+                statuses = db.get_existing_statuses()
+                self.assertEqual(statuses.get(promoted_rel.source_key), "indexed")
+                self.assertEqual(statuses.get(unmatched_exp.source_key), "indexed")
+
+    def test_signed_raw_offset_top_energy_windows_and_timeline_adjacent_sped_up(self) -> None:
+        song_a = _make_song(seed=911, duration_sec=24.0)
+        song_b = _make_song(seed=912, duration_sec=24.0)
+
+        # 1) Signed raw_offset_sec preserves negative offset when clip starts with intro before 0:00
+        rng = np.random.default_rng(42)
+        lead_silence = rng.normal(0.0, 0.005, size=int(4.0 * SAMPLE_RATE)).astype(np.float32)
+        with_lead = np.concatenate([lead_silence, song_a[: int(10.0 * SAMPLE_RATE)]])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "neg_off.db") as db:
+                db.upsert_indexed_track(_dummy_entry(1, "Song A"), "pillows_get", 24.0, fingerprint_pcm(song_a))
+                db.build_fast_index()
+                matches = db.identify(fingerprint_pcm(with_lead), top_k=3)
+                self.assertTrue(matches)
+                self.assertEqual(matches[0].match_time_sec, 0.0)
+                self.assertAlmostEqual(matches[0].raw_offset_sec, -4.0, delta=0.5)
+
+        # 2) pick_top_energy_windows returns 2 non-overlapping windows (loud intro + quieter music)
+        loud_intro = rng.normal(0.0, 0.35, size=int(14.0 * SAMPLE_RATE)).astype(np.float32)
+        quiet_music = (song_a[: int(26.0 * SAMPLE_RATE)] * 0.25).astype(np.float32)
+        combo = np.concatenate([loud_intro, quiet_music])
+        wins = pick_top_energy_windows(combo, window_sec=12.0, max_windows=2)
+        self.assertEqual(len(wins), 2)
+        # Second window must fall into the music section (well past the 14s intro overlap)
+        self.assertGreaterEqual(abs(wins[0][1] - wins[1][1]), 8.0)
+
+        # 3) Timeline Pass 2 still matches a sped-up song adjacent to a 1.0x song
+        sped_b = resample_for_speed(song_b[: int(20.0 * SAMPLE_RATE)], 1.0 / 1.15)
+        adj_live = np.concatenate([song_a[: int(18.0 * SAMPLE_RATE)], sped_b])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with YeatFingerprinter(Path(tmpdir) / "adj_tl.db") as fp:
+                fp.db.upsert_indexed_track(_dummy_entry(1, "Song A"), "pillows_get", 24.0, fingerprint_pcm(song_a))
+                fp.db.upsert_indexed_track(_dummy_entry(2, "Song B"), "pillows_get", 24.0, fingerprint_pcm(song_b))
+                fp.db.build_fast_index()
+                tl = fp.identify_timeline_pcm(adj_live, len(adj_live) / SAMPLE_RATE, speed_search=True)
+                names = [seg.match.name for seg in tl.segments]
+                self.assertIn("Song A", names)
+                self.assertIn("Song B", names)
+                seg_b = next(seg for seg in tl.segments if seg.match.name == "Song B")
+                self.assertAlmostEqual(seg_b.speed_factor, 1.15, delta=0.04)
 
 
 if __name__ == "__main__":

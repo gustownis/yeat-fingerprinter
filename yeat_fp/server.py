@@ -37,7 +37,7 @@ def create_app(
                 fp.close()
 
     app = FastAPI(
-        title="Yeat Unreleased Fingerprinter API",
+        title="Yeat Fingerprinter API",
         version="0.1.0",
         lifespan=lifespan,
     )
@@ -93,12 +93,20 @@ def create_app(
         top_k = max(1, min(20, top_k))
 
         if file is not None:
-            data = await file.read()
-            if len(data) > MAX_DOWNLOAD_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
-                )
+            chunks: list[bytes] = []
+            total_size = 0
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > MAX_DOWNLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit.",
+                    )
+                chunks.append(chunk)
+            data = b"".join(chunks)
             suffix = Path(file.filename or "clip.bin").suffix or ".bin"
             try:
                 if timeline:

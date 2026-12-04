@@ -117,7 +117,8 @@ def _is_cross_tab_duplicate(
         return False
 
     if _shares_song_identity(rel_meta, unrel_meta):
-        return True
+        # Require acoustic agreement so different-era songs with identical titles never merge.
+        return cand_hits >= max(12, int(0.35 * max(1, kept_hits)))
     if utype == "og file" and cand_hits >= 0.55 * max(1, kept_hits):
         return True
     return False
@@ -154,6 +155,7 @@ class MatchResult:
     matched_links: int = 1
     all_urls: list[str] = field(default_factory=list)
     sheet_tab: str = "Unreleased"
+    raw_offset_sec: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize match details to a plain dictionary."""
@@ -195,7 +197,9 @@ class FingerprintDB:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(
+            str(self.db_path), timeout=30.0, check_same_thread=False
+        )
         self.conn.row_factory = sqlite3.Row
         self._fast_index: FastMmapIndex | None = None
         self._fast_index_checked: bool = False
@@ -204,6 +208,7 @@ class FingerprintDB:
         self._init_schema()
 
     def _configure_pragmas(self) -> None:
+        self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA cache_size=-64000")
@@ -854,7 +859,8 @@ class FingerprintDB:
             sheet_url = build_sheet_row_url(
                 sheet_id, row_gid, sheet_row, sheet_tab=row_tab
             )
-            match_time_sec = max(0.0, float(best_dt) * HOP_LENGTH / SAMPLE_RATE)
+            raw_offset_sec = float(best_dt) * HOP_LENGTH / SAMPLE_RATE
+            match_time_sec = max(0.0, raw_offset_sec)
             link_index = int(meta["link_index"] or 1)
             link_count = int(meta["link_count"] or 1)
             matched_links = min(link_count, group_matched_counts.get(gkey, 1))
@@ -888,6 +894,7 @@ class FingerprintDB:
                     matched_links=matched_links,
                     all_urls=parsed_urls if isinstance(parsed_urls, list) else [],
                     sheet_tab=row_tab,
+                    raw_offset_sec=raw_offset_sec,
                 )
             )
         return results
@@ -954,8 +961,75 @@ class FingerprintDB:
             )
             self.conn.execute("DROP TABLE IF EXISTS _del_track_ids")
 
+    def dedupe_released_rows(self) -> int:
+        """Keep only the single best indexed track per Released sheet_row."""
+        src_rank = {
+            "local_rip": 6,
+            "ytdlp_yt_fallback": 5,
+            "pillows_download": 4,
+            "pillows_get": 3,
+            "imgur_gg": 2,
+            "ytdlp": 1,
+        }
+        with self._lock:
+            dup_rows = self.conn.execute(
+                "SELECT sheet_row FROM tracks "
+                "WHERE status = 'indexed' AND sheet_tab = 'Released' AND sheet_row > 0 "
+                "GROUP BY sheet_row HAVING COUNT(*) > 1"
+            ).fetchall()
+            if not dup_rows:
+                return 0
+
+            dup_ids: set[int] = set()
+            winner_updates: list[tuple[str, str, int]] = []
+            for dr in dup_rows:
+                srow = int(dr["sheet_row"])
+                group = self.conn.execute(
+                    "SELECT id, download_source, duration_sec, fingerprint_count, all_urls_json "
+                    "FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Released' AND sheet_row = ?",
+                    (srow,),
+                ).fetchall()
+                ranked = sorted(
+                    group,
+                    key=lambda r: (
+                        src_rank.get(r["download_source"] or "", 0),
+                        float(r["duration_sec"] or 0.0),
+                        int(r["fingerprint_count"] or 0),
+                        -int(r["id"]),
+                    ),
+                    reverse=True,
+                )
+                winner = ranked[0]
+                merged_urls: list[str] = []
+                for item in ranked:
+                    try:
+                        u = json.loads(item["all_urls_json"] or "[]")
+                        if isinstance(u, list):
+                            merged_urls.extend(u)
+                    except json.JSONDecodeError:
+                        pass
+                merged_urls = list(dict.fromkeys(merged_urls))
+                winner_updates.append(
+                    (
+                        f"song:released:row:{srow}",
+                        json.dumps(merged_urls, ensure_ascii=False),
+                        int(winner["id"]),
+                    )
+                )
+                for loser in ranked[1:]:
+                    dup_ids.add(int(loser["id"]))
+
+            with self.conn:
+                self.conn.executemany(
+                    "UPDATE tracks SET group_key = ?, link_index = 1, link_count = 1, all_urls_json = ? WHERE id = ?",
+                    winner_updates,
+                )
+            if dup_ids:
+                self.delete_tracks_bulk(dup_ids)
+            return len(dup_ids)
+
     def optimize(self) -> dict[str, Any]:
-        """Truncate WAL, VACUUM SQLite, run PRAGMA optimize, and rebuild CSR v2 index."""
+        """Deduplicate Released mirrors, VACUUM SQLite, checkpoint WAL, and rebuild CSR v2."""
         def _db_bytes() -> int:
             total = 0
             for suffix in ("", "-wal", "-shm"):
@@ -973,6 +1047,7 @@ class FingerprintDB:
         with self._lock:
             db_before_mb = round(_db_bytes() / (1024 * 1024), 2)
             idx_before_mb = round(_index_bytes() / (1024 * 1024), 2)
+            deduped_released = self.dedupe_released_rows()
             self._release_fast_index()
             self.conn.commit()
             self.conn.execute("VACUUM")
@@ -987,6 +1062,7 @@ class FingerprintDB:
                 "index_size_after_mb": idx_meta["size_mb"],
                 "rows_written": idx_meta["rows_written"],
                 "unique_hashes": idx_meta.get("unique_hashes", 0),
+                "deduped_released": deduped_released,
             }
 
     def promote_released_og_files(

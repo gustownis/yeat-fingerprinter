@@ -243,6 +243,35 @@ async def download_track_audio(
                 errors.append(f"{label}: {exc}")
 
         for mirror_url in entry.fallback_urls:
+            mpid = extract_pillows_id(mirror_url)
+            if mpid:
+                m_endpoints = (
+                    (
+                        ("pillows_download", f"https://api.pillows.su/api/download/{mpid}"),
+                        ("pillows_get", f"https://api.pillows.su/api/get/{mpid}"),
+                    )
+                    if prefer_raw
+                    else (
+                        ("pillows_get", f"https://api.pillows.su/api/get/{mpid}"),
+                        ("pillows_download", f"https://api.pillows.su/api/download/{mpid}"),
+                    )
+                )
+                for label, url in m_endpoints:
+                    try:
+                        path, is_temp = await _stream_to_file(
+                            client,
+                            url,
+                            base_dest,
+                            headers=BROWSER_HEADERS,
+                            max_bytes=MAX_INDEX_DOWNLOAD_BYTES,
+                        )
+                        return DownloadResult(
+                            audio_path=path, source_used=label, is_temp=is_temp
+                        )
+                    except Exception as exc:
+                        errors.append(f"{label}({mpid[:8]}): {exc}")
+                continue
+
             code = extract_imgur_code(mirror_url)
             if not code:
                 continue
@@ -262,21 +291,26 @@ async def download_track_audio(
                 errors.append(f"imgur_gg({code}): {exc}")
 
     elif entry.source_key.startswith("imgur:"):
-        code = entry.source_key.split(":", 1)[1]
-        try:
-            cdn_url = await resolve_imgur_cdn_url(client, code)
-            path, is_temp = await _stream_to_file(
-                client,
-                cdn_url,
-                base_dest,
-                headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
-                max_bytes=MAX_INDEX_DOWNLOAD_BYTES,
-            )
-            return DownloadResult(
-                audio_path=path, source_used="imgur_gg", is_temp=is_temp
-            )
-        except Exception as exc:
-            errors.append(f"imgur_gg({code}): {exc}")
+        codes = [entry.source_key.split(":", 1)[1]]
+        for mirror_url in entry.fallback_urls:
+            c = extract_imgur_code(mirror_url)
+            if c and c not in codes:
+                codes.append(c)
+        for code in codes:
+            try:
+                cdn_url = await resolve_imgur_cdn_url(client, code)
+                path, is_temp = await _stream_to_file(
+                    client,
+                    cdn_url,
+                    base_dest,
+                    headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
+                    max_bytes=MAX_INDEX_DOWNLOAD_BYTES,
+                )
+                return DownloadResult(
+                    audio_path=path, source_used="imgur_gg", is_temp=is_temp
+                )
+            except Exception as exc:
+                errors.append(f"imgur_gg({code}): {exc}")
     elif entry.source_key.startswith("ytdlp:"):
         try:
             path, is_temp = await asyncio.to_thread(

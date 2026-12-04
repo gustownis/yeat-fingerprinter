@@ -16,6 +16,7 @@ from yeat_fp.bot import (
     build_identify_embed,
     build_sync_log_embed,
     build_timeline_embed,
+    extract_first_url,
 )
 from yeat_fp.db import MatchResult
 from yeat_fp.sync import SyncSummary
@@ -190,6 +191,21 @@ class TestDiscordBot(unittest.TestCase):
         field_names = [f.name for f in embed.fields]
         self.assertTrue(any("Replaced Snippets -> Full" in fn for fn in field_names))
         self.assertTrue(any("Added to DB" in fn for fn in field_names))
+
+    def test_extract_first_url_strips_trailing_punctuation(self) -> None:
+        self.assertEqual(
+            extract_first_url("listen here (https://pillows.su/f/abc123)."),
+            "https://pillows.su/f/abc123",
+        )
+        self.assertEqual(
+            extract_first_url("check https://youtu.be/xyz123, please!"),
+            "https://youtu.be/xyz123",
+        )
+        self.assertEqual(
+            extract_first_url("<https://pillows.su/f/def456>?"),
+            "https://pillows.su/f/def456",
+        )
+        self.assertIsNone(extract_first_url("no url in this message"))
 
 
 if __name__ == "__main__":

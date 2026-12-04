@@ -170,16 +170,24 @@ class FastMmapIndex:
         l_bounds = self.offsets[idx].astype(np.int64)
         r_bounds = self.offsets[idx + 1].astype(np.int64)
         counts = r_bounds - l_bounds
+        non_empty = counts > 0
+        if not np.all(non_empty):
+            l_bounds = l_bounds[non_empty]
+            r_bounds = r_bounds[non_empty]
+            counts = counts[non_empty]
+            qt_v = qt_v[non_empty]
         total_hits = int(counts.sum())
         if total_hits == 0:
             return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
 
-        out_tt = np.empty(total_hits, dtype=np.uint32)
-        pos = 0
-        for a, b in zip(l_bounds.tolist(), r_bounds.tolist()):
-            n = b - a
-            out_tt[pos : pos + n] = self.track_t[a:b]
-            pos += n
+        # Pure-NumPy GIL-free gather via cumsum index generation.
+        idx_out = np.ones(total_hits, dtype=np.int64)
+        idx_out[0] = l_bounds[0]
+        if l_bounds.size > 1:
+            starts = np.cumsum(counts[:-1])
+            idx_out[starts] = l_bounds[1:] - r_bounds[:-1] + 1
+        np.cumsum(idx_out, out=idx_out)
+        out_tt = self.track_t[idx_out]
 
         matched_qt = np.repeat(qt_v, counts)
         db_t = (out_tt & np.uint32(0xFFFF)).astype(np.int32)

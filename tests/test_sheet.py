@@ -141,6 +141,7 @@ class TestSheetFilter(unittest.TestCase):
 
     def test_parse_released_csv(self) -> None:
         pid = "1" * 32
+        pid2 = "2" * 32
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(
@@ -160,8 +161,20 @@ class TestSheetFilter(unittest.TestCase):
         writer.writerow(["5 EP Tracks", "", "Deep Blue $trips", "", "", "", "Long era description text " * 3, "", ""])
         # Non-Yeat track (should be excluded)
         writer.writerow(["530", "Rel", "Kankan - AMG C63\n(prod. YEAT)", "note", "2:00", "2020", "Feature", "Yes", f"https://pillows.su/f/{pid}"])
-        # Pillows Released track
-        writer.writerow(["2 Alive", "2 Alivë", "Poppin", "note", "2:47", "Feb 18, 2022", "Album Track", "Yes", f"https://open.spotify.com/track/xyz\nhttps://pillows.su/f/{pid}"])
+        # Multi-mirror Pillows + imgur Released track -> emits 1 entry with extra mirrors in fallback_urls
+        writer.writerow(
+            [
+                "2 Alive",
+                "2 Alivë",
+                "Poppin",
+                "note",
+                "2:47",
+                "Feb 18, 2022",
+                "Album Track",
+                "Yes",
+                f"https://open.spotify.com/track/xyz\nhttps://pillows.su/f/{pid}\nhttps://pillows.su/f/{pid2}\nhttps://imgur.gg/f/RelMir1",
+            ]
+        )
         # SoundCloud-only Released track -> ytdlp
         writer.writerow(["530", "Deep Blue $trips", "Miami\n(prod. CashMoneyAP)", "note", "2:20", "May 12, 2017", "SoundCloud Throwaway", "SoundCloud", "https://soundcloud.com/lilyeat/miami"])
 
@@ -173,6 +186,13 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual(res.entries[0].available_length, "Released")
         self.assertEqual(res.entries[0].era, "2 Alivë")
         self.assertEqual(res.entries[0].source_key, f"pillows:{pid}")
+        self.assertEqual(res.entries[0].group_key, "song:released:row:4")
+        self.assertEqual(res.entries[0].link_index, 1)
+        self.assertEqual(res.entries[0].link_count, 1)
+        self.assertEqual(
+            res.entries[0].fallback_urls,
+            [f"https://pillows.su/f/{pid2}", "https://imgur.gg/f/RelMir1"],
+        )
         self.assertTrue(res.entries[1].source_key.startswith("ytdlp:"))
         self.assertEqual(res.entries[1].primary_url, "https://soundcloud.com/lilyeat/miami")
 

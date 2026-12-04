@@ -19,6 +19,15 @@ from .sync import SyncSummary, sync_sheet
 _URL_RE = re.compile(r"https?://[^\s<>]+")
 
 
+def extract_first_url(text: str) -> str | None:
+    """Extract the first HTTP(S) URL from message text and strip trailing punctuation."""
+    match = _URL_RE.search(text or "")
+    if not match:
+        return None
+    cleaned = match.group(0).rstrip(").,;!?]}>\"'")
+    return cleaned or None
+
+
 def _fmt_mmss(seconds: float) -> str:
     secs = max(0, int(round(seconds)))
     return f"{secs // 60}:{secs % 60:02d}"
@@ -295,6 +304,7 @@ class YeatIdentifyCog(commands.Cog):
         self.fp = YeatFingerprinter(self.db_path)
         self.auto_sync_hours = auto_sync_hours
         self.log_channel_id = log_channel_id
+        self._sync_lock = asyncio.Lock()
         self._ctx_menu = app_commands.ContextMenu(
             name="Identify Song", callback=self._identify_message_ctx
         )
@@ -334,15 +344,20 @@ class YeatIdentifyCog(commands.Cog):
 
     async def _run_background_sync(self) -> None:
         await self.bot.wait_until_ready()
-        try:
-            summary = await sync_sheet(db_path=self.db_path, tab="all", show_progress=False)
-            await self._post_sync_log(summary)
-        except Exception:
-            pass
+        if self._sync_lock.locked():
+            return
+        async with self._sync_lock:
+            try:
+                summary = await sync_sheet(
+                    db_path=self.db_path, tab="all", show_progress=False
+                )
+                await self._post_sync_log(summary)
+            except Exception:
+                pass
 
     @app_commands.command(
         name="identify",
-        description="Identify an unreleased Yeat song from an uploaded clip or URL.",
+        description="Identify an unreleased or released Yeat song from a clip or URL.",
     )
     @app_commands.describe(
         file="Audio or video clip to identify (up to 50 MB)",
@@ -397,7 +412,7 @@ class YeatIdentifyCog(commands.Cog):
     async def stats_cmd(self, interaction: discord.Interaction) -> None:
         data = self.fp.stats()
         embed = discord.Embed(
-            title="Yeat Unreleased Fingerprinter Stats",
+            title="Yeat Fingerprinter Stats",
             color=discord.Color.blurple(),
         )
         embed.add_field(
@@ -435,29 +450,38 @@ class YeatIdentifyCog(commands.Cog):
 
     @app_commands.command(
         name="sync",
-        description="Incrementally sync new Unreleased sheet tracks (Admin only).",
+        description="Incrementally sync Unreleased & Released tracker tracks (Admin only).",
     )
     @app_commands.default_permissions(administrator=True)
     async def sync_cmd(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True, ephemeral=True)
-        try:
-            summary = await sync_sheet(db_path=self.db_path, tab="all", show_progress=False)
-            await self._post_sync_log(summary)
-            pruned_txt = (
-                f", **{summary.pruned_stale}** old clips pruned"
-                if summary.pruned_stale > 0
-                else ""
-            )
-            await interaction.followup.send(
-                f"Sync complete: **{summary.newly_indexed}** newly indexed, "
-                f"**{summary.already_indexed}** already cached{pruned_txt}, "
-                f"**{summary.failed}** failed.",
+        if self._sync_lock.locked():
+            await interaction.response.send_message(
+                "A tracker sync is already in progress. Try again in a moment.",
                 ephemeral=True,
             )
-        except Exception as exc:
-            await interaction.followup.send(
-                f"Sync failed: `{exc}`", ephemeral=True
-            )
+            return
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        async with self._sync_lock:
+            try:
+                summary = await sync_sheet(
+                    db_path=self.db_path, tab="all", show_progress=False
+                )
+                await self._post_sync_log(summary)
+                pruned_txt = (
+                    f", **{summary.pruned_stale}** old clips pruned"
+                    if summary.pruned_stale > 0
+                    else ""
+                )
+                await interaction.followup.send(
+                    f"Sync complete: **{summary.newly_indexed}** newly indexed, "
+                    f"**{summary.already_indexed}** already cached{pruned_txt}, "
+                    f"**{summary.failed}** failed.",
+                    ephemeral=True,
+                )
+            except Exception as exc:
+                await interaction.followup.send(
+                    f"Sync failed: `{exc}`", ephemeral=True
+                )
 
     @app_commands.command(
         name="timeline",
@@ -529,9 +553,9 @@ class YeatIdentifyCog(commands.Cog):
             ),
             None,
         )
-        url_match = _URL_RE.search(message.content or "")
+        extracted_url = extract_first_url(message.content or "")
 
-        if attachment is None and url_match is None:
+        if attachment is None and extracted_url is None:
             await interaction.response.send_message(
                 "No audio/video attachment or URL found on that message.",
                 ephemeral=True,
@@ -557,9 +581,9 @@ class YeatIdentifyCog(commands.Cog):
                     max_seconds=MAX_QUERY_SECONDS,
                 )
             else:
-                assert url_match is not None
+                assert extracted_url is not None
                 response = await self.fp.identify_url(
-                    url_match.group(0), max_seconds=MAX_QUERY_SECONDS
+                    extracted_url, max_seconds=MAX_QUERY_SECONDS
                 )
             await interaction.followup.send(embed=build_identify_embed(response))
         except Exception as exc:

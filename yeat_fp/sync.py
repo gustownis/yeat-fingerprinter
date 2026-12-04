@@ -145,6 +145,10 @@ async def sync_sheet(
 
     parse_parts: list[SheetParseResult] = []
     unrel_parsed: SheetParseResult | None = None
+    all_rel_rows: list[TrackEntry] = []
+    best_export_by_row: dict[int, TrackEntry] = {}
+    rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
+
     if norm_tab in {"unreleased", "all"}:
         unrel_parsed = await fetch_unreleased_tracks(
             resolved_sheet_id,
@@ -152,51 +156,90 @@ async def sync_sheet(
             allowed_lengths=categories,
             exclude_released_exports=True,
         )
+    if norm_tab in {"released", "all"} or (
+        unrel_parsed is not None and bool(unrel_parsed.released_exports)
+    ):
+        all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
+
+    if unrel_parsed is not None and unrel_parsed.released_exports:
+        unmatched_exports: list[TrackEntry] = []
+        for exp in unrel_parsed.released_exports:
+            m = match_export_to_released(
+                exp.full_name_cell or exp.name, exp.notes, exp.era, all_rel_rows
+            )
+            if m is None:
+                unmatched_exports.append(exp)
+            elif m.sheet_row not in best_export_by_row:
+                best_export_by_row[m.sheet_row] = TrackEntry(
+                    source_key=exp.source_key,
+                    sheet_row=m.sheet_row,
+                    era=m.era,
+                    name=m.name,
+                    full_name_cell=m.full_name_cell,
+                    notes=m.notes,
+                    track_length=m.track_length,
+                    file_date=m.file_date,
+                    first_preview="",
+                    leak_date=m.leak_date,
+                    og_file_leak_date="N/A",
+                    track_type=m.track_type,
+                    available_length="Released",
+                    quality=m.quality,
+                    primary_url=exp.primary_url,
+                    sheet_tab="Released",
+                    sheet_gid=rel_gid,
+                    group_key=f"song:released:row:{m.sheet_row}",
+                    link_index=1,
+                    link_count=1,
+                    fallback_urls=list(exp.fallback_urls),
+                    all_urls=list(dict.fromkeys([*exp.all_urls, *m.all_urls])),
+                )
+        # Keep unmatched exports in Unreleased so they are never lost or falsely pruned.
+        if unmatched_exports:
+            unrel_parsed.entries.extend(unmatched_exports)
+
+    if unrel_parsed is not None and norm_tab in {"unreleased", "all"}:
         parse_parts.append(unrel_parsed)
+
     if norm_tab in {"released", "all"}:
-        rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
         rel_parsed = await fetch_released_tracks(
             resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
         )
-        # Upgrade Released ytdlp/missing rows with full pillows.su OG exports from Unreleased
         if unrel_parsed is None:
             unrel_parsed = await fetch_unreleased_tracks(
                 resolved_sheet_id, resolved_gid, exclude_released_exports=True
             )
-        if unrel_parsed.released_exports:
-            all_rel_rows = await fetch_all_released_yeat_rows(
-                resolved_sheet_id, rel_gid
-            )
-            best_export_by_row: dict[int, TrackEntry] = {}
-            for exp in unrel_parsed.released_exports:
-                m = match_export_to_released(
-                    exp.full_name_cell or exp.name, exp.notes, exp.era, all_rel_rows
-                )
-                if m is not None and m.sheet_row not in best_export_by_row:
-                    best_export_by_row[m.sheet_row] = TrackEntry(
-                        source_key=exp.source_key,
-                        sheet_row=m.sheet_row,
-                        era=m.era,
-                        name=m.name,
-                        full_name_cell=m.full_name_cell,
-                        notes=m.notes,
-                        track_length=m.track_length,
-                        file_date=m.file_date,
-                        first_preview="",
-                        leak_date=m.leak_date,
-                        og_file_leak_date="N/A",
-                        track_type=m.track_type,
-                        available_length="Released",
-                        quality=m.quality,
-                        primary_url=exp.primary_url,
-                        sheet_tab="Released",
-                        sheet_gid=rel_gid,
-                        group_key=f"song:released:row:{m.sheet_row}",
-                        link_index=1,
-                        link_count=1,
-                        fallback_urls=list(exp.fallback_urls),
-                        all_urls=list(dict.fromkeys([*exp.all_urls, *m.all_urls])),
+            if unrel_parsed.released_exports and all_rel_rows:
+                for exp in unrel_parsed.released_exports:
+                    m = match_export_to_released(
+                        exp.full_name_cell or exp.name, exp.notes, exp.era, all_rel_rows
                     )
+                    if m is not None and m.sheet_row not in best_export_by_row:
+                        best_export_by_row[m.sheet_row] = TrackEntry(
+                            source_key=exp.source_key,
+                            sheet_row=m.sheet_row,
+                            era=m.era,
+                            name=m.name,
+                            full_name_cell=m.full_name_cell,
+                            notes=m.notes,
+                            track_length=m.track_length,
+                            file_date=m.file_date,
+                            first_preview="",
+                            leak_date=m.leak_date,
+                            og_file_leak_date="N/A",
+                            track_type=m.track_type,
+                            available_length="Released",
+                            quality=m.quality,
+                            primary_url=exp.primary_url,
+                            sheet_tab="Released",
+                            sheet_gid=rel_gid,
+                            group_key=f"song:released:row:{m.sheet_row}",
+                            link_index=1,
+                            link_count=1,
+                            fallback_urls=list(exp.fallback_urls),
+                            all_urls=list(dict.fromkeys([*exp.all_urls, *m.all_urls])),
+                        )
+        if best_export_by_row:
             upgraded_entries: list[TrackEntry] = []
             seen_rel_rows: set[int] = set()
             for e in rel_parsed.entries:
@@ -215,8 +258,53 @@ async def sync_sheet(
         parse_parts.append(rel_parsed)
     parsed = _merge_parse_results(parse_parts)
 
+    active_released_rows: set[int] = (
+        {r.sheet_row for r in all_rel_rows}
+        if all_rel_rows
+        else {e.sheet_row for e in parsed.entries if e.sheet_tab == "Released"}
+    )
+
     db = FingerprintDB(resolved_db)
     try:
+        # Refresh drifted sheet_row numbers on existing Released rows (e.g. local rips / promoted OG files)
+        if norm_tab in {"released", "all"} and all_rel_rows:
+            rel_by_row = {r.sheet_row: r for r in all_rel_rows}
+            counts_by_key: dict[tuple[str, str], int] = {}
+            entry_by_key: dict[tuple[str, str], TrackEntry] = {}
+            for r in all_rel_rows:
+                key = (_norm_clean_title(r.era), _norm_clean_title(r.name))
+                counts_by_key[key] = counts_by_key.get(key, 0) + 1
+                entry_by_key[key] = r
+            unique_rel_by_key = {
+                k: v for k, v in entry_by_key.items() if counts_by_key.get(k) == 1
+            }
+            with db._lock:
+                rel_db_rows = db.conn.execute(
+                    "SELECT id, sheet_row, era, name FROM tracks "
+                    "WHERE status = 'indexed' AND sheet_tab = 'Released'"
+                ).fetchall()
+                drift_updates: list[tuple[int, str, int]] = []
+                for dr in rel_db_rows:
+                    cur_srow = int(dr["sheet_row"] or 0)
+                    cur_key = (_norm_clean_title(dr["era"] or ""), _norm_clean_title(dr["name"] or ""))
+                    row_match = rel_by_row.get(cur_srow)
+                    if row_match is not None and (
+                        _norm_clean_title(row_match.era),
+                        _norm_clean_title(row_match.name),
+                    ) == cur_key:
+                        continue
+                    target = unique_rel_by_key.get(cur_key)
+                    if target is not None and target.sheet_row != cur_srow:
+                        drift_updates.append(
+                            (target.sheet_row, f"song:released:row:{target.sheet_row}", int(dr["id"]))
+                        )
+                if drift_updates:
+                    with db.conn:
+                        db.conn.executemany(
+                            "UPDATE tracks SET sheet_row = ?, group_key = ? WHERE id = ?",
+                            drift_updates,
+                        )
+
         existing = db.get_existing_statuses()
         indexed_released_rows = (
             db.get_indexed_sheet_rows("Released")
@@ -330,6 +418,10 @@ async def sync_sheet(
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
 
+        # Deduplicate Released rows if multiple mirrors ever shared one sheet_row
+        if norm_tab in {"released", "all"}:
+            pruned_stale += db.dedupe_released_rows()
+
         # Auto-prune stale/replaced clips (e.g. old snippets once full CDQ is indexed)
         if prune_stale and limit is None and categories is None:
             synced_tabs: list[str] = []
@@ -345,19 +437,29 @@ async def sync_sheet(
                 }
                 with db._lock:
                     existing_rows = db.conn.execute(
-                        "SELECT id, source_key, name, era, sheet_tab, available_length, download_source "
+                        "SELECT id, sheet_row, source_key, name, era, sheet_tab, available_length, download_source "
                         "FROM tracks WHERE status = 'indexed' AND sheet_tab = ?",
                         (tab_name,),
                     ).fetchall()
                 if not existing_rows:
                     continue
                 # Safety floor against empty/truncated CSV responses
-                if len(active_keys) < max(1, int(0.5 * len(existing_rows))):
+                active_count = (
+                    max(len(active_keys), len(active_released_rows))
+                    if tab_name == "Released"
+                    else len(active_keys)
+                )
+                if active_count < max(1, int(0.5 * len(existing_rows))):
                     continue
                 for r in existing_rows:
                     if (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}:
                         continue
                     if r["source_key"] in active_keys:
+                        continue
+                    if (
+                        tab_name == "Released"
+                        and int(r["sheet_row"] or 0) in active_released_rows
+                    ):
                         continue
                     if _norm_clean_title(r["name"] or "") in unready_norm_names:
                         continue
@@ -374,7 +476,7 @@ async def sync_sheet(
 
             if stale_ids:
                 db.delete_tracks_bulk(stale_ids)
-                pruned_stale = len(stale_ids)
+                pruned_stale += len(stale_ids)
 
         db.set_sync_meta("last_sync_at", datetime.now(timezone.utc).isoformat())
         db.set_sync_meta("sheet_id", resolved_sheet_id)

@@ -542,35 +542,31 @@ def parse_released_csv(
         }
 
         if pillows_ids:
-            group_key = f"song:pillows:{pillows_ids[0]}"
-            link_count = len(pillows_ids)
-            for idx, pid in enumerate(pillows_ids, start=1):
-                entries.append(
-                    TrackEntry(
-                        source_key=f"pillows:{pid}",
-                        primary_url=f"https://pillows.su/f/{pid}",
-                        group_key=group_key,
-                        link_index=idx,
-                        link_count=link_count,
-                        fallback_urls=list(imgur_urls),
-                        **common_kwargs,
-                    )
+            # Released rows represent a single song; extra pillows links are mirrors/formats.
+            extra_pillows = [f"https://pillows.su/f/{pid}" for pid in pillows_ids[1:]]
+            entries.append(
+                TrackEntry(
+                    source_key=f"pillows:{pillows_ids[0]}",
+                    primary_url=f"https://pillows.su/f/{pillows_ids[0]}",
+                    group_key=f"song:released:row:{offset}",
+                    link_index=1,
+                    link_count=1,
+                    fallback_urls=[*extra_pillows, *imgur_urls],
+                    **common_kwargs,
                 )
+            )
         elif imgur_codes:
-            group_key = f"song:imgur:{imgur_codes[0]}"
-            link_count = len(imgur_codes)
-            for idx, code in enumerate(imgur_codes, start=1):
-                entries.append(
-                    TrackEntry(
-                        source_key=f"imgur:{code}",
-                        primary_url=f"https://imgur.gg/f/{code}",
-                        group_key=group_key,
-                        link_index=idx,
-                        link_count=link_count,
-                        fallback_urls=[],
-                        **common_kwargs,
-                    )
+            entries.append(
+                TrackEntry(
+                    source_key=f"imgur:{imgur_codes[0]}",
+                    primary_url=f"https://imgur.gg/f/{imgur_codes[0]}",
+                    group_key=f"song:released:row:{offset}",
+                    link_index=1,
+                    link_count=1,
+                    fallback_urls=list(imgur_urls[1:]),
+                    **common_kwargs,
                 )
+            )
         elif include_ytdlp and (yt_url := _pick_ytdlp_url(all_urls)) is not None:
             digest = hashlib.sha1(yt_url.encode("utf-8")).hexdigest()[:16]
             entries.append(
