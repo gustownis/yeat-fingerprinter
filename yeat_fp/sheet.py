@@ -170,6 +170,13 @@ def _clean_plain_text(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
 
 
+def released_song_key(era: str, name: str, track_type: str = "") -> str:
+    """Build a row-number-independent stable group_key for a Released song."""
+    raw = f"{_clean_plain_text(era)}|{_clean_plain_text(name)}|{_clean_plain_text(track_type)}"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return f"song:released:{digest}"
+
+
 def _clean_title_for_match(text: str) -> str:
     s = _VER_BRACKET_RE.sub("", text)
     s = _ANY_CREDIT_RE.sub("", s)
@@ -776,6 +783,8 @@ def parse_released_csv(
             "all_urls": all_urls,
         }
 
+        stable_gk = released_song_key(era, display_name, track_type)
+
         if pillows_ids:
             # Released rows represent a single song; extra pillows links are mirrors/formats.
             extra_pillows = [f"https://pillows.su/f/{pid}" for pid in pillows_ids[1:]]
@@ -783,7 +792,7 @@ def parse_released_csv(
                 TrackEntry(
                     source_key=f"pillows:{pillows_ids[0]}",
                     primary_url=f"https://pillows.su/f/{pillows_ids[0]}",
-                    group_key=f"song:released:row:{offset}",
+                    group_key=stable_gk,
                     link_index=1,
                     link_count=1,
                     fallback_urls=[*extra_pillows, *imgur_urls],
@@ -795,7 +804,7 @@ def parse_released_csv(
                 TrackEntry(
                     source_key=f"imgur:{imgur_codes[0]}",
                     primary_url=f"https://imgur.gg/f/{imgur_codes[0]}",
-                    group_key=f"song:released:row:{offset}",
+                    group_key=stable_gk,
                     link_index=1,
                     link_count=1,
                     fallback_urls=list(imgur_urls[1:]),
@@ -808,7 +817,7 @@ def parse_released_csv(
                 TrackEntry(
                     source_key=f"ytdlp:{digest}",
                     primary_url=yt_url,
-                    group_key=f"song:ytdlp:{digest}",
+                    group_key=stable_gk,
                     link_index=1,
                     link_count=1,
                     fallback_urls=[],
@@ -877,12 +886,14 @@ def parse_all_released_yeat_rows(
         era = rel_era or rec_era
         all_urls = _dedupe_preserve(_URL_RE.findall(_cell(row, col_map, "links")))
         rel_date = _cell(row, col_map, "date")
+        display_name = format_display_name(full_name_cell)
+        stable_gk = released_song_key(era, display_name, track_type)
         out.append(
             TrackEntry(
-                source_key=f"released:row:{offset}",
+                source_key=f"released:{stable_gk}",
                 sheet_row=offset,
                 era=era,
-                name=format_display_name(full_name_cell),
+                name=display_name,
                 full_name_cell=full_name_cell,
                 notes=_cell(row, col_map, "notes"),
                 track_length=_cell(row, col_map, "track_length"),
@@ -896,7 +907,7 @@ def parse_all_released_yeat_rows(
                 primary_url=all_urls[0] if all_urls else "",
                 sheet_tab="Released",
                 sheet_gid=sheet_gid,
-                group_key=f"song:released:row:{offset}",
+                group_key=stable_gk,
                 all_urls=all_urls,
             )
         )

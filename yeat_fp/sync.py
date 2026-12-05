@@ -39,10 +39,12 @@ from .fingerprint import fingerprint_pcm
 from .sheet import (
     SheetParseResult,
     TrackEntry,
+    _clean_plain_text,
     fetch_all_released_yeat_rows,
     fetch_released_tracks,
     fetch_unreleased_tracks,
     match_export_to_released,
+    released_song_key,
 )
 
 
@@ -143,7 +145,7 @@ def _promote_export_entry(exp: TrackEntry, rel: TrackEntry, rel_gid: str) -> Tra
         primary_url=exp.primary_url,
         sheet_tab="Released",
         sheet_gid=rel_gid,
-        group_key=f"song:released:row:{rel.sheet_row}",
+        group_key=released_song_key(rel.era, rel.name, rel.track_type),
         link_index=1,
         link_count=1,
         fallback_urls=list(exp.fallback_urls),
@@ -272,45 +274,147 @@ async def sync_sheet(
         if all_rel_rows
         else {e.sheet_row for e in parsed.entries if e.sheet_tab == "Released"}
     )
+    active_released_group_keys: set[str] = (
+        {released_song_key(r.era, r.name, r.track_type) for r in all_rel_rows}
+        if all_rel_rows
+        else {
+            e.group_key
+            for e in parsed.entries
+            if e.sheet_tab == "Released" and e.group_key
+        }
+    )
 
     db = FingerprintDB(resolved_db)
     try:
-        # Refresh drifted sheet_row numbers on existing Released rows (e.g. local rips / promoted OG files)
+        # Refresh drifted sheet_row numbers & stable group_keys on existing Released rows
+        # using row-independent identity (URLs -> (era, name+ver, type) -> (era, name+ver) -> fallbacks).
         if norm_tab in {"released", "all"} and all_rel_rows:
-            rel_by_row = {r.sheet_row: r for r in all_rel_rows}
-            counts_by_key: dict[tuple[str, str], int] = {}
-            entry_by_key: dict[tuple[str, str], TrackEntry] = {}
+            def _norm_url(u: str) -> str:
+                return (u or "").strip().rstrip("/").lower()
+
+            url_counts: dict[str, int] = {}
+            url_entry: dict[str, TrackEntry] = {}
+            t2_counts: dict[tuple[str, str, str], int] = {}
+            t2_entry: dict[tuple[str, str, str], TrackEntry] = {}
+            t3_counts: dict[tuple[str, str], int] = {}
+            t3_entry: dict[tuple[str, str], TrackEntry] = {}
+            t4_len_counts: dict[tuple[str, str], int] = {}
+            t4_len_entry: dict[tuple[str, str], TrackEntry] = {}
+            t4_base_counts: dict[tuple[str, str], int] = {}
+            t4_base_entry: dict[tuple[str, str], TrackEntry] = {}
+
             for r in all_rel_rows:
-                key = (_norm_clean_title(r.era), _norm_clean_title(r.name))
-                counts_by_key[key] = counts_by_key.get(key, 0) + 1
-                entry_by_key[key] = r
-            unique_rel_by_key = {
-                k: v for k, v in entry_by_key.items() if counts_by_key.get(k) == 1
-            }
+                for u in r.all_urls:
+                    nu = _norm_url(u)
+                    if nu:
+                        url_counts[nu] = url_counts.get(nu, 0) + 1
+                        url_entry[nu] = r
+                k2 = (_clean_plain_text(r.era), _clean_plain_text(r.name), _clean_plain_text(r.track_type))
+                t2_counts[k2] = t2_counts.get(k2, 0) + 1
+                t2_entry[k2] = r
+                k3 = (_clean_plain_text(r.era), _clean_plain_text(r.name))
+                t3_counts[k3] = t3_counts.get(k3, 0) + 1
+                t3_entry[k3] = r
+                tlen = (r.track_length or "").strip()
+                if tlen:
+                    k4l = (_clean_plain_text(r.name), tlen)
+                    t4_len_counts[k4l] = t4_len_counts.get(k4l, 0) + 1
+                    t4_len_entry[k4l] = r
+                k4b = (_norm_clean_title(r.era), _norm_clean_title(r.name))
+                t4_base_counts[k4b] = t4_base_counts.get(k4b, 0) + 1
+                t4_base_entry[k4b] = r
+
+            unique_by_url = {k: v for k, v in url_entry.items() if url_counts.get(k) == 1}
+            unique_t2 = {k: v for k, v in t2_entry.items() if t2_counts.get(k) == 1}
+            unique_t3 = {k: v for k, v in t3_entry.items() if t3_counts.get(k) == 1}
+            unique_t4_len = {k: v for k, v in t4_len_entry.items() if t4_len_counts.get(k) == 1}
+            unique_t4_base = {k: v for k, v in t4_base_entry.items() if t4_base_counts.get(k) == 1}
+
+            rel_by_source_key: dict[str, TrackEntry] = {}
+            rel_by_row = {r.sheet_row: r for r in all_rel_rows}
+            for e in parsed.entries:
+                if e.sheet_tab == "Released" and e.sheet_row in rel_by_row:
+                    rel_by_source_key[e.source_key] = rel_by_row[e.sheet_row]
+
             with db._lock:
                 rel_db_rows = db.conn.execute(
-                    "SELECT id, sheet_row, era, name FROM tracks "
+                    "SELECT id, source_key, sheet_row, era, name, track_type, track_length, "
+                    "group_key, all_urls_json FROM tracks "
                     "WHERE status = 'indexed' AND sheet_tab = 'Released'"
                 ).fetchall()
-                drift_updates: list[tuple[int, str, int]] = []
+                drift_updates: list[tuple[int, str, str, str, str, str, str, str, str, str, int]] = []
                 for dr in rel_db_rows:
                     cur_srow = int(dr["sheet_row"] or 0)
-                    cur_key = (_norm_clean_title(dr["era"] or ""), _norm_clean_title(dr["name"] or ""))
-                    row_match = rel_by_row.get(cur_srow)
-                    if row_match is not None and (
-                        _norm_clean_title(row_match.era),
-                        _norm_clean_title(row_match.name),
-                    ) == cur_key:
+                    cur_gk = dr["group_key"] or ""
+                    try:
+                        db_urls = json.loads(dr["all_urls_json"] or "[]")
+                        if not isinstance(db_urls, list):
+                            db_urls = []
+                    except json.JSONDecodeError:
+                        db_urls = []
+
+                    target = rel_by_source_key.get(dr["source_key"])
+                    if target is None:
+                        k2 = (
+                            _clean_plain_text(dr["era"] or ""),
+                            _clean_plain_text(dr["name"] or ""),
+                            _clean_plain_text(dr["track_type"] or ""),
+                        )
+                        target = unique_t2.get(k2)
+                    if target is None:
+                        k3 = (
+                            _clean_plain_text(dr["era"] or ""),
+                            _clean_plain_text(dr["name"] or ""),
+                        )
+                        target = unique_t3.get(k3)
+                    if target is None and db_urls:
+                        for u in db_urls:
+                            hit = unique_by_url.get(_norm_url(str(u)))
+                            if hit is not None:
+                                target = hit
+                                break
+                    if target is None:
+                        tlen = (dr["track_length"] or "").strip()
+                        if tlen:
+                            target = unique_t4_len.get((_clean_plain_text(dr["name"] or ""), tlen))
+                    if target is None:
+                        k4b = (
+                            _norm_clean_title(dr["era"] or ""),
+                            _norm_clean_title(dr["name"] or ""),
+                        )
+                        target = unique_t4_base.get(k4b)
+
+                    if target is None:
                         continue
-                    target = unique_rel_by_key.get(cur_key)
-                    if target is not None and target.sheet_row != cur_srow:
+                    new_gk = released_song_key(target.era, target.name, target.track_type)
+                    if (
+                        target.sheet_row != cur_srow
+                        or new_gk != cur_gk
+                        or (dr["name"] or "") != target.name
+                        or (dr["era"] or "") != target.era
+                    ):
+                        merged_urls = list(dict.fromkeys([*db_urls, *target.all_urls]))
                         drift_updates.append(
-                            (target.sheet_row, f"song:released:row:{target.sheet_row}", int(dr["id"]))
+                            (
+                                target.sheet_row,
+                                new_gk,
+                                target.era,
+                                target.name,
+                                target.full_name_cell,
+                                target.notes,
+                                target.track_length,
+                                target.track_type,
+                                target.quality,
+                                json.dumps(merged_urls, ensure_ascii=False),
+                                int(dr["id"]),
+                            )
                         )
                 if drift_updates:
                     with db.conn:
                         db.conn.executemany(
-                            "UPDATE tracks SET sheet_row = ?, group_key = ? WHERE id = ?",
+                            "UPDATE tracks SET sheet_row = ?, group_key = ?, era = ?, name = ?, "
+                            "full_name_cell = ?, notes = ?, track_length = ?, track_type = ?, "
+                            "quality = ?, all_urls_json = ? WHERE id = ?",
                             drift_updates,
                         )
 
@@ -453,7 +557,7 @@ async def sync_sheet(
                 }
                 with db._lock:
                     existing_rows = db.conn.execute(
-                        "SELECT id, sheet_row, source_key, name, era, sheet_tab, available_length, download_source "
+                        "SELECT id, sheet_row, group_key, source_key, name, era, sheet_tab, available_length, download_source "
                         "FROM tracks WHERE status = 'indexed' AND sheet_tab = ?",
                         (tab_name,),
                     ).fetchall()
@@ -472,9 +576,9 @@ async def sync_sheet(
                         continue
                     if r["source_key"] in active_keys:
                         continue
-                    if (
-                        tab_name == "Released"
-                        and int(r["sheet_row"] or 0) in active_released_rows
+                    if tab_name == "Released" and (
+                        int(r["sheet_row"] or 0) in active_released_rows
+                        or (r["group_key"] or "") in active_released_group_keys
                     ):
                         continue
                     if _norm_clean_title(r["name"] or "") in unready_norm_names:

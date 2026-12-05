@@ -36,8 +36,11 @@ from .fast_index import (
 )
 from .sheet import (
     TrackEntry,
+    _clean_plain_text,
+    _extract_version_num,
     is_released_file_export,
     match_export_to_released,
+    released_song_key,
 )
 
 
@@ -95,6 +98,19 @@ def _shares_song_identity(meta_a: sqlite3.Row, meta_b: sqlite3.Row) -> bool:
     toks_a = _norm_name_tokens(meta_a["full_name_cell"] or meta_a["name"])
     toks_b = _norm_name_tokens(meta_b["full_name_cell"] or meta_b["name"])
     return bool(toks_a & toks_b)
+
+
+def _is_same_released_version(meta_a: sqlite3.Row, meta_b: sqlite3.Row) -> bool:
+    """Return True only when two Released rows represent the same song and version."""
+    va = _extract_version_num(meta_a["name"] or "")
+    vb = _extract_version_num(meta_b["name"] or "")
+    if va is not None and vb is not None and va != vb:
+        return False
+    na = _clean_plain_text(meta_a["name"] or "")
+    nb = _clean_plain_text(meta_b["name"] or "")
+    if na and na == nb:
+        return True
+    return _shares_song_identity(meta_a, meta_b)
 
 
 def _is_cross_tab_duplicate(
@@ -993,7 +1009,7 @@ class FingerprintDB:
             self.conn.execute("DROP TABLE IF EXISTS _del_track_ids")
 
     def dedupe_released_rows(self) -> int:
-        """Keep only the single best indexed track per Released sheet_row."""
+        """Keep only the single best indexed track per Released song (identity-safe)."""
         src_rank = {
             "local_rip": 6,
             "pillows_download": 5,
@@ -1003,60 +1019,107 @@ class FingerprintDB:
             "ytdlp": 1,
         }
         with self._lock:
-            dup_rows = self.conn.execute(
-                "SELECT sheet_row FROM tracks "
-                "WHERE status = 'indexed' AND sheet_tab = 'Released' AND sheet_row > 0 "
-                "GROUP BY sheet_row HAVING COUNT(*) > 1"
+            rows = self.conn.execute(
+                "SELECT id, sheet_row, era, name, full_name_cell, track_type, group_key, "
+                "download_source, duration_sec, fingerprint_count, all_urls_json "
+                "FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Released'"
             ).fetchall()
-            if not dup_rows:
+            if len(rows) < 2:
                 return 0
 
-            dup_ids: set[int] = set()
-            winner_updates: list[tuple[str, str, int]] = []
-            for dr in dup_rows:
-                srow = int(dr["sheet_row"])
-                group = self.conn.execute(
-                    "SELECT id, download_source, duration_sec, fingerprint_count, all_urls_json "
-                    "FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Released' AND sheet_row = ?",
-                    (srow,),
-                ).fetchall()
-                ranked = sorted(
-                    group,
-                    key=lambda r: (
-                        1 if (r["download_source"] or "") == "local_rip" else 0,
-                        1 if float(r["duration_sec"] or 0.0) > 45.0 else 0,
-                        src_rank.get(r["download_source"] or "", 0),
-                        float(r["duration_sec"] or 0.0),
-                        int(r["fingerprint_count"] or 0),
-                        -int(r["id"]),
-                    ),
-                    reverse=True,
-                )
-                winner = ranked[0]
-                merged_urls: list[str] = []
-                for item in ranked:
-                    try:
-                        u = json.loads(item["all_urls_json"] or "[]")
-                        if isinstance(u, list):
-                            merged_urls.extend(u)
-                    except json.JSONDecodeError:
-                        pass
-                merged_urls = list(dict.fromkeys(merged_urls))
-                winner_updates.append(
-                    (
-                        f"song:released:row:{srow}",
-                        json.dumps(merged_urls, ensure_ascii=False),
-                        int(winner["id"]),
-                    )
-                )
-                for loser in ranked[1:]:
-                    dup_ids.add(int(loser["id"]))
+            # Group candidates that share a sheet_row OR share a stable Released group_key,
+            # then sub-cluster by actual song+version identity so unrelated songs (or [V1] vs [V2])
+            # colliding on a drifted sheet_row are never deleted.
+            buckets: dict[str, list[sqlite3.Row]] = defaultdict(list)
+            for r in rows:
+                srow = int(r["sheet_row"] or 0)
+                gk = (r["group_key"] or "").strip()
+                if gk.startswith("song:released:") and not gk.startswith("song:released:row:"):
+                    buckets[f"gk:{gk}"].append(r)
+                elif srow > 0:
+                    buckets[f"row:{srow}"].append(r)
 
-            with self.conn:
-                self.conn.executemany(
-                    "UPDATE tracks SET group_key = ?, link_index = 1, link_count = 1, all_urls_json = ? WHERE id = ?",
-                    winner_updates,
-                )
+            # Also check any rows that share a sheet_row across different group_keys
+            by_srow: dict[int, list[sqlite3.Row]] = defaultdict(list)
+            for r in rows:
+                srow = int(r["sheet_row"] or 0)
+                if srow > 0:
+                    by_srow[srow].append(r)
+            for srow, grp in by_srow.items():
+                if len(grp) > 1:
+                    key = f"srow:{srow}"
+                    buckets[key] = grp
+
+            dup_ids: set[int] = set()
+            winner_updates: dict[int, tuple[str, str, int]] = {}
+            processed_pairs: set[frozenset[int]] = set()
+
+            for grp in buckets.values():
+                live = [r for r in grp if int(r["id"]) not in dup_ids]
+                if len(live) < 2:
+                    continue
+                # Partition live rows into identity-verified clusters
+                clusters: list[list[sqlite3.Row]] = []
+                for item in live:
+                    placed = False
+                    for cl in clusters:
+                        if _is_same_released_version(cl[0], item):
+                            cl.append(item)
+                            placed = True
+                            break
+                    if not placed:
+                        clusters.append([item])
+
+                for cl in clusters:
+                    if len(cl) < 2:
+                        continue
+                    pair_sig = frozenset(int(x["id"]) for x in cl)
+                    if pair_sig in processed_pairs:
+                        continue
+                    processed_pairs.add(pair_sig)
+
+                    ranked = sorted(
+                        cl,
+                        key=lambda r: (
+                            1 if (r["download_source"] or "") == "local_rip" else 0,
+                            1 if float(r["duration_sec"] or 0.0) > 45.0 else 0,
+                            src_rank.get(r["download_source"] or "", 0),
+                            float(r["duration_sec"] or 0.0),
+                            int(r["fingerprint_count"] or 0),
+                            -int(r["id"]),
+                        ),
+                        reverse=True,
+                    )
+                    winner = ranked[0]
+                    merged_urls: list[str] = []
+                    for item in ranked:
+                        try:
+                            u = json.loads(item["all_urls_json"] or "[]")
+                            if isinstance(u, list):
+                                merged_urls.extend(u)
+                        except json.JSONDecodeError:
+                            pass
+                    merged_urls = list(dict.fromkeys(merged_urls))
+                    stable_gk = released_song_key(
+                        winner["era"] or "",
+                        winner["name"] or "",
+                        winner["track_type"] or "",
+                    )
+                    wid = int(winner["id"])
+                    winner_updates[wid] = (
+                        stable_gk,
+                        json.dumps(merged_urls, ensure_ascii=False),
+                        wid,
+                    )
+                    for loser in ranked[1:]:
+                        dup_ids.add(int(loser["id"]))
+
+            if winner_updates:
+                with self.conn:
+                    self.conn.executemany(
+                        "UPDATE tracks SET group_key = ?, link_index = 1, link_count = 1, all_urls_json = ? WHERE id = ?",
+                        list(winner_updates.values()),
+                    )
             if dup_ids:
                 self.delete_tracks_bulk(dup_ids)
             return len(dup_ids)
@@ -1240,7 +1303,7 @@ class FingerprintDB:
                             matched.leak_date,
                             matched.track_type,
                             matched.quality,
-                            f"song:released:row:{matched.sheet_row}",
+                            released_song_key(matched.era, matched.name, matched.track_type),
                             json.dumps(merged_urls, ensure_ascii=False),
                             uid,
                         ),

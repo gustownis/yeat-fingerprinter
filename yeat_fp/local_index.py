@@ -16,7 +16,7 @@ from .config import RELEASED_SHEET_GID, get_db_path, get_sheet_id
 from .db import FingerprintDB
 from .downloader import decode_audio_to_pcm
 from .fingerprint import fingerprint_pcm
-from .sheet import TrackEntry, fetch_all_released_yeat_rows
+from .sheet import TrackEntry, fetch_all_released_yeat_rows, released_song_key
 
 AUDIO_EXTS = frozenset({".flac", ".m4a", ".mp3", ".wav", ".alac", ".ogg", ".opus"})
 _TRACK_PREFIX_RE = re.compile(r"^\s*(?:\d{1,2}-)?\d{1,2}\.\s+")
@@ -242,8 +242,11 @@ async def index_local_folders(
             matched = match_to_released_entry(title, album, released_rows)
             if matched is not None:
                 matched_to_sheet += 1
+                stable_gk = released_song_key(
+                    matched.era, matched.name, matched.track_type
+                )
                 entry = TrackEntry(
-                    source_key=f"local:released:{matched.sheet_row}",
+                    source_key=f"local:{stable_gk}",
                     sheet_row=matched.sheet_row,
                     era=matched.era,
                     name=matched.name,
@@ -260,7 +263,7 @@ async def index_local_folders(
                     primary_url=matched.primary_url,
                     sheet_tab="Released",
                     sheet_gid=gid,
-                    group_key=f"song:released:row:{matched.sheet_row}",
+                    group_key=stable_gk,
                     link_index=1,
                     link_count=1,
                     all_urls=list(matched.all_urls),

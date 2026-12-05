@@ -685,7 +685,8 @@ class TestFingerprintAndDB(unittest.TestCase):
                     "SELECT source_key, group_key, link_index, link_count, all_urls_json FROM tracks"
                 ).fetchone()
                 self.assertEqual(row["source_key"], "local:proj_lyfestyle")
-                self.assertEqual(row["group_key"], "song:released:row:728")
+                self.assertTrue(row["group_key"].startswith("song:released:"))
+                self.assertNotIn(":row:", row["group_key"])
                 self.assertEqual(row["link_index"], 1)
                 self.assertEqual(row["link_count"], 1)
                 self.assertIn("1" * 32, row["all_urls_json"])
@@ -860,6 +861,148 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(rows[707]["source_key"], "pillows:" + ("5" * 32))
                 self.assertEqual(rows[707]["download_source"], "pillows_get")
                 self.assertEqual(rows[707]["sheet_tab"], "Released")
+
+    def test_sync_survives_row_insertion_at_top_of_released_sheet(self) -> None:
+        from yeat_fp.sheet import released_song_key
+
+        song_talk = _make_song(seed=971, duration_sec=20.0)
+        song_v1 = _make_song(seed=972, duration_sec=20.0)
+        song_v2 = _make_song(seed=973, duration_sec=20.0)
+        song_other = _make_song(seed=974, duration_sec=20.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "shift_safe.db"
+
+            # Seed DB at original row numbers:
+            # row 554: Talk (local_rip), row 706: BË QUIET [V1] (physical),
+            # row 707: BË QUIET [V2] (ytdlp_yt_fallback), row 708: THE COSTËS (pillows)
+            e_talk = _dummy_entry(1, "Talk")
+            e_talk.sheet_tab = "Released"
+            e_talk.sheet_row = 554
+            e_talk.era = "Lyfë"
+            e_talk.track_type = "EP Track"
+            e_talk.available_length = "Released"
+            e_talk.source_key = f"local:{released_song_key('Lyfë', 'Talk', 'EP Track')}"
+            e_talk.group_key = released_song_key("Lyfë", "Talk", "EP Track")
+            e_talk.all_urls = ["https://open.spotify.com/track/talk123"]
+
+            e_v1 = _dummy_entry(2, "BË QUIET [V1]")
+            e_v1.sheet_tab = "Released"
+            e_v1.sheet_row = 706
+            e_v1.era = "LYFESTYLE"
+            e_v1.track_type = "Album Track"
+            e_v1.available_length = "Released"
+            e_v1.source_key = "pillows:" + ("1" * 32)
+            e_v1.group_key = released_song_key("LYFESTYLE", "BË QUIET [V1]", "Album Track")
+            e_v1.all_urls = ["https://pillows.su/f/" + ("1" * 32)]
+
+            e_v2 = _dummy_entry(3, "BË QUIET [V2]")
+            e_v2.sheet_tab = "Released"
+            e_v2.sheet_row = 707
+            e_v2.era = "LYFESTYLE"
+            e_v2.track_type = "Album Track"
+            e_v2.available_length = "Released"
+            e_v2.source_key = "ytdlp:be_quiet_v2"
+            e_v2.group_key = released_song_key("LYFESTYLE", "BË QUIET [V2]", "Album Track")
+            e_v2.all_urls = ["https://soundcloud.com/lilyeat/be-quiet"]
+
+            e_other = _dummy_entry(4, "THE COSTËS")
+            e_other.sheet_tab = "Released"
+            e_other.sheet_row = 708
+            e_other.era = "LYFESTYLE"
+            e_other.track_type = "Album Track"
+            e_other.available_length = "Released"
+            e_other.source_key = "pillows:" + ("4" * 32)
+            e_other.group_key = released_song_key("LYFESTYLE", "THE COSTËS", "Album Track")
+            e_other.all_urls = ["https://pillows.su/f/" + ("4" * 32)]
+
+            with FingerprintDB(db_path) as db:
+                db.upsert_indexed_track(e_talk, "local_rip", 20.0, fingerprint_pcm(song_talk))
+                db.upsert_indexed_track(e_v1, "pillows_get", 20.0, fingerprint_pcm(song_v1))
+                db.upsert_indexed_track(e_v2, "ytdlp_yt_fallback", 20.0, fingerprint_pcm(song_v2))
+                db.upsert_indexed_track(e_other, "pillows_get", 20.0, fingerprint_pcm(song_other))
+
+                # Also verify dedupe_released_rows NEVER deletes distinct songs/versions colliding on a row
+                with db.conn:
+                    db.conn.execute(
+                        "UPDATE tracks SET sheet_row = 707 WHERE source_key = ?",
+                        (e_v1.source_key,),
+                    )
+                self.assertEqual(db.dedupe_released_rows(), 0)
+                self.assertEqual(db.stats()["indexed_tracks"], 4)
+                with db.conn:
+                    db.conn.execute(
+                        "UPDATE tracks SET sheet_row = 706 WHERE source_key = ?",
+                        (e_v1.source_key,),
+                    )
+
+            # Now simulate inserting 1 row at the top of the Released sheet (+1 shift:
+            # Talk 554->555, BË QUIET [V1] 706->707 (old row of [V2]!), [V2] 707->708, THE COSTËS 708->709)
+            def _shifted(src: TrackEntry, delta: int) -> TrackEntry:
+                return TrackEntry(
+                    source_key=src.source_key,
+                    sheet_row=src.sheet_row + delta,
+                    era=src.era,
+                    name=src.name,
+                    full_name_cell=src.full_name_cell,
+                    notes=src.notes,
+                    track_length=src.track_length,
+                    file_date=src.file_date,
+                    first_preview=src.first_preview,
+                    leak_date=src.leak_date,
+                    og_file_leak_date=src.og_file_leak_date,
+                    track_type=src.track_type,
+                    available_length=src.available_length,
+                    quality=src.quality,
+                    primary_url=src.primary_url,
+                    sheet_tab=src.sheet_tab,
+                    sheet_gid=src.sheet_gid,
+                    group_key=src.group_key,
+                    all_urls=list(src.all_urls),
+                )
+
+            shifted_all = [_shifted(e, 1) for e in (e_talk, e_v1, e_v2, e_other)]
+            # Note: Talk on the sheet has ytdlp/Spotify key, NOT local:*
+            sheet_talk = _shifted(e_talk, 1)
+            sheet_talk.source_key = "ytdlp:sc_talk"
+            rel_parse = SheetParseResult(
+                entries=[sheet_talk, shifted_all[1], shifted_all[2], shifted_all[3]],
+                excluded_non_yeat=[],
+                skipped_no_link=[],
+                total_matching_length=4,
+            )
+            unrel_parse = SheetParseResult(
+                entries=[],
+                excluded_non_yeat=[],
+                skipped_no_link=[],
+                total_matching_length=0,
+                released_exports=[],
+            )
+
+            with mock.patch("yeat_fp.sync.fetch_unreleased_tracks", return_value=unrel_parse), mock.patch(
+                "yeat_fp.sync.fetch_released_tracks", return_value=rel_parse
+            ), mock.patch(
+                "yeat_fp.sync.fetch_all_released_yeat_rows", return_value=shifted_all
+            ):
+                summary = asyncio.run(
+                    sync_sheet(db_path=db_path, tab="all", show_progress=False)
+                )
+
+            self.assertEqual(summary.newly_indexed, 0)
+            self.assertEqual(summary.pruned_stale, 0)
+            with FingerprintDB(db_path) as db:
+                by_name = {
+                    r["name"]: (int(r["sheet_row"]), r["source_key"])
+                    for r in db.conn.execute(
+                        "SELECT name, sheet_row, source_key FROM tracks WHERE status='indexed'"
+                    ).fetchall()
+                }
+                self.assertEqual(len(by_name), 4)
+                self.assertEqual(by_name["Talk"][0], 555)
+                self.assertEqual(by_name["Talk"][1], e_talk.source_key)
+                self.assertEqual(by_name["BË QUIET [V1]"][0], 707)
+                self.assertEqual(by_name["BË QUIET [V2]"][0], 708)
+                self.assertEqual(by_name["THE COSTËS"][0], 709)
 
 
 if __name__ == "__main__":

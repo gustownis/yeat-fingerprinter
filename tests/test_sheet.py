@@ -19,6 +19,7 @@ from yeat_fp.sheet import (
     parse_all_released_yeat_rows,
     parse_released_csv,
     parse_unreleased_csv,
+    released_song_key,
 )
 
 
@@ -186,7 +187,10 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual(res.entries[0].available_length, "Released")
         self.assertEqual(res.entries[0].era, "2 Alivë")
         self.assertEqual(res.entries[0].source_key, f"pillows:{pid}")
-        self.assertEqual(res.entries[0].group_key, "song:released:row:4")
+        self.assertEqual(
+            res.entries[0].group_key,
+            released_song_key("2 Alivë", "Poppin", "Album Track"),
+        )
         self.assertEqual(res.entries[0].link_index, 1)
         self.assertEqual(res.entries[0].link_count, 1)
         self.assertEqual(
