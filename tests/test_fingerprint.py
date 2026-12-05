@@ -1004,6 +1004,46 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(by_name["BË QUIET [V2]"][0], 708)
                 self.assertEqual(by_name["THE COSTËS"][0], 709)
 
+    def test_ultra_short_subhop_phase_and_sped_up_recovery(self) -> None:
+        song_a = _make_song(seed=1011, duration_sec=24.0)
+        song_b = _make_song(seed=1012, duration_sec=24.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "short_clips.db"
+            with YeatFingerprinter(db_path) as fp:
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(1, "Swërved It"), "pillows_get", 24.0, fingerprint_pcm(song_a)
+                )
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(2, "Other Track"), "pillows_get", 24.0, fingerprint_pcm(song_b)
+                )
+                fp.db.build_fast_index()
+
+                # 1) 1.2s clip deliberately cut out-of-phase (+128 samples off STFT hop grid) + mild noise
+                rng = np.random.default_rng(77)
+                start_samp = int(8.0 * SAMPLE_RATE) + 128
+                short_seg = song_a[start_samp : start_samp + int(1.2 * SAMPLE_RATE)].copy()
+                short_seg += rng.normal(0.0, 0.015, size=short_seg.size).astype(np.float32)
+                resp = fp.identify_pcm(short_seg, top_k=3)
+                self.assertTrue(resp.matched)
+                assert resp.best is not None
+                self.assertEqual(resp.best.name, "Swërved It")
+
+                # 2) 1.8s sped-up clip (1.15x) recovers below the old 3.0s cutoff
+                fast_song = resample_for_speed(song_a, 1.0 / 1.15)
+                s_fast = int(6.0 * SAMPLE_RATE)
+                short_fast = fast_song[s_fast : s_fast + int(1.8 * SAMPLE_RATE)]
+                resp_fast = fp.identify_pcm(short_fast, top_k=3)
+                self.assertTrue(resp_fast.matched)
+                assert resp_fast.best is not None
+                self.assertEqual(resp_fast.best.name, "Swërved It")
+                self.assertAlmostEqual(resp_fast.speed_factor, 1.15, delta=0.04)
+
+                # 3) Pure random noise 1.2s clip must NOT false-positive
+                noise = rng.normal(0.0, 0.25, size=int(1.2 * SAMPLE_RATE)).astype(np.float32)
+                resp_noise = fp.identify_pcm(noise, top_k=3)
+                self.assertFalse(resp_noise.matched)
+
 
 if __name__ == "__main__":
     unittest.main()

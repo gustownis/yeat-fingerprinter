@@ -28,6 +28,7 @@ from .fingerprint import (
     extract_peaks,
     fingerprint_pcm,
     fingerprint_pcm_half_hop,
+    fingerprint_pcm_phase,
     generate_landmarks,
     generate_landmarks_pitch_shifted,
     generate_landmarks_speed_scaled,
@@ -38,6 +39,23 @@ from .fingerprint import (
 )
 
 _TIMELINE_COARSE_SPEEDS = (1.15, 0.85, 1.10, 0.90, 1.20, 1.05, 0.95, 1.12)
+# Van der Corput ordering over HOP_LENGTH=512: tries half-hop, quarter-hops, then eighth-hops.
+_SHORT_CLIP_PHASES = (
+    HOP_LENGTH // 2,
+    HOP_LENGTH // 4,
+    (3 * HOP_LENGTH) // 4,
+    0,
+    HOP_LENGTH // 8,
+    (3 * HOP_LENGTH) // 8,
+    (5 * HOP_LENGTH) // 8,
+    (7 * HOP_LENGTH) // 8,
+)
+_QUARTER_HOP_PHASES = (
+    HOP_LENGTH // 2,
+    HOP_LENGTH // 4,
+    (3 * HOP_LENGTH) // 4,
+    0,
+)
 
 
 def _slice_landmarks(
@@ -296,46 +314,154 @@ class YeatFingerprinter:
                         span_matched = bool(span_cands and span_cands[0].is_confident)
                         _consider(span_matched, span_cands, len(span_lms), span_start)
 
-        # 3. Query-only half-hop + dense peak / pre-emphasis recovery on hard snippets.
+        # 3. Query-only sub-hop multi-phase + dense peak / pre-emphasis recovery.
         fallback_windows: list[tuple[Any, float]] = []
-        if not best_matched and duration_sec >= 2.0:
+        if not best_matched and duration_sec >= 0.5:
             max_fb_win = 2 if duration_sec >= 28.0 else 1
             fallback_windows = pick_top_energy_windows(pcm, 14.0, max_windows=max_fb_win)
+            is_short = duration_sec <= 8.0
             for win_pcm, win_offset in fallback_windows:
-                hh_lms = fingerprint_pcm_half_hop(win_pcm)
-                if hh_lms:
-                    hh_cands = self.db.identify(hh_lms, top_k=top_k)
-                    hh_matched = bool(hh_cands and hh_cands[0].is_confident)
-                    _consider(hh_matched, hh_cands, len(hh_lms), win_offset)
-                if best_matched:
-                    break
-                pe_peaks = extract_peaks(preemphasize_pcm(win_pcm), peak_percentile=60.0)
-                pe_lms = generate_landmarks(pe_peaks, fan_out=7)
-                if pe_lms:
-                    pe_cands = self.db.identify(pe_lms, top_k=top_k)
-                    pe_matched = bool(pe_cands and pe_cands[0].is_confident)
-                    _consider(pe_matched, pe_cands, len(pe_lms), win_offset)
-                if best_matched:
-                    break
+                if is_short:
+                    raw_union: list[tuple[int, int]] = []
+                    quarter_set = set(_QUARTER_HOP_PHASES)
+                    for ph in _SHORT_CLIP_PHASES:
+                        ph_lms = fingerprint_pcm_phase(
+                            win_pcm,
+                            ph,
+                            peak_percentile=55.0,
+                            neighborhood=(7, 9),
+                            fan_out=8,
+                        )
+                        if not ph_lms:
+                            continue
+                        if ph in quarter_set:
+                            raw_union.extend(ph_lms)
+                        ph_cands = self.db.identify(ph_lms, top_k=top_k)
+                        ph_matched = bool(ph_cands and ph_cands[0].is_confident)
+                        _consider(ph_matched, ph_cands, len(ph_lms), win_offset)
+                        if best_matched:
+                            break
+                    if best_matched:
+                        break
+
+                    pe_pcm = preemphasize_pcm(win_pcm)
+                    pe_union: list[tuple[int, int]] = []
+                    for ph in _QUARTER_HOP_PHASES:
+                        pe_lms = fingerprint_pcm_phase(
+                            pe_pcm,
+                            ph,
+                            peak_percentile=55.0,
+                            neighborhood=(7, 9),
+                            fan_out=8,
+                        )
+                        if not pe_lms:
+                            continue
+                        pe_union.extend(pe_lms)
+                        pe_cands = self.db.identify(pe_lms, top_k=top_k)
+                        pe_matched = bool(pe_cands and pe_cands[0].is_confident)
+                        _consider(pe_matched, pe_cands, len(pe_lms), win_offset)
+                        if best_matched:
+                            break
+                    if best_matched:
+                        break
+
+                    # Pool coherent weak hits across quarter-hop phases (strict confirmation).
+                    for union_lms in (raw_union, pe_union):
+                        if not union_lms:
+                            continue
+                        u_cands = self.db.identify(union_lms, top_k=top_k)
+                        if not u_cands:
+                            continue
+                        u_top = u_cands[0]
+                        u_t2 = u_cands[1].aligned_hits if len(u_cands) > 1 else 0
+                        u_ratio = u_top.aligned_hits / max(1, u_t2)
+                        u_strict_ok = u_top.is_confident and (
+                            u_top.accuracy_pct >= 35.0
+                            or (u_top.aligned_hits >= 16 and u_ratio >= 2.2)
+                        )
+                        _consider(u_strict_ok, u_cands, len(union_lms), win_offset)
+                        if best_matched:
+                            break
+                    if best_matched:
+                        break
+                else:
+                    for ph in (HOP_LENGTH // 2, HOP_LENGTH // 4, (3 * HOP_LENGTH) // 4):
+                        hh_lms = (
+                            fingerprint_pcm_half_hop(win_pcm)
+                            if ph == HOP_LENGTH // 2
+                            else fingerprint_pcm_phase(
+                                win_pcm,
+                                ph,
+                                peak_percentile=60.0,
+                                neighborhood=(9, 11),
+                                fan_out=7,
+                            )
+                        )
+                        if hh_lms:
+                            hh_cands = self.db.identify(hh_lms, top_k=top_k)
+                            hh_matched = bool(hh_cands and hh_cands[0].is_confident)
+                            _consider(hh_matched, hh_cands, len(hh_lms), win_offset)
+                        if best_matched:
+                            break
+                    if best_matched:
+                        break
+                    pe_peaks = extract_peaks(preemphasize_pcm(win_pcm), peak_percentile=60.0)
+                    pe_lms = generate_landmarks(pe_peaks, fan_out=7)
+                    if pe_lms:
+                        pe_cands = self.db.identify(pe_lms, top_k=top_k)
+                        pe_matched = bool(pe_cands and pe_cands[0].is_confident)
+                        _consider(pe_matched, pe_cands, len(pe_lms), win_offset)
+                    if best_matched:
+                        break
 
         # 4. Sped-up / slowed fallback search over up to 2 non-overlapping candidate windows.
         speed_windows: list[tuple[Any, float]] = []
-        if not best_matched and (speed_search or pitch_search) and duration_sec >= 3.0:
+        if not best_matched and (speed_search or pitch_search) and duration_sec >= 1.5:
             max_sp_win = 2 if duration_sec >= 28.0 else 1
             speed_windows = pick_top_energy_windows(pcm, 12.0, max_windows=max_sp_win)
+
+        short_mod_guard = duration_sec < 4.0
+
+        def _query_speed_slice(adj_pcm: Any) -> tuple[bool, list[MatchResult], int]:
+            if short_mod_guard:
+                best_m = False
+                best_c: list[MatchResult] = []
+                best_n = 0
+                for ph in (0, HOP_LENGTH // 2):
+                    sub = adj_pcm[ph:] if (ph > 0 and len(adj_pcm) > ph + 1024) else adj_pcm
+                    lms = fingerprint_pcm(sub)
+                    cands = self.db.identify(lms, top_k=top_k)
+                    if not cands:
+                        continue
+                    t1 = cands[0]
+                    t2 = cands[1].aligned_hits if len(cands) > 1 else 0
+                    strict_ok = t1.is_confident and (
+                        t1.accuracy_pct >= 35.0
+                        or (t1.aligned_hits >= 14 and t1.aligned_hits / max(1, t2) >= 2.2)
+                    )
+                    if not best_c or (strict_ok, t1.accuracy_pct, t1.aligned_hits) > (
+                        best_m,
+                        best_c[0].accuracy_pct,
+                        best_c[0].aligned_hits,
+                    ):
+                        best_m, best_c, best_n = strict_ok, cands, len(lms)
+                    if best_m:
+                        break
+                return best_m, best_c, best_n
+            return self._query_slice(adj_pcm, top_k)
 
         if not best_matched and speed_search and speed_windows:
             for win_pcm, win_offset in speed_windows:
                 for speed in SPEED_SEARCH_GRID:
                     adj = resample_for_speed(win_pcm, speed)
-                    m, cands, lms = self._query_slice(adj, top_k)
+                    m, cands, lms = _query_speed_slice(adj)
                     if m and cands:
                         _consider(m, cands, lms, win_offset, speed=speed)
                         if cands[0].accuracy_pct < 65.0:
                             for delta in (-0.02, 0.02):
                                 fine_speed = round(speed + delta, 2)
                                 adj_f = resample_for_speed(win_pcm, fine_speed)
-                                mf, cands_f, lms_f = self._query_slice(adj_f, top_k)
+                                mf, cands_f, lms_f = _query_speed_slice(adj_f)
                                 if mf and cands_f:
                                     _consider(
                                         mf, cands_f, lms_f, win_offset, speed=fine_speed
@@ -347,13 +473,25 @@ class YeatFingerprinter:
         # 5. Pitch-only shift fallback (copyright-evasion uploads without tempo change).
         if not best_matched and pitch_search and speed_windows:
             for win_pcm, win_offset in speed_windows:
-                win_peaks = extract_peaks(win_pcm)
+                win_peaks = (
+                    extract_peaks(win_pcm, peak_percentile=60.0, neighborhood=(7, 9))
+                    if short_mod_guard
+                    else extract_peaks(win_pcm)
+                )
                 for st in PITCH_SEARCH_SEMITONES:
                     lm = generate_landmarks_pitch_shifted(win_peaks, st)
                     if not lm:
                         continue
                     cands = self.db.identify(lm, top_k=top_k)
                     if cands and cands[0].is_confident:
+                        if short_mod_guard:
+                            t1 = cands[0]
+                            t2 = cands[1].aligned_hits if len(cands) > 1 else 0
+                            if not (
+                                t1.accuracy_pct >= 35.0
+                                or (t1.aligned_hits >= 14 and t1.aligned_hits / max(1, t2) >= 2.2)
+                            ):
+                                continue
                         _consider(True, cands, len(lm), win_offset, pitch=st)
                         break
                 if best_matched:

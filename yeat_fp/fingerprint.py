@@ -144,6 +144,22 @@ def preemphasize_pcm(pcm: np.ndarray, coeff: float = 0.85) -> np.ndarray:
     return out
 
 
+def fingerprint_pcm_phase(
+    pcm: np.ndarray,
+    phase_samples: int,
+    *,
+    peak_percentile: float = 55.0,
+    neighborhood: tuple[int, int] = (7, 9),
+    fan_out: int = 8,
+) -> list[tuple[int, int]]:
+    """Extract query landmarks at an explicit sub-hop sample offset and peak density."""
+    shifted = pcm[phase_samples:] if (phase_samples > 0 and pcm.size > phase_samples + N_FFT) else pcm
+    peaks = extract_peaks(
+        shifted, peak_percentile=peak_percentile, neighborhood=neighborhood
+    )
+    return generate_landmarks(peaks, fan_out=fan_out)
+
+
 def fingerprint_pcm_half_hop(
     pcm: np.ndarray, *, peak_percentile: float = 60.0, fan_out: int = 7
 ) -> list[tuple[int, int]]:
