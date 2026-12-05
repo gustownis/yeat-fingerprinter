@@ -31,14 +31,38 @@ _YEAT_FEAT_RE = re.compile(
 )
 _UNTITLED_RE = re.compile(r"^(?:[^\w?]*\?\?\?|.*-\s*\?\?\?)")
 _CREDIT_PAREN_RE = re.compile(r"^\((?:prod\.?|feat\.?|ft\.?|with\b)", re.IGNORECASE)
+_FILENAME_LINE_RE = re.compile(
+    r"^(?:og filename|alternate filename|possible og filename|digital download filename)",
+    re.IGNORECASE,
+)
 _EXPORT_NOTE_RE = re.compile(
-    r"(?:og file for|pre-mp3cut\.net export of|master file for|rich keller master for|"
-    r"final [^\n.]{0,35}master(?: file)? for|master for track \d|og file for track \d)",
+    r"(?:og file for|pre-mp3cut\.net export of|master(?: file)? (?:for|of)\b|"
+    r"used in the [^\n.]{0,60}digital (?:album|ep|deluxe))",
+    re.IGNORECASE,
+)
+_DEMO_EXPORT_NOTE_RE = re.compile(
+    r"\bog file for (?:track \d+|single\b)",
+    re.IGNORECASE,
+)
+_ALT_MASTER_EXCLUDE_RE = re.compile(
+    r"\b(?:with an alternate mix|missing from the final version|with no outro|"
+    r"unused [^\n.]{0,25}master|removed from the (?:final )?tracklist|"
+    r"ultimately scrapped|was scrapped)\b",
     re.IGNORECASE,
 )
 _VER_BRACKET_RE = re.compile(r"\[v\d+\]", re.IGNORECASE)
+_VER_NUM_RE = re.compile(r"\[v(\d+)\]", re.IGNORECASE)
 _ANY_CREDIT_RE = re.compile(r"\((?:prod\.?|feat\.?|ft\.?|with\b)[^)]*\)", re.IGNORECASE)
-_QUOTED_NOTE_RE = re.compile(r'["“]([^"”]{2,60})["”]')
+_QUOTED_NOTE_RE = re.compile(r'["“]([^"”]{1,80})["”]')
+_ORIG_TITLED_RE = re.compile(
+    r"(?:originally|formerly|also)\s+(?:titled|called|named|known as)\s+[\"“][^\"”]+[\"”]",
+    re.IGNORECASE,
+)
+_BY_ARTIST_RE = re.compile(
+    r"\bby\s+([A-Za-z0-9®$!&.'\- ]{2,35}?)(?:\s+(?:featuring|feat\.?|ft\.?|and\s+Yeat|with\s+Yeat)|[,.]|$)",
+    re.IGNORECASE,
+)
+_MMSS_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})$")
 
 
 @dataclass(slots=True)
@@ -103,28 +127,101 @@ def extract_imgur_code(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _lead_description_sentence(notes: str) -> str:
+    """Return the first prose sentence from Notes, skipping filename headers."""
+    lines = [line.strip() for line in (notes or "").splitlines() if line.strip()]
+    desc_lines = [line for line in lines if not _FILENAME_LINE_RE.match(line)]
+    if not desc_lines:
+        return ""
+    text = desc_lines[0]
+    m = re.search(r'(?:\."|”|\.)(?:\s+|$)', text)
+    return text[: m.end()].strip() if m else text
+
+
+def _parse_mmss_sec(text: str) -> float | None:
+    m = _MMSS_RE.match((text or "").strip())
+    if not m:
+        return None
+    hours = int(m.group(1) or 0)
+    mins = int(m.group(2))
+    secs = int(m.group(3))
+    return float(hours * 3600 + mins * 60 + secs)
+
+
 def is_released_file_export(track_type: str, notes: str) -> bool:
     """Return True when an Unreleased row is just an OG file / final master of a release."""
     tt = (track_type or "").strip().lower()
     if tt == "og file":
         return True
-    if tt in {"master", "og"} and _EXPORT_NOTE_RE.search(notes or ""):
-        return True
+    if tt == "demo":
+        return bool(_DEMO_EXPORT_NOTE_RE.search(_lead_description_sentence(notes)))
+    if tt in {"master", "og"}:
+        if _ALT_MASTER_EXCLUDE_RE.search(notes or ""):
+            return False
+        return bool(_EXPORT_NOTE_RE.search(notes or ""))
     return False
 
 
-def _clean_title_for_match(text: str) -> str:
+def _clean_plain_text(text: str) -> str:
     s = unicodedata.normalize("NFKD", text)
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = _VER_BRACKET_RE.sub("", s)
-    s = _ANY_CREDIT_RE.sub("", s)
     s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
     s = re.sub(r"['\"]", "", s)
     return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
 
 
+def _clean_title_for_match(text: str) -> str:
+    s = _VER_BRACKET_RE.sub("", text)
+    s = _ANY_CREDIT_RE.sub("", s)
+    return _clean_plain_text(s)
+
+
+def _split_artist_prefix(first_line: str) -> tuple[str, str]:
+    if " - " in first_line:
+        art, title = first_line.split(" - ", 1)
+        return _clean_title_for_match(art), _clean_title_for_match(title)
+    return "", _clean_title_for_match(first_line)
+
+
+def _extract_prod_tokens(full_name_cell: str) -> set[str]:
+    tokens: set[str] = set()
+    for m in _PROD_PAREN_RE.findall(full_name_cell or ""):
+        cleaned = _clean_title_for_match(re.sub(r"^\(prod\.?\s*", "", m, flags=re.I))
+        for tok in cleaned.split():
+            if len(tok) >= 3 and tok not in {"yeat", "and", "the"}:
+                tokens.add(tok)
+    return tokens
+
+
+def _collaborator_tokens(artist_clean: str) -> set[str]:
+    """Return non-Yeat artist names split from a cleaned artist prefix."""
+    raw = re.sub(r"\b(?:lil\s+yeat|yeat|and|with|feat|ft)\b", " ", artist_clean)
+    return {tok for tok in raw.split() if len(tok) >= 2}
+
+
+def _extract_version_num(name: str) -> int | None:
+    m = _VER_NUM_RE.search(name or "")
+    return int(m.group(1)) if m else None
+
+
+def _era_similarity(u_era_clean: str, lead_lower: str, r_era_clean: str) -> int:
+    if not r_era_clean:
+        return 0
+    lead_clean = _clean_title_for_match(lead_lower)
+    if re.search(rf"\b{re.escape(r_era_clean)}\b", lead_clean):
+        return 40 + len(r_era_clean)
+    if u_era_clean and r_era_clean == u_era_clean:
+        return 30
+    if u_era_clean and (
+        re.search(rf"\b{re.escape(r_era_clean)}\b", u_era_clean)
+        or re.search(rf"\b{re.escape(u_era_clean)}\b", r_era_clean)
+    ):
+        return 15
+    return 0
+
+
 def extract_title_tokens(full_name_cell: str, notes: str = "") -> set[str]:
-    """Extract normalized title, alt-titles, and quoted release titles."""
+    """Extract normalized title, alt-titles, and lead-sentence quoted release titles."""
     tokens: set[str] = set()
     lines = [line.strip() for line in (full_name_cell or "").splitlines() if line.strip()]
     if lines:
@@ -142,7 +239,8 @@ def extract_title_tokens(full_name_cell: str, notes: str = "") -> set[str]:
                     if tok:
                         tokens.add(tok)
     if notes:
-        for q in _QUOTED_NOTE_RE.findall(notes):
+        lead = _ORIG_TITLED_RE.sub("", _lead_description_sentence(notes))
+        for q in _QUOTED_NOTE_RE.findall(lead):
             tok = _clean_title_for_match(q)
             if tok:
                 tokens.add(tok)
@@ -154,38 +252,175 @@ def match_export_to_released(
     entry_notes: str,
     entry_era: str,
     released_rows: list[TrackEntry],
+    entry_track_length: str = "",
 ) -> TrackEntry | None:
-    """Match an Unreleased OG File / Master / Pre-mp3cut row to its Released row."""
-    toks = extract_title_tokens(entry_name_cell, entry_notes)
-    if not toks:
-        return None
-    u_era = _clean_title_for_match(entry_era)
+    """Match an Unreleased OG File / Master / Pre-mp3cut row to its exact Released row."""
+    notes = entry_notes or ""
+    lead = _lead_description_sentence(notes)
+    lead_no_orig = _ORIG_TITLED_RE.sub("", lead)
+    lead_quoted = [
+        tok
+        for q in _QUOTED_NOTE_RE.findall(lead_no_orig)
+        if (tok := _clean_title_for_match(q))
+    ]
 
-    candidates: list[TrackEntry] = []
+    lines = [line.strip() for line in (entry_name_cell or "").splitlines() if line.strip()]
+    first_line = lines[0] if lines else ""
+    u_artist, u_title_no_art = _split_artist_prefix(first_line)
+    u_first_full = _clean_title_for_match(first_line)
+    u_alt_toks: set[str] = set()
+    for line in lines[1:]:
+        if line.startswith("(") and line.endswith(")") and not _CREDIT_PAREN_RE.match(line):
+            for part in line[1:-1].split(","):
+                tok = _clean_title_for_match(part)
+                if tok:
+                    u_alt_toks.add(tok)
+
+    if not u_artist:
+        m_art = _BY_ARTIST_RE.search(lead)
+        if m_art:
+            cand_art = _clean_title_for_match(m_art.group(1))
+            if cand_art and cand_art not in {"yeat", "lil yeat", "the producer"}:
+                u_artist = cand_art
+
+    u_collab = _collaborator_tokens(u_artist) if u_artist else set()
+    u_prod = _extract_prod_tokens(entry_name_cell)
+    u_era_clean = _clean_title_for_match(entry_era)
+    u_dur = _parse_mmss_sec(entry_track_length)
+    notes_low = notes.lower()
+    lead_low = lead.lower()
+    wants_original_v1 = bool(
+        re.search(
+            r"\b(?:original mix|original version|clean edition|clean version|physical)\b",
+            lead_low,
+        )
+    )
+    wants_digital_final = bool(
+        re.search(
+            r"\b(?:used in the [^\n.]{0,60}digital|final mix|final master|"
+            r"second and final master|streaming mix|master file for)\b",
+            notes_low,
+        )
+        and not wants_original_v1
+    )
+
+    best_score = -10**9
+    best_row: TrackEntry | None = None
+
     for r in released_rows:
-        r_toks = extract_title_tokens(r.full_name_cell or r.name)
-        if toks & r_toks:
-            candidates.append(r)
-
-    if not candidates:
-        return None
-
-    if u_era:
-        era_matches = [
-            c
-            for c in candidates
-            if _clean_title_for_match(c.era) == u_era
-            or (
-                _clean_title_for_match(c.era)
-                and (
-                    _clean_title_for_match(c.era) in u_era
-                    or u_era in _clean_title_for_match(c.era)
-                )
-            )
+        r_lines = [
+            line.strip()
+            for line in (r.full_name_cell or r.name).splitlines()
+            if line.strip()
         ]
-        if era_matches:
-            return era_matches[0]
-    return candidates[0]
+        r_first = r_lines[0] if r_lines else ""
+        r_artist, r_title_no_art = _split_artist_prefix(r_first)
+        r_first_full = _clean_title_for_match(r_first)
+        r_alt_toks: set[str] = set()
+        for line in r_lines[1:]:
+            if line.startswith("(") and line.endswith(")") and not _CREDIT_PAREN_RE.match(line):
+                for part in line[1:-1].split(","):
+                    tok = _clean_title_for_match(part)
+                    if tok:
+                        r_alt_toks.add(tok)
+
+        r_primary = {t for t in (r_first_full, r_title_no_art) if t}
+        r_primary_compact = {t.replace(" ", "") for t in r_primary}
+
+        title_score = 0
+        if lead_quoted:
+            if lead_quoted[0] in r_primary:
+                title_score = 120
+            elif lead_quoted[0].replace(" ", "") in r_primary_compact:
+                title_score = 112
+            elif any(q in r_primary for q in lead_quoted[1:]):
+                title_score = 95
+            elif lead_quoted[0] in r_alt_toks:
+                title_score = 85
+        if title_score == 0:
+            if u_first_full and u_first_full in r_primary:
+                title_score = 100
+            elif u_title_no_art and u_title_no_art in r_primary:
+                title_score = 96
+            elif u_title_no_art and u_title_no_art.replace(" ", "") in r_primary_compact:
+                title_score = 90
+            elif u_alt_toks & r_primary:
+                title_score = 80
+            elif u_alt_toks & r_alt_toks:
+                title_score = 65
+
+        if title_score == 0:
+            continue
+
+        # Artist compatibility check (supports collab prefixes like "Drake & Yeat")
+        artist_score = 0
+        r_collab = _collaborator_tokens(r_artist) if r_artist else set()
+        if u_collab and r_collab:
+            if u_collab & r_collab or u_artist in r_artist or r_artist in u_artist:
+                artist_score = 35
+            else:
+                continue
+        elif u_collab and not r_collab:
+            r_meta_clean = _clean_plain_text(f"{r.full_name_cell} {r.notes}")
+            if any(re.search(rf"\b{re.escape(tok)}\b", r_meta_clean) for tok in u_collab):
+                artist_score = 15
+            else:
+                continue
+        elif r_collab and not u_collab:
+            u_meta_clean = _clean_plain_text(f"{entry_name_cell} {notes}")
+            if any(re.search(rf"\b{re.escape(tok)}\b", u_meta_clean) for tok in r_collab):
+                artist_score = 15
+            else:
+                artist_score = -25
+
+        e_score = _era_similarity(u_era_clean, lead_low, _clean_title_for_match(r.era or ""))
+
+        prod_score = 0
+        if u_prod:
+            r_prod = _extract_prod_tokens(r.full_name_cell or r.name)
+            if r_prod:
+                prod_score = 22 if (u_prod & r_prod) else -10
+
+        r_notes_low = (r.notes or "").lower()
+        r_is_clean = "clean edition" in r_notes_low or "clean version" in r_notes_low
+        r_is_physical = any(
+            k in r_notes_low
+            for k in ("physical edition", "physical copies", "physical cd")
+        )
+        r_ver = _extract_version_num(r.name)
+        ver_score = 0
+        if wants_digital_final:
+            if r_is_clean or r_is_physical:
+                ver_score -= 45
+            elif r_ver is not None and r_ver >= 2:
+                ver_score += 20
+            elif (r.track_type or "").strip().lower() == "updated mix":
+                ver_score += 15
+        elif wants_original_v1:
+            if r_ver == 1:
+                ver_score += 20
+            elif r_ver is not None and r_ver >= 2:
+                ver_score -= 15
+        elif r_is_clean:
+            ver_score -= 20
+
+        dur_score = 0
+        r_dur = _parse_mmss_sec(r.track_length or "")
+        if u_dur and r_dur:
+            diff = abs(u_dur - r_dur)
+            if diff <= 8:
+                dur_score = 15
+            elif diff <= 20:
+                dur_score = 5
+            elif diff > 40:
+                dur_score = -35
+
+        total = title_score + artist_score + e_score + prod_score + ver_score + dur_score
+        if total > best_score:
+            best_score = total
+            best_row = r
+
+    return best_row
 
 
 def format_display_name(full_name_cell: str) -> str:
@@ -411,7 +646,7 @@ def parse_unreleased_csv(
 async def fetch_unreleased_tracks(
     sheet_id: str = DEFAULT_SHEET_ID,
     gid: str = DEFAULT_SHEET_GID,
-    timeout: float = 30.0,
+    timeout: float = 60.0,
     allowed_lengths: frozenset[str] | None = None,
     exclude_released_exports: bool = True,
 ) -> SheetParseResult:
@@ -602,7 +837,7 @@ def parse_released_csv(
 async def fetch_released_tracks(
     sheet_id: str = DEFAULT_SHEET_ID,
     gid: str = RELEASED_SHEET_GID,
-    timeout: float = 30.0,
+    timeout: float = 60.0,
     include_ytdlp: bool = True,
 ) -> SheetParseResult:
     """Download the Released Google Sheet CSV export and parse filtered tracks."""
@@ -671,7 +906,7 @@ def parse_all_released_yeat_rows(
 async def fetch_all_released_yeat_rows(
     sheet_id: str = DEFAULT_SHEET_ID,
     gid: str = RELEASED_SHEET_GID,
-    timeout: float = 30.0,
+    timeout: float = 60.0,
 ) -> list[TrackEntry]:
     """Fetch all Yeat rows from the Released tab for local-rip metadata matching."""
     url = (

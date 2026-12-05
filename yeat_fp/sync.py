@@ -114,6 +114,70 @@ def _merge_parse_results(parts: list[SheetParseResult]) -> SheetParseResult:
     )
 
 
+def _export_quality_rank(exp: TrackEntry, rel: TrackEntry) -> tuple[int, int, float]:
+    """Rank competing Unreleased OG/Master exports targeting the same Released row."""
+    is_master = 2 if (exp.track_type or "").strip().lower() == "master" else 1
+    is_full = 1 if (exp.available_length or "").strip().lower() in {"og file", "full"} else 0
+    exp_dur = parse_track_length_sec(exp.track_length or "")
+    rel_dur = parse_track_length_sec(rel.track_length or "")
+    dur_closeness = -abs(exp_dur - rel_dur) if (exp_dur and rel_dur) else 0.0
+    return (is_full, is_master, dur_closeness)
+
+
+def _promote_export_entry(exp: TrackEntry, rel: TrackEntry, rel_gid: str) -> TrackEntry:
+    return TrackEntry(
+        source_key=exp.source_key,
+        sheet_row=rel.sheet_row,
+        era=rel.era,
+        name=rel.name,
+        full_name_cell=rel.full_name_cell,
+        notes=rel.notes,
+        track_length=rel.track_length,
+        file_date=rel.file_date,
+        first_preview="",
+        leak_date=rel.leak_date,
+        og_file_leak_date="N/A",
+        track_type=rel.track_type,
+        available_length="Released",
+        quality=rel.quality,
+        primary_url=exp.primary_url,
+        sheet_tab="Released",
+        sheet_gid=rel_gid,
+        group_key=f"song:released:row:{rel.sheet_row}",
+        link_index=1,
+        link_count=1,
+        fallback_urls=list(exp.fallback_urls),
+        all_urls=list(dict.fromkeys([*exp.all_urls, *rel.all_urls])),
+    )
+
+
+def _collect_best_exports(
+    exports: list[TrackEntry],
+    all_rel_rows: list[TrackEntry],
+    rel_gid: str,
+) -> tuple[dict[int, TrackEntry], list[TrackEntry]]:
+    best_by_row: dict[int, tuple[tuple[int, int, float], TrackEntry]] = {}
+    unmatched: list[TrackEntry] = []
+    for exp in exports:
+        m = match_export_to_released(
+            exp.full_name_cell or exp.name,
+            exp.notes,
+            exp.era,
+            all_rel_rows,
+            entry_track_length=exp.track_length or "",
+        )
+        if m is None:
+            unmatched.append(exp)
+            continue
+        if (exp.available_length or "").strip().lower() in {"partial", "snippet"}:
+            continue
+        rank = _export_quality_rank(exp, m)
+        prev = best_by_row.get(m.sheet_row)
+        if prev is None or rank > prev[0]:
+            best_by_row[m.sheet_row] = (rank, _promote_export_entry(exp, m, rel_gid))
+    return {row: entry for row, (_, entry) in best_by_row.items()}, unmatched
+
+
 async def sync_sheet(
     *,
     db_path: Path | str | None = None,
@@ -162,38 +226,9 @@ async def sync_sheet(
         all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
 
     if unrel_parsed is not None and unrel_parsed.released_exports:
-        unmatched_exports: list[TrackEntry] = []
-        for exp in unrel_parsed.released_exports:
-            m = match_export_to_released(
-                exp.full_name_cell or exp.name, exp.notes, exp.era, all_rel_rows
-            )
-            if m is None:
-                unmatched_exports.append(exp)
-            elif m.sheet_row not in best_export_by_row:
-                best_export_by_row[m.sheet_row] = TrackEntry(
-                    source_key=exp.source_key,
-                    sheet_row=m.sheet_row,
-                    era=m.era,
-                    name=m.name,
-                    full_name_cell=m.full_name_cell,
-                    notes=m.notes,
-                    track_length=m.track_length,
-                    file_date=m.file_date,
-                    first_preview="",
-                    leak_date=m.leak_date,
-                    og_file_leak_date="N/A",
-                    track_type=m.track_type,
-                    available_length="Released",
-                    quality=m.quality,
-                    primary_url=exp.primary_url,
-                    sheet_tab="Released",
-                    sheet_gid=rel_gid,
-                    group_key=f"song:released:row:{m.sheet_row}",
-                    link_index=1,
-                    link_count=1,
-                    fallback_urls=list(exp.fallback_urls),
-                    all_urls=list(dict.fromkeys([*exp.all_urls, *m.all_urls])),
-                )
+        best_export_by_row, unmatched_exports = _collect_best_exports(
+            unrel_parsed.released_exports, all_rel_rows, rel_gid
+        )
         # Keep unmatched exports in Unreleased so they are never lost or falsely pruned.
         if unmatched_exports:
             unrel_parsed.entries.extend(unmatched_exports)
@@ -210,35 +245,9 @@ async def sync_sheet(
                 resolved_sheet_id, resolved_gid, exclude_released_exports=True
             )
             if unrel_parsed.released_exports and all_rel_rows:
-                for exp in unrel_parsed.released_exports:
-                    m = match_export_to_released(
-                        exp.full_name_cell or exp.name, exp.notes, exp.era, all_rel_rows
-                    )
-                    if m is not None and m.sheet_row not in best_export_by_row:
-                        best_export_by_row[m.sheet_row] = TrackEntry(
-                            source_key=exp.source_key,
-                            sheet_row=m.sheet_row,
-                            era=m.era,
-                            name=m.name,
-                            full_name_cell=m.full_name_cell,
-                            notes=m.notes,
-                            track_length=m.track_length,
-                            file_date=m.file_date,
-                            first_preview="",
-                            leak_date=m.leak_date,
-                            og_file_leak_date="N/A",
-                            track_type=m.track_type,
-                            available_length="Released",
-                            quality=m.quality,
-                            primary_url=exp.primary_url,
-                            sheet_tab="Released",
-                            sheet_gid=rel_gid,
-                            group_key=f"song:released:row:{m.sheet_row}",
-                            link_index=1,
-                            link_count=1,
-                            fallback_urls=list(exp.fallback_urls),
-                            all_urls=list(dict.fromkeys([*exp.all_urls, *m.all_urls])),
-                        )
+                best_export_by_row, _ = _collect_best_exports(
+                    unrel_parsed.released_exports, all_rel_rows, rel_gid
+                )
         if best_export_by_row:
             upgraded_entries: list[TrackEntry] = []
             seen_rel_rows: set[int] = set()
@@ -306,10 +315,10 @@ async def sync_sheet(
                         )
 
         existing = db.get_existing_statuses()
-        indexed_released_rows = (
-            db.get_indexed_sheet_rows("Released")
+        indexed_released_sources = (
+            db.get_indexed_released_sources()
             if norm_tab in {"released", "all"}
-            else set()
+            else {}
         )
         to_process: list[TrackEntry] = []
         already_indexed = 0
@@ -324,11 +333,18 @@ async def sync_sheet(
                 continue
             if (
                 entry.sheet_tab == "Released"
-                and entry.sheet_row in indexed_released_rows
+                and entry.sheet_row in indexed_released_sources
                 and not force
             ):
-                already_indexed += 1
-                continue
+                cur_src = indexed_released_sources[entry.sheet_row]
+                # Upgrade compressed ytdlp/YT rips when a direct studio OG/Master file appears.
+                can_upgrade_to_direct = (
+                    entry.source_key.startswith(("pillows:", "imgur:"))
+                    and cur_src in {"ytdlp", "ytdlp_yt_fallback"}
+                )
+                if not can_upgrade_to_direct:
+                    already_indexed += 1
+                    continue
             if status == "failed" and not retry_failed and not force:
                 skipped_prev_failed += 1
                 norm_n = _norm_clean_title(entry.name)

@@ -374,6 +374,30 @@ class FingerprintDB:
             ).fetchall()
         return {int(r["sheet_row"]) for r in rows}
 
+    def get_indexed_released_sources(self) -> dict[int, str]:
+        """Return best download_source per indexed Released sheet_row."""
+        src_rank = {
+            "local_rip": 6,
+            "pillows_download": 5,
+            "pillows_get": 4,
+            "imgur_gg": 3,
+            "ytdlp_yt_fallback": 2,
+            "ytdlp": 1,
+        }
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT sheet_row, download_source FROM tracks "
+                "WHERE status = 'indexed' AND sheet_tab = 'Released' AND sheet_row > 0"
+            ).fetchall()
+        out: dict[int, str] = {}
+        for r in rows:
+            srow = int(r["sheet_row"])
+            src = r["download_source"] or ""
+            prev = out.get(srow)
+            if prev is None or src_rank.get(src, 0) > src_rank.get(prev, 0):
+                out[srow] = src
+        return out
+
     def set_sync_meta(self, key: str, value: str) -> None:
         with self._lock, self.conn:
             self.conn.execute(
@@ -712,6 +736,19 @@ class FingerprintDB:
             elif aligned_hits > noise_floor:
                 group_matched_counts[gkey] += 1
 
+        def _calc_accuracy_pct(aligned_hits: int, exact_hits: int) -> float:
+            effective_hits = max(0.0, aligned_hits - noise_floor)
+            effective_ratio = min(1.0, effective_hits / float(q))
+            if effective_hits <= 0.0:
+                pct = min(4.0, (aligned_hits / noise_floor) * 2.5)
+            elif exact_hits / float(q) >= 0.90:
+                pct = 100.0
+            else:
+                density = 1.0 - math.exp(-effective_ratio / 0.05)
+                volume = 1.0 - math.exp(-effective_hits / 15.0)
+                pct = min(99.9, max(0.5, 100.0 * density * volume))
+            return round(pct, 1)
+
         # Collapse cross-tab duplicates (Released <-> Unreleased non-OG/Demo/Remix)
         grouped_reps: list[tuple[int, int, int, int, int, sqlite3.Row, str, list[str]]] = []
         for aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey in pre_grouped:
@@ -733,7 +770,14 @@ class FingerprintDB:
                 merged_urls = list(dict.fromkeys([*k_urls, *cand_urls]))
                 kept_tab = (k_meta["sheet_tab"] or "Unreleased").strip()
                 cand_tab = (meta["sheet_tab"] or "Unreleased").strip()
-                if kept_tab == "Unreleased" and cand_tab == "Released" and aligned_hits >= 0.85 * max(1, k_aligned):
+                if (
+                    kept_tab == "Unreleased"
+                    and cand_tab == "Released"
+                    and (
+                        aligned_hits >= max(15, int(0.50 * max(1, k_aligned)))
+                        or _calc_accuracy_pct(aligned_hits, exact_hits) >= 60.0
+                    )
+                ):
                     grouped_reps[merged_idx] = (
                         k_aligned,
                         k_exact,
@@ -760,19 +804,6 @@ class FingerprintDB:
             grouped_reps.append(
                 (aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey, cand_urls)
             )
-
-        def _calc_accuracy_pct(aligned_hits: int, exact_hits: int) -> float:
-            effective_hits = max(0.0, aligned_hits - noise_floor)
-            effective_ratio = min(1.0, effective_hits / float(q))
-            if effective_hits <= 0.0:
-                pct = min(4.0, (aligned_hits / noise_floor) * 2.5)
-            elif exact_hits / float(q) >= 0.90:
-                pct = 100.0
-            else:
-                density = 1.0 - math.exp(-effective_ratio / 0.05)
-                volume = 1.0 - math.exp(-effective_hits / 15.0)
-                pct = min(99.9, max(0.5, 100.0 * density * volume))
-            return round(pct, 1)
 
         # Prefer Released over a sibling Unreleased OG/Demo/Remix/Ref Track when
         # the Released track is also a strong match (>=75% confidence or >=70% of top1 hits).
@@ -965,10 +996,10 @@ class FingerprintDB:
         """Keep only the single best indexed track per Released sheet_row."""
         src_rank = {
             "local_rip": 6,
-            "ytdlp_yt_fallback": 5,
-            "pillows_download": 4,
-            "pillows_get": 3,
-            "imgur_gg": 2,
+            "pillows_download": 5,
+            "pillows_get": 4,
+            "imgur_gg": 3,
+            "ytdlp_yt_fallback": 2,
             "ytdlp": 1,
         }
         with self._lock:
@@ -992,6 +1023,8 @@ class FingerprintDB:
                 ranked = sorted(
                     group,
                     key=lambda r: (
+                        1 if (r["download_source"] or "") == "local_rip" else 0,
+                        1 if float(r["duration_sec"] or 0.0) > 45.0 else 0,
                         src_rank.get(r["download_source"] or "", 0),
                         float(r["duration_sec"] or 0.0),
                         int(r["fingerprint_count"] or 0),
@@ -1069,16 +1102,29 @@ class FingerprintDB:
         self, released_rows: list[TrackEntry]
     ) -> dict[str, int]:
         """Promote Unreleased OG File / Master / Pre-mp3cut rows into Released rows."""
+        from .sheet import _parse_mmss_sec
+
         with self._lock:
             unrel_rows = self.conn.execute(
                 "SELECT * FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Unreleased'"
             ).fetchall()
+            # Prefer full Masters before OG Files / OGs so the highest-quality export wins.
+            unrel_rows = sorted(
+                unrel_rows,
+                key=lambda r: (
+                    2 if (r["track_type"] or "").strip().lower() == "master" else 1,
+                    1 if (r["available_length"] or "").strip().lower() in {"og file", "full"} else 0,
+                    float(r["duration_sec"] or 0.0),
+                ),
+                reverse=True,
+            )
 
             promoted = 0
             replaced_previews = 0
             pruned_duplicates = 0
             unmatched_kept = 0
             ids_to_delete: set[int] = set()
+            native_direct_sources = {"local_rip", "pillows_download", "pillows_get", "imgur_gg"}
 
             for u in unrel_rows:
                 utype = u["track_type"] or ""
@@ -1091,6 +1137,7 @@ class FingerprintDB:
                     notes,
                     u["era"] or "",
                     released_rows,
+                    entry_track_length=u["track_length"] or "",
                 )
                 if matched is None:
                     unmatched_kept += 1
@@ -1098,6 +1145,16 @@ class FingerprintDB:
 
                 uid = int(u["id"])
                 udur = float(u["duration_sec"] or 0.0)
+                exp_dur = _parse_mmss_sec(matched.track_length or "")
+                u_avail = (u["available_length"] or "").strip().lower()
+                # Never promote a short/partial export onto a full Released song.
+                if u_avail in {"partial", "snippet"} or (
+                    exp_dur is not None and exp_dur >= 90.0 and udur < max(45.0, exp_dur - 45.0)
+                ):
+                    ids_to_delete.add(uid)
+                    pruned_duplicates += 1
+                    continue
+
                 existing_rel = [
                     r
                     for r in self.conn.execute(
@@ -1115,12 +1172,19 @@ class FingerprintDB:
                     rsrc = r["download_source"] or ""
                     rdur = float(r["duration_sec"] or 0.0)
                     if rstat == "indexed":
-                        if rsrc == "local_rip":
+                        # Protect user local rips and native Released direct files (e.g. physical CDs).
+                        if rsrc in native_direct_sources and rdur > 45.0:
                             keep_existing = True
                             break
-                        if rsrc == "ytdlp" and rdur <= 35.0 and udur > 45.0:
-                            replaced_ytdlp = True
-                            continue
+                        if rsrc in {"ytdlp", "ytdlp_yt_fallback"}:
+                            if rdur <= 35.0 and udur > 45.0:
+                                replaced_ytdlp = True
+                                continue
+                            if udur > 45.0 and (
+                                exp_dur is None or abs(udur - exp_dur) <= 25.0
+                            ):
+                                replaced_ytdlp = True
+                                continue
                         if rdur >= udur - 15.0:
                             keep_existing = True
                             break

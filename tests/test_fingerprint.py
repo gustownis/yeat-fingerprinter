@@ -802,6 +802,65 @@ class TestFingerprintAndDB(unittest.TestCase):
                 seg_b = next(seg for seg in tl.segments if seg.match.name == "Song B")
                 self.assertAlmostEqual(seg_b.speed_factor, 1.15, delta=0.04)
 
+    def test_promote_protects_native_physical_and_upgrades_yt_fallback(self) -> None:
+        song_phys = _make_song(seed=951, duration_sec=60.0)
+        song_dig = _make_song(seed=952, duration_sec=75.0)
+        lms_phys = fingerprint_pcm(song_phys)
+        lms_dig = fingerprint_pcm(song_dig)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "phys_safe.db") as db:
+                # 1) Native physical Released row (pillows_get, 60s)
+                rel_v1 = _dummy_entry(1, "BË QUIET [V1]")
+                rel_v1.sheet_tab = "Released"
+                rel_v1.sheet_row = 706
+                rel_v1.era = "LYFESTYLE"
+                rel_v1.track_length = "1:00"
+                rel_v1.notes = "Track 8 on the physical copies of LYFESTYLE."
+                rel_v1.source_key = "pillows:" + ("1" * 32)
+                rel_v1.group_key = "song:released:row:706"
+                db.upsert_indexed_track(rel_v1, "pillows_get", 60.0, lms_phys)
+
+                # 2) Streaming Released row indexed from compressed ytdlp_yt_fallback (75s)
+                rel_v2 = _dummy_entry(2, "BË QUIET [V2]")
+                rel_v2.sheet_tab = "Released"
+                rel_v2.sheet_row = 707
+                rel_v2.era = "LYFESTYLE"
+                rel_v2.track_length = "1:15"
+                rel_v2.notes = "Track 8 on LYFESTYLE featuring Kodak Black."
+                rel_v2.source_key = "ytdlp:be_quiet_v2"
+                rel_v2.group_key = "song:released:row:707"
+                db.upsert_indexed_track(rel_v2, "ytdlp_yt_fallback", 75.0, lms_dig)
+
+                # 3) Unreleased studio master targeting BË QUIET [V2]
+                master = _dummy_entry(3, "BË QUIET [V5]")
+                master.sheet_tab = "Unreleased"
+                master.sheet_row = 1890
+                master.era = "LYFESTYLE [V2]"
+                master.track_type = "Master"
+                master.available_length = "OG File"
+                master.track_length = "1:15"
+                master.notes = 'Master file for track 8 on LYFESTYLE, "BË QUIET" with Kodak Black. Used in the LYFESTYLE digital album.'
+                master.source_key = "pillows:" + ("5" * 32)
+                db.upsert_indexed_track(master, "pillows_get", 75.0, lms_dig)
+
+                res = db.promote_released_og_files([rel_v1, rel_v2])
+                self.assertEqual(res["promoted"], 1)
+
+                # Physical [V1] is completely untouched; [V2] is upgraded from ytdlp_yt_fallback to studio master
+                rows = {
+                    int(r["sheet_row"]): dict(r)
+                    for r in db.conn.execute(
+                        "SELECT sheet_row, sheet_tab, name, source_key, download_source FROM tracks WHERE status='indexed'"
+                    ).fetchall()
+                }
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows[706]["source_key"], "pillows:" + ("1" * 32))
+                self.assertEqual(rows[706]["sheet_tab"], "Released")
+                self.assertEqual(rows[707]["source_key"], "pillows:" + ("5" * 32))
+                self.assertEqual(rows[707]["download_source"], "pillows_get")
+                self.assertEqual(rows[707]["sheet_tab"], "Released")
+
 
 if __name__ == "__main__":
     unittest.main()

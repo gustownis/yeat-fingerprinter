@@ -249,6 +249,155 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual(m.name, "Off Tha Lot")
         self.assertEqual(m.sheet_row, 2)
 
+    def test_master_export_detection_and_exact_version_matching(self) -> None:
+        # Digital album masters & MixedByTheBest masters are detected as released exports
+        self.assertTrue(
+            is_released_file_export(
+                "Master",
+                'OG Filename: 06Udntknwlyfprdsynth(mp3ct)MSTI\nTrack 6 on LYFESTYLE, "U DONT KNOW LYFE." Exported from Logic Pro. Used in the LYFESTYLE digital album.',
+            )
+        )
+        self.assertTrue(
+            is_released_file_export(
+                "Master",
+                'OG Filename: Yeat - 2Tone_MBTBMIX3\nMixedByTheBest master of track 9 on DANGEROUS SUMMER. Used in the DANGEROUS SUMMER digital album.',
+            )
+        )
+        self.assertTrue(
+            is_released_file_export(
+                "Demo",
+                'OG Filename: Different bootup v4\nOG file for track 9 on Luh Leakyz Vol. 1, "X with the boot up."',
+            )
+        )
+        # Alternate/scrapped masters stay Unreleased
+        self.assertFalse(
+            is_released_file_export(
+                "Master",
+                'Mastered version of track 3 on AftërLyfe, "Bëttr 0ff," with an alternate mix and a Bugz Ronin producer tag missing from the final version.',
+            )
+        )
+        self.assertFalse(
+            is_released_file_export(
+                "Master",
+                'MixedByTheBest mix and master for Yeat\'s single "The Bell" with no outro.',
+            )
+        )
+        self.assertFalse(
+            is_released_file_export(
+                "Master",
+                'Final master of "the last supper" that was originally intended for 2093, but removed from the final tracklist last minute.',
+            )
+        )
+
+        # Build a miniature Released sheet with physical [V1] vs digital [V2], clean vs explicit,
+        # same-title songs across eras, and collab tracks.
+        rel_buf = io.StringIO()
+        w = csv.writer(rel_buf)
+        w.writerow(["Rec. Era", "Rel. Era", "Name", "Notes", "Track Length", "Date", "Type", "Streaming", "Link(s)"])
+        w.writerow(["Alivë", "Alivë", "nite\n(prod. 2AAB)", "Solo SoundCloud throwaway.", "1:19", "2021", "SoundCloud Throwaway", "SoundCloud", "https://pillows.su/f/" + "1" * 32])
+        w.writerow(["Alivë", "Alivë", "Kankan - Nite\n(feat. Yeat)", "Track 4 on Live Fast Die Slay 2 by Kankan.", "2:34", "2021", "Feature", "SoundCloud", "https://soundcloud.com/kankan/nite"])
+        w.writerow(["Alivë", "Alivë", "2day\n(prod. 2AAB)\n(Today)", "Single released to Yeat's SoundCloud.", "2:50", "2021", "SoundCloud Throwaway", "SoundCloud", "https://soundcloud.com/lilyeat/2day1"])
+        w.writerow(["Trëndi", "Trëndi", "2day\n(prod. Synthetic)", "Throwaway released to Yeat's SoundCloud.", "2:44", "2021", "SoundCloud Throwaway", "SoundCloud", "https://soundcloud.com/lilyeat/2day2"])
+        w.writerow(["Lyfë", "Lyfë", "Talk", "Track 2 on Lyfë.", "2:54", "2022", "EP Track", "Yes", "https://soundcloud.com/lilyeat/talk"])
+        w.writerow(["2093", "2093", "Riot & Set it off [V1]", "Track 13 on the clean edition of 2093.", "2:38", "2024", "Album Track", "Yes", "https://open.spotify.com/track/1"])
+        w.writerow(["2093", "2093", "Riot & Set it off [V2]", "Track 13 on 2093.", "2:38", "2024", "Updated Mix", "Yes", "https://soundcloud.com/lilyeat/riot"])
+        w.writerow(["2093", "2093 (P2)", "Never quit", "Track 13 on 2093 (P2).", "3:00", "2024", "Album Track", "Yes", "https://soundcloud.com/lilyeat/never-quit"])
+        w.writerow(["LYFESTYLE", "LYFESTYLE", "BË QUIET [V1]", "Track 8 on the physical copies of LYFESTYLE. Lacks Kodak Black.", "2:09", "2024", "Album Track", "No", "https://pillows.su/f/" + "2" * 32])
+        w.writerow(["LYFESTYLE", "LYFESTYLE", "BË QUIET [V2]", "Track 8 on LYFESTYLE featuring Kodak Black.", "2:54", "2024", "Album Track", "Yes", "https://soundcloud.com/lilyeat/be-quiet"])
+        w.writerow(["LYFESTYLE", "LYFESTYLE", "LYFESTYLE", "Track 19 on LYFESTYLE.", "2:54", "2024", "Album Track", "Yes", "https://soundcloud.com/lilyeat/lyfestyle"])
+        w.writerow(["LYFESTYLE", "LYFESTYLE", "5BRAZY", "Exclusive track 3 on the LYFESTYLE SIGNED CD (DRONE EDITION) copy.", "2:42", "2024", "Album Track", "No", "https://pillows.su/f/" + "3" * 32])
+        w.writerow(["LYFESTYLE", "LYFESTYLE DIGITAL DELUXE", "5BRAZY REMIX", "Exclusive track 10 on LYFESTYLE DIGITAL DELUXE.", "2:58", "2024", "Album Track", "Yes", "https://soundcloud.com/lilyeat/5brazy-remix"])
+        w.writerow(["DANGEROUS SUMMER", "DANGEROUS SUMMER", "FLY NITË [V1]", "Track 9 on the physical editions of DANGEROUS SUMMER. Solo version.", "2:38", "2025", "Album Track", "No", "https://pillows.su/f/" + "4" * 32])
+        w.writerow(["DANGEROUS SUMMER", "DANGEROUS SUMMER", "FLY NITË [V2]", "Track 10 on DANGEROUS SUMMER with FKA twigs.", "3:48", "2025", "Updated Mix", "Yes", "https://soundcloud.com/lilyeat/fly-nite"])
+        w.writerow(["COCOON", "COCOON", "MISS MY DAWG\n(with Drake)\n(MISS MY DOG)", "Track 3 on COCOON.", "3:07", "2026", "EP Track", "Yes", "https://soundcloud.com/lilyeat/miss-my-dawg"])
+        rel_rows = parse_all_released_yeat_rows(rel_buf.getvalue())
+
+        # 1) Digital album master matches [V2] (never physical [V1])
+        m_bq = match_export_to_released(
+            "BË QUIET [V5]",
+            'Master file for track 8 on LYFESTYLE, "BË QUIET" with Kodak Black. Used in the LYFESTYLE digital album.',
+            "LYFESTYLE [V2]",
+            rel_rows,
+            entry_track_length="2:54",
+        )
+        self.assertIsNotNone(m_bq)
+        self.assertEqual(m_bq.name, "BË QUIET [V2]")  # type: ignore[union-attr]
+
+        m_fn = match_export_to_released(
+            "FlyNite [V5]",
+            'MixedByTheBest master of track 10 on DANGEROUS SUMMER, "FLY NITË" with FKA twigs. Used in the DANGEROUS SUMMER digital album.',
+            "DANGEROUS SUMMER",
+            rel_rows,
+            entry_track_length="3:48",
+        )
+        self.assertIsNotNone(m_fn)
+        self.assertEqual(m_fn.name, "FLY NITË [V2]")  # type: ignore[union-attr]
+
+        # 2) Quoted unrelated song in later sentence does not hijack match
+        m_nq = match_export_to_released(
+            "neverquit [V3]",
+            'Second and final master for track 13 on 2093 (P2), "Never quit." Announced at the end of the "Riot & Set it off" video.',
+            "2093",
+            rel_rows,
+            entry_track_length="3:00",
+        )
+        self.assertIsNotNone(m_nq)
+        self.assertEqual(m_nq.name, "Never quit")  # type: ignore[union-attr]
+
+        # 3) "Lyfë" does not substring-match "LYFESTYLE [V2]"
+        m_ls = match_export_to_released(
+            "lyfestyle [V5]",
+            'Master file for track 19 on LYFESTYLE, "LYFESTYLE" with Lil Durk. Used in the LYFESTYLE digital album. Previewed alongside "Talk."',
+            "LYFESTYLE [V2]",
+            rel_rows,
+            entry_track_length="2:54",
+        )
+        self.assertIsNotNone(m_ls)
+        self.assertEqual(m_ls.name, "LYFESTYLE")  # type: ignore[union-attr]
+
+        # 4) Deluxe remix matches 5BRAZY REMIX, not physical CD solo 5BRAZY
+        m_5b = match_export_to_released(
+            "5BRAZY REMIX [V3]",
+            'Master file for exclusive track 10 on LYFESTYLE DIGITAL DELUXE, "5BRAZY REMIX" with Quavo. Used in the LYFESTYLE DIGITAL DELUXE.',
+            "LYFESTYLE DIGITAL DELUXE",
+            rel_rows,
+            entry_track_length="2:58",
+        )
+        self.assertIsNotNone(m_5b)
+        self.assertEqual(m_5b.name, "5BRAZY REMIX")  # type: ignore[union-attr]
+
+        # 5) Artist prefix separates Kankan - Nite from solo nite; collab prefix matches (with Drake)
+        m_kk = match_export_to_released(
+            "Kankan - Nite [V2]",
+            'OG file for track 4 on Live Fast Die Slay 2 by Kankan, "Nite" featuring Yeat.',
+            "Alivë",
+            rel_rows,
+            entry_track_length="2:34",
+        )
+        self.assertIsNotNone(m_kk)
+        self.assertEqual(m_kk.name, "Kankan - Nite")  # type: ignore[union-attr]
+
+        m_dr = match_export_to_released(
+            "Drake & Yeat - MISS MY DOG [V3]",
+            'Noel Cadastre master file for track 3 on COCOON, "MISS MY DAWG" by Drake and Yeat.',
+            "COCOON",
+            rel_rows,
+            entry_track_length="3:07",
+        )
+        self.assertIsNotNone(m_dr)
+        self.assertEqual(m_dr.name, "MISS MY DAWG")  # type: ignore[union-attr]
+
+        # 6) Producer credit separates Trëndi 2day (Synthetic) from Alivë 2day (2AAB)
+        m_2d = match_export_to_released(
+            "2day [V1]\n(prod. Synthetic)",
+            'Pre-mp3cut.net export of Yeat\'s SoundCloud throwaway, "2day."',
+            "Up 2 Më [V1]",
+            rel_rows,
+            entry_track_length="2:44",
+        )
+        self.assertIsNotNone(m_2d)
+        self.assertEqual(m_2d.era, "Trëndi")  # type: ignore[union-attr]
+
     def test_youtube_official_fallback_guardrails(self) -> None:
         self.assertEqual(parse_track_length_sec("2:34"), 154.0)
         self.assertEqual(parse_track_length_sec("1:02:05"), 3725.0)
