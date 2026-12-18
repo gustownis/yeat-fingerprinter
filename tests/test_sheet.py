@@ -488,6 +488,184 @@ class TestSheetFilter(unittest.TestCase):
         )
         self.assertIsNotNone(speed_ver)
 
+    def test_ytdlp_fallback_urls_and_ssrf_guard(self) -> None:
+        from yeat_fp.downloader import DownloadError, validate_public_http_url
+
+        csv_text = "\n".join(
+            [
+                "Rec. Era,Rel. Era,Name,Notes,Track Length,Date,Type,Streaming,Link(s)",
+                '4L,4L,"drac - popped out (feat. Yeat)",,2:30,2021,Feature,No,"https://soundcloud.com/xodracostick/popped-out-feat-yeat https://youtu.be/P_4HtOh8tGc"',
+            ]
+        )
+        parsed = parse_released_csv(csv_text, include_ytdlp=True)
+        self.assertEqual(len(parsed.entries), 1)
+        self.assertEqual(
+            parsed.entries[0].primary_url,
+            "https://soundcloud.com/xodracostick/popped-out-feat-yeat",
+        )
+        self.assertEqual(
+            parsed.entries[0].fallback_urls,
+            ["https://youtu.be/P_4HtOh8tGc"],
+        )
+
+        # SSRF guard blocks loopback, metadata, LAN, IPv6 loopback, and non-HTTP schemes
+        for bad_url in (
+            "http://127.0.0.1:8000/health",
+            "http://localhost/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.10/audio.mp3",
+            "http://10.0.0.1/test.mp3",
+            "http://[::1]:8080/x",
+            "file:///C:/Windows/win.ini",
+            "ftp://example.com/file.mp3",
+        ):
+            with self.assertRaises(DownloadError):
+                validate_public_http_url(bad_url)
+
+        # Public literal IP passes without DNS
+        validate_public_http_url("https://1.1.1.1/audio.mp3")
+
+    def test_fetch_sheet_csv_retries_and_caches(self) -> None:
+        import asyncio
+        from unittest import mock
+        import httpx
+        from yeat_fp.sheet import _CSV_CACHE, _fetch_sheet_csv
+
+        _CSV_CACHE.clear()
+        calls = 0
+
+        class _FakeResp:
+            status_code = 200
+            text = "Era,Name\n4L,Test\n"
+
+            def raise_for_status(self) -> None:
+                return None
+
+        async def _fake_get(self_client, url):  # type: ignore[no-untyped-def]
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise httpx.ReadTimeout("simulated timeout")
+            return _FakeResp()
+
+        async def _run() -> tuple[str, str]:
+            with mock.patch.object(httpx.AsyncClient, "get", new=_fake_get), mock.patch(
+                "yeat_fp.sheet.asyncio.sleep", new=mock.AsyncMock()
+            ):
+                t1 = await _fetch_sheet_csv("sheet_retry_test", "gid1", retries=3)
+                t2 = await _fetch_sheet_csv("sheet_retry_test", "gid1", retries=3)
+                return t1, t2
+
+        t1, t2 = asyncio.run(_run())
+        self.assertEqual(t1, "Era,Name\n4L,Test\n")
+        self.assertEqual(t2, t1)
+        self.assertEqual(calls, 2)  # 1 failed attempt + 1 retry; second call hit TTL cache
+
+    def test_stream_to_file_retries_http_500_ffmpeg_timeout_and_prepared_index(self) -> None:
+        import asyncio
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        import httpx
+        from yeat_fp.downloader import (
+            DecodeError,
+            _stream_to_file,
+            decode_audio_to_pcm,
+        )
+        from yeat_fp.sheet import PreparedReleasedIndex
+
+        # 1) _stream_to_file retries HTTP 500
+        attempts = 0
+        payload = b"OggS" + (b"\x00" * 2048)
+
+        class _FakeStreamCtx:
+            def __init__(self, status: int, req_url: str) -> None:
+                self.status_code = status
+                self.headers = {"content-type": "audio/ogg"}
+                self.url = req_url
+                self.request = httpx.Request("GET", req_url)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def raise_for_status(self) -> None:
+                if self.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {self.status_code}",
+                        request=self.request,
+                        response=httpx.Response(self.status_code, request=self.request),
+                    )
+
+            async def aiter_bytes(self, chunk_size: int = 65536):
+                yield payload
+
+        class _FakeClient:
+            def stream(self, method: str, url: str, headers=None):
+                nonlocal attempts
+                attempts += 1
+                return _FakeStreamCtx(500 if attempts == 1 else 200, url)
+
+        async def _run_stream() -> Path:
+            with mock.patch("yeat_fp.downloader.asyncio.sleep", new=mock.AsyncMock()):
+                p, is_temp = await _stream_to_file(
+                    _FakeClient(),  # type: ignore[arg-type]
+                    "https://api.pillows.su/api/get/test",
+                    None,
+                    retries=3,
+                )
+                self.assertTrue(is_temp)
+                return p
+
+        out_p = asyncio.run(_run_stream())
+        try:
+            self.assertEqual(attempts, 2)
+            self.assertEqual(out_p.read_bytes(), payload)
+        finally:
+            out_p.unlink(missing_ok=True)
+
+        # 2) decode_audio_to_pcm converts TimeoutExpired into DecodeError
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+            tmp_media = Path(tf.name)
+        try:
+            with mock.patch(
+                "yeat_fp.downloader.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="ffmpeg", timeout=0.5),
+            ):
+                with self.assertRaises(DecodeError):
+                    decode_audio_to_pcm(tmp_media, timeout=0.5)
+        finally:
+            tmp_media.unlink(missing_ok=True)
+
+        # 3) PreparedReleasedIndex parity with match_export_to_released
+        rel_buf = io.StringIO()
+        w = csv.writer(rel_buf)
+        w.writerow(["Rec. Era", "Rel. Era", "Name", "Notes", "Track Length", "Date", "Type", "Streaming", "Link(s)"])
+        w.writerow(["LYFESTYLE", "LYFESTYLE", "BË QUIET [V1]", "Physical edition.", "2:09", "2024", "Album Track", "No", "https://pillows.su/f/" + "1" * 32])
+        w.writerow(["LYFESTYLE", "LYFESTYLE", "BË QUIET [V2]", "Track 8 on LYFESTYLE.", "2:54", "2024", "Album Track", "Yes", "https://soundcloud.com/lilyeat/be-quiet"])
+        rel_rows = parse_all_released_yeat_rows(rel_buf.getvalue())
+        prep = PreparedReleasedIndex(rel_rows)
+        m_default = match_export_to_released(
+            "BË QUIET [V5]",
+            'Master file for track 8 on LYFESTYLE, "BË QUIET." Used in the LYFESTYLE digital album.',
+            "LYFESTYLE [V2]",
+            rel_rows,
+            entry_track_length="2:54",
+        )
+        m_prep = match_export_to_released(
+            "BË QUIET [V5]",
+            'Master file for track 8 on LYFESTYLE, "BË QUIET." Used in the LYFESTYLE digital album.',
+            "LYFESTYLE [V2]",
+            rel_rows,
+            entry_track_length="2:54",
+            prepared=prep,
+        )
+        self.assertIsNotNone(m_default)
+        self.assertEqual(m_prep, m_default)
+
 
 if __name__ == "__main__":
     unittest.main()

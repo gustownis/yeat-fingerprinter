@@ -43,24 +43,49 @@ MAX_QUERY_SECONDS = 90.0
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB for query/Discord uploads
 MAX_INDEX_DOWNLOAD_BYTES = 150 * 1024 * 1024  # 150 MB for WAV masters during indexing
 SQLITE_MMAP_BYTES = 536870912  # 512 MB mmap cache for fast fingerprint lookups
-SPEED_SEARCH_GRID = (
+PRESCREEN_MAX_POSTING = 150
+IDENTIFY_MAX_POSTING = 600
+LARGE_INDEX_MIN_UNIQUE_HASHES = 10_000
+FFMPEG_QUERY_TIMEOUT_SEC = 60.0
+FFMPEG_INDEX_TIMEOUT_SEC = 180.0
+SPEED_SEARCH_WAVE1 = (
     1.10,
     1.15,
     1.20,
-    0.90,
     0.85,
+    0.90,
+    0.80,
+    1.25,
+    0.75,
     1.05,
     0.95,
+    1.30,
+)
+SPEED_SEARCH_WAVE2 = (
     1.12,
     1.08,
     1.18,
+    1.14,
+    1.16,
     0.88,
     0.92,
-    1.24,
+    0.84,
     0.82,
-    1.03,
-    0.97,
+    0.86,
+    1.22,
+    1.24,
+    1.26,
+    0.78,
+    0.76,
+    0.74,
+    1.28,
+    1.32,
+    1.04,
+    0.96,
+    1.02,
+    0.98,
 )
+SPEED_SEARCH_GRID = (*SPEED_SEARCH_WAVE1, *SPEED_SEARCH_WAVE2)
 PITCH_SEARCH_SEMITONES = (1.0, -1.0, 2.0, -2.0, 3.0, -3.0)
 
 

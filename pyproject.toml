@@ -23,6 +23,9 @@ server = [
     "uvicorn>=0.23",
     "python-multipart>=0.0.6",
 ]
+local = [
+    "mutagen>=1.47",
+]
 
 [project.scripts]
 yeat-fp = "yeat_fp.cli:app"

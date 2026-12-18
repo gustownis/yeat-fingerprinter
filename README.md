@@ -32,17 +32,23 @@ python -m yeat_fp sync --tab all
 # Index clean local official rips (excluding custom masters) matched to Released sheet
 python -m yeat_fp index-local "D:\music\Yeat - Lyfë (FLAC) [24-Bit 44.1-kHz]"
 
-# Build/rebuild fast CSR v2 mmap index manually, vacuum DB, or upgrade 30s SoundCloud previews
+# Build/rebuild fast CSR v2 mmap index manually, vacuum DB, promote OG files, or upgrade 30s previews
 python -m yeat_fp build-index
 python -m yeat_fp optimize
+python -m yeat_fp promote-og-files
 python -m yeat_fp upgrade-previews --dry-run
+python -m yeat_fp upgrade-previews --include-unlinked
 
-# 2. Identify a clip, URL, or full IG Live timeline
+# 2. Identify a clip, multiple files/folder (batch), URL, or full IG Live timeline
 python -m yeat_fp identify path\to\snippet.mp3
+python -m yeat_fp identify path\to\snippets\ -r
 python -m yeat_fp identify path\to\ig_live.mp4 --timeline
 python -m yeat_fp identify https://pillows.su/f/<file_id> --json
 
-# 3. Stats & compressed snapshot sharing
+# 3. Diagnostics, search, failed tracks, stats & compressed snapshot sharing
+python -m yeat_fp doctor
+python -m yeat_fp search "flawless"
+python -m yeat_fp failed
 python -m yeat_fp stats
 python -m yeat_fp export-db yeat_snapshot.db.xz
 python -m yeat_fp import-db yeat_snapshot.db.xz
@@ -53,6 +59,8 @@ python -m yeat_fp import-db yeat_snapshot.db.xz
 ```powershell
 python -m yeat_fp serve --host 127.0.0.1 --port 8787
 ```
+
+Set `YEAT_FP_API_KEY` (or pass `--api-key`) to require an `X-API-Key` header on `/identify` and `/stats`.
 
 Example request from JavaScript (`node` / `discord.js`):
 

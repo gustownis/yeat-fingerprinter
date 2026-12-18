@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import random
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from rich.progress import (
 
 from .config import (
     DEFAULT_CONCURRENCY,
+    FFMPEG_INDEX_TIMEOUT_SEC,
     RELEASED_SHEET_GID,
     get_db_path,
     get_sheet_gid,
@@ -37,6 +39,7 @@ from .downloader import (
 )
 from .fingerprint import fingerprint_pcm
 from .sheet import (
+    PreparedReleasedIndex,
     SheetParseResult,
     TrackEntry,
     _clean_plain_text,
@@ -82,7 +85,10 @@ async def _process_one(
             )
             try:
                 pcm, duration_sec = await asyncio.to_thread(
-                    decode_audio_to_pcm, dl.audio_path, None
+                    decode_audio_to_pcm,
+                    dl.audio_path,
+                    None,
+                    timeout=FFMPEG_INDEX_TIMEOUT_SEC,
                 )
                 landmarks = await asyncio.to_thread(fingerprint_pcm, pcm)
                 if not landmarks:
@@ -96,7 +102,7 @@ async def _process_one(
 
 def _merge_parse_results(parts: list[SheetParseResult]) -> SheetParseResult:
     entries: list[TrackEntry] = []
-    seen_keys: set[str] = set()
+    key_to_idx: dict[str, int] = {}
     excluded = []
     skipped = []
     total_matching = 0
@@ -105,9 +111,13 @@ def _merge_parse_results(parts: list[SheetParseResult]) -> SheetParseResult:
         excluded.extend(part.excluded_non_yeat)
         skipped.extend(part.skipped_no_link)
         for e in part.entries:
-            if e.source_key not in seen_keys:
-                seen_keys.add(e.source_key)
+            existing_idx = key_to_idx.get(e.source_key)
+            if existing_idx is None:
+                key_to_idx[e.source_key] = len(entries)
                 entries.append(e)
+            elif entries[existing_idx].sheet_tab != "Released" and e.sheet_tab == "Released":
+                # Released takes precedence when Unreleased and Released share the same audio file.
+                entries[existing_idx] = e
     return SheetParseResult(
         entries=entries,
         excluded_non_yeat=excluded,
@@ -160,6 +170,7 @@ def _collect_best_exports(
 ) -> tuple[dict[int, TrackEntry], list[TrackEntry]]:
     best_by_row: dict[int, tuple[tuple[int, int, float], TrackEntry]] = {}
     unmatched: list[TrackEntry] = []
+    prepared = PreparedReleasedIndex(all_rel_rows)
     for exp in exports:
         m = match_export_to_released(
             exp.full_name_cell or exp.name,
@@ -167,6 +178,7 @@ def _collect_best_exports(
             exp.era,
             all_rel_rows,
             entry_track_length=exp.track_length or "",
+            prepared=prepared,
         )
         if m is None:
             unmatched.append(exp)
@@ -211,45 +223,56 @@ async def sync_sheet(
 
     parse_parts: list[SheetParseResult] = []
     unrel_parsed: SheetParseResult | None = None
+    rel_parsed: SheetParseResult | None = None
     all_rel_rows: list[TrackEntry] = []
     best_export_by_row: dict[int, TrackEntry] = {}
     rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
 
-    if norm_tab in {"unreleased", "all"}:
+    if norm_tab == "all":
+        unrel_parsed, rel_parsed = await asyncio.gather(
+            fetch_unreleased_tracks(
+                resolved_sheet_id,
+                resolved_gid,
+                allowed_lengths=categories,
+                exclude_released_exports=True,
+            ),
+            fetch_released_tracks(
+                resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
+            ),
+        )
+        all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
+    elif norm_tab == "released":
+        rel_parsed, unrel_parsed = await asyncio.gather(
+            fetch_released_tracks(
+                resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
+            ),
+            fetch_unreleased_tracks(
+                resolved_sheet_id, resolved_gid, exclude_released_exports=True
+            ),
+        )
+        all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
+    else:
         unrel_parsed = await fetch_unreleased_tracks(
             resolved_sheet_id,
             resolved_gid,
             allowed_lengths=categories,
             exclude_released_exports=True,
         )
-    if norm_tab in {"released", "all"} or (
-        unrel_parsed is not None and bool(unrel_parsed.released_exports)
-    ):
-        all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
+        if unrel_parsed.released_exports:
+            all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
 
     if unrel_parsed is not None and unrel_parsed.released_exports:
         best_export_by_row, unmatched_exports = _collect_best_exports(
             unrel_parsed.released_exports, all_rel_rows, rel_gid
         )
         # Keep unmatched exports in Unreleased so they are never lost or falsely pruned.
-        if unmatched_exports:
+        if norm_tab in {"unreleased", "all"} and unmatched_exports:
             unrel_parsed.entries.extend(unmatched_exports)
 
     if unrel_parsed is not None and norm_tab in {"unreleased", "all"}:
         parse_parts.append(unrel_parsed)
 
-    if norm_tab in {"released", "all"}:
-        rel_parsed = await fetch_released_tracks(
-            resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
-        )
-        if unrel_parsed is None:
-            unrel_parsed = await fetch_unreleased_tracks(
-                resolved_sheet_id, resolved_gid, exclude_released_exports=True
-            )
-            if unrel_parsed.released_exports and all_rel_rows:
-                best_export_by_row, _ = _collect_best_exports(
-                    unrel_parsed.released_exports, all_rel_rows, rel_gid
-                )
+    if rel_parsed is not None and norm_tab in {"released", "all"}:
         if best_export_by_row:
             upgraded_entries: list[TrackEntry] = []
             seen_rel_rows: set[int] = set()
@@ -417,6 +440,7 @@ async def sync_sheet(
                             "quality = ?, all_urls_json = ? WHERE id = ?",
                             drift_updates,
                         )
+                        db._write_gen += 1
 
         existing = db.get_existing_statuses()
         indexed_released_sources = (
@@ -425,6 +449,7 @@ async def sync_sheet(
             else {}
         )
         to_process: list[TrackEntry] = []
+        metadata_to_refresh: list[TrackEntry] = []
         already_indexed = 0
         skipped_prev_failed = 0
         unready_norm_names: set[str] = set()
@@ -432,7 +457,7 @@ async def sync_sheet(
         for entry in parsed.entries:
             status = existing.get(entry.source_key)
             if status == "indexed" and not force:
-                db.upsert_track_metadata_only(entry)
+                metadata_to_refresh.append(entry)
                 already_indexed += 1
                 continue
             if (
@@ -456,6 +481,9 @@ async def sync_sheet(
                     unready_norm_names.add(norm_n)
                 continue
             to_process.append(entry)
+
+        if metadata_to_refresh:
+            db.upsert_tracks_metadata_bulk(metadata_to_refresh)
 
         if limit is not None and limit >= 0:
             to_process = to_process[:limit]
@@ -605,7 +633,7 @@ async def sync_sheet(
         db.set_sync_meta("skipped_no_link", str(len(parsed.skipped_no_link)))
 
         if rebuild_index and (
-            newly_indexed > 0 or pruned_stale > 0 or not db.stats()["fast_index_ready"]
+            newly_indexed > 0 or pruned_stale > 0 or not db.has_fast_index()
         ):
             db.build_fast_index()
     finally:
@@ -637,14 +665,17 @@ class UpgradeSummary:
     errors: int
     landmarks_added: int
     sample_matches: list[dict[str, Any]] = field(default_factory=list)
+    rescued_unlinked: int = 0
 
 
 async def upgrade_released_previews(
     *,
     db_path: Path | str | None = None,
+    sheet_id: str | None = None,
     concurrency: int = 4,
     limit: int | None = None,
     include_failed: bool = True,
+    include_unlinked: bool = False,
     dry_run: bool = False,
     show_progress: bool = True,
     console: Console | None = None,
@@ -658,7 +689,7 @@ async def upgrade_released_previews(
         with db._lock:
             sql = (
                 "SELECT id, sheet_row, era, name, full_name_cell, track_length, "
-                "status, download_source, duration_sec, all_urls_json "
+                "group_key, status, download_source, duration_sec, all_urls_json "
                 "FROM tracks WHERE sheet_tab = 'Released' AND ("
                 "(status = 'indexed' AND download_source = 'ytdlp' AND duration_sec <= 35.0)"
             )
@@ -666,13 +697,51 @@ async def upgrade_released_previews(
                 sql += " OR status = 'failed'"
             sql += ") ORDER BY CASE WHEN status = 'indexed' THEN 0 ELSE 1 END, sheet_row"
             rows = db.conn.execute(sql).fetchall()
+            indexed_gkeys = {
+                str(r["group_key"] or "")
+                for r in db.conn.execute(
+                    "SELECT group_key FROM tracks WHERE sheet_tab = 'Released' AND status = 'indexed'"
+                ).fetchall()
+            }
 
         candidates = [dict(r) for r in rows]
+        if include_unlinked:
+            cand_gkeys = {str(c.get("group_key") or "") for c in candidates}
+            all_rel_rows = await fetch_all_released_yeat_rows(
+                get_sheet_id(sheet_id), RELEASED_SHEET_GID
+            )
+            for rel in all_rel_rows:
+                gk = rel.group_key or released_song_key(rel.era, rel.name, rel.track_type)
+                if gk in indexed_gkeys or gk in cand_gkeys:
+                    continue
+                if not rel.all_urls and not rel.track_length:
+                    continue
+                notes_low = (rel.notes or "").lower()
+                # YouTube Official Audio is explicit/streaming; never clone it onto clean-edition rows.
+                if "clean edition" in notes_low or "clean version" in notes_low:
+                    continue
+                cand_gkeys.add(gk)
+                candidates.append(
+                    {
+                        "id": None,
+                        "sheet_row": rel.sheet_row,
+                        "era": rel.era,
+                        "name": rel.name,
+                        "full_name_cell": rel.full_name_cell,
+                        "track_length": rel.track_length,
+                        "group_key": gk,
+                        "status": "unlinked",
+                        "download_source": "",
+                        "duration_sec": 0.0,
+                        "all_urls_json": json.dumps(rel.all_urls, ensure_ascii=False),
+                        "entry": rel,
+                    }
+                )
         if limit is not None and limit >= 0:
             candidates = candidates[:limit]
 
         if not candidates:
-            return UpgradeSummary(0, 0, 0, 0, 0, 0, [])
+            return UpgradeSummary(0, 0, 0, 0, 0, 0, [], 0)
 
         sem = asyncio.Semaphore(max(1, concurrency))
         bot_block_flag = False
@@ -707,7 +776,10 @@ async def upgrade_released_previews(
                     assert dl is not None
                     try:
                         pcm, dur_sec = await asyncio.to_thread(
-                            decode_audio_to_pcm, dl.audio_path, None
+                            decode_audio_to_pcm,
+                            dl.audio_path,
+                            None,
+                            timeout=FFMPEG_INDEX_TIMEOUT_SEC,
                         )
                         lms = await asyncio.to_thread(fingerprint_pcm, pcm)
                         if not lms:
@@ -720,6 +792,7 @@ async def upgrade_released_previews(
 
         upgraded_previews = 0
         rescued_failed = 0
+        rescued_unlinked = 0
         no_match = 0
         errors = 0
         landmarks_added = 0
@@ -728,56 +801,94 @@ async def upgrade_released_previews(
         consecutive_bot_errs = 0
 
         def _flush_batch() -> None:
-            nonlocal upgraded_previews, rescued_failed, landmarks_added
+            nonlocal upgraded_previews, rescued_failed, rescued_unlinked, landmarks_added
             if not pending_batch:
                 return
-            ids = {int(c["id"]) for c, _, _, _ in pending_batch}
-            db.delete_fingerprints_bulk(ids)
-            now = datetime.now(timezone.utc).isoformat()
-            with db._lock, db.conn:
-                for c, dur_sec, lms, meta in pending_batch:
-                    tid = int(c["id"])
-                    packed = list({(h, (tid << 16) | (t & 0xFFFF)) for h, t in lms})
-                    if packed:
-                        db.conn.executemany(
-                            "INSERT OR IGNORE INTO fingerprints (hash, track_t) VALUES (?, ?)",
-                            packed,
+            existing_items = [item for item in pending_batch if item[0].get("id") is not None]
+            unlinked_items = [item for item in pending_batch if item[0].get("id") is None]
+
+            if existing_items:
+                ids = {int(c["id"]) for c, _, _, _ in existing_items}
+                db.delete_fingerprints_bulk(ids)
+                now = datetime.now(timezone.utc).isoformat()
+                with db._lock, db.conn:
+                    for c, dur_sec, lms, meta in existing_items:
+                        tid = int(c["id"])
+                        packed = list({(h, (tid << 16) | (t & 0xFFFF)) for h, t in lms})
+                        if packed:
+                            db.conn.executemany(
+                                "INSERT OR IGNORE INTO fingerprints (hash, track_t) VALUES (?, ?)",
+                                packed,
+                            )
+                        try:
+                            prev_urls = json.loads(c.get("all_urls_json") or "[]")
+                        except json.JSONDecodeError:
+                            prev_urls = []
+                        yt_url = str(meta.get("url") or "")
+                        merged_urls = list(
+                            dict.fromkeys(
+                                [*(prev_urls if isinstance(prev_urls, list) else []), *([yt_url] if yt_url else [])]
+                            )
                         )
-                    try:
-                        prev_urls = json.loads(c.get("all_urls_json") or "[]")
-                    except json.JSONDecodeError:
-                        prev_urls = []
-                    yt_url = str(meta.get("url") or "")
-                    merged_urls = list(
-                        dict.fromkeys(
-                            [*(prev_urls if isinstance(prev_urls, list) else []), *([yt_url] if yt_url else [])]
+                        db.conn.execute(
+                            """
+                            UPDATE tracks SET
+                                download_source = 'ytdlp_yt_fallback',
+                                duration_sec = ?,
+                                fingerprint_count = ?,
+                                status = 'indexed',
+                                error_message = NULL,
+                                indexed_at = ?,
+                                all_urls_json = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                dur_sec,
+                                len(packed),
+                                now,
+                                json.dumps(merged_urls, ensure_ascii=False),
+                                tid,
+                            ),
                         )
-                    )
-                    db.conn.execute(
-                        """
-                        UPDATE tracks SET
-                            download_source = 'ytdlp_yt_fallback',
-                            duration_sec = ?,
-                            fingerprint_count = ?,
-                            status = 'indexed',
-                            error_message = NULL,
-                            indexed_at = ?,
-                            all_urls_json = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            dur_sec,
-                            len(packed),
-                            now,
-                            json.dumps(merged_urls, ensure_ascii=False),
-                            tid,
-                        ),
-                    )
-                    landmarks_added += len(packed)
-                    if c["status"] == "indexed":
-                        upgraded_previews += 1
-                    else:
-                        rescued_failed += 1
+                        landmarks_added += len(packed)
+                        if c["status"] == "indexed":
+                            upgraded_previews += 1
+                        else:
+                            rescued_failed += 1
+                    db._write_gen += 1
+
+            for c, dur_sec, lms, meta in unlinked_items:
+                rel: TrackEntry = c["entry"]
+                yt_url = str(meta.get("url") or "")
+                digest = hashlib.sha1((yt_url or rel.source_key).encode("utf-8")).hexdigest()[:16]
+                merged_urls = list(
+                    dict.fromkeys([*rel.all_urls, *([yt_url] if yt_url else [])])
+                )
+                new_entry = TrackEntry(
+                    source_key=f"ytdlp_yt:{digest}",
+                    sheet_row=rel.sheet_row,
+                    era=rel.era,
+                    name=rel.name,
+                    full_name_cell=rel.full_name_cell,
+                    notes=rel.notes,
+                    track_length=rel.track_length,
+                    file_date=rel.file_date,
+                    first_preview=rel.first_preview,
+                    leak_date=rel.leak_date,
+                    og_file_leak_date=rel.og_file_leak_date,
+                    track_type=rel.track_type,
+                    available_length="Released",
+                    quality=rel.quality,
+                    primary_url=yt_url or rel.primary_url,
+                    sheet_tab="Released",
+                    sheet_gid=rel.sheet_gid or RELEASED_SHEET_GID,
+                    group_key=c["group_key"],
+                    all_urls=merged_urls,
+                )
+                added = db.upsert_indexed_track(new_entry, "ytdlp_yt_fallback", dur_sec, lms)
+                landmarks_added += added
+                rescued_unlinked += 1
+
             pending_batch.clear()
 
         tasks = [asyncio.create_task(_upgrade_one(c)) for c in candidates]
@@ -801,7 +912,10 @@ async def upgrade_released_previews(
                         errors += 1
                         if "bot" in err.lower() or "captcha" in err.lower():
                             consecutive_bot_errs += 1
-                            if consecutive_bot_errs >= 5 and upgraded_previews + rescued_failed == 0:
+                            if (
+                                consecutive_bot_errs >= 5
+                                and upgraded_previews + rescued_failed + rescued_unlinked == 0
+                            ):
                                 bot_block_flag = True
                         else:
                             consecutive_bot_errs = 0
@@ -826,6 +940,8 @@ async def upgrade_released_previews(
                         if dry_run:
                             if cand["status"] == "indexed":
                                 upgraded_previews += 1
+                            elif cand["status"] == "unlinked":
+                                rescued_unlinked += 1
                             else:
                                 rescued_failed += 1
                         elif lms is not None:
@@ -842,7 +958,7 @@ async def upgrade_released_previews(
             raise
 
         _flush_batch()
-        if not dry_run and (upgraded_previews + rescued_failed) > 0:
+        if not dry_run and (upgraded_previews + rescued_failed + rescued_unlinked) > 0:
             db.build_fast_index()
     finally:
         db.close()
@@ -855,4 +971,5 @@ async def upgrade_released_previews(
         errors=errors,
         landmarks_added=landmarks_added,
         sample_matches=sample_matches,
+        rescued_unlinked=rescued_unlinked,
     )

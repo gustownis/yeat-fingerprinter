@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
-import unicodedata
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
 
-from .config import RELEASED_SHEET_GID, get_db_path, get_sheet_id
+from .config import (
+    FFMPEG_INDEX_TIMEOUT_SEC,
+    RELEASED_SHEET_GID,
+    get_db_path,
+    get_sheet_id,
+)
 from .db import FingerprintDB
 from .downloader import decode_audio_to_pcm
 from .fingerprint import fingerprint_pcm
 from .sheet import TrackEntry, fetch_all_released_yeat_rows, released_song_key
+from .text_utils import clean_plain_text
 
 AUDIO_EXTS = frozenset({".flac", ".m4a", ".mp3", ".wav", ".alac", ".ogg", ".opus"})
 _TRACK_PREFIX_RE = re.compile(r"^\s*(?:\d{1,2}-)?\d{1,2}\.\s+")
@@ -60,15 +67,10 @@ class LocalIndexSummary:
 
 def normalize_title(text: str) -> str:
     """Normalize a track or album title by stripping accents, track numbers, and credits."""
-    s = unicodedata.normalize("NFKD", text)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = _TRACK_PREFIX_RE.sub("", s)
+    s = _TRACK_PREFIX_RE.sub("", text)
     s = _DASH_NUM_PREFIX_RE.sub("", s)
     s = _PAREN_TAG_RE.sub("", s)
-    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
-    s = re.sub(r"['\"]", "", s)
-    s = re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
-    return s
+    return clean_plain_text(s)
 
 
 def is_custom_or_duplicate(
@@ -118,6 +120,8 @@ def match_to_released_entry(
     title: str,
     album: str,
     released_rows: list[TrackEntry],
+    *,
+    title_index: dict[str, list[TrackEntry]] | None = None,
 ) -> TrackEntry | None:
     """Find the best matching Released sheet row for a local track."""
     norm_t = normalize_title(title)
@@ -125,9 +129,12 @@ def match_to_released_entry(
         return None
     norm_a = normalize_title(album)
 
-    exact_title_matches = [
-        r for r in released_rows if normalize_title(r.name) == norm_t
-    ]
+    if title_index is not None:
+        exact_title_matches = list(title_index.get(norm_t, ()))
+    else:
+        exact_title_matches = [
+            r for r in released_rows if normalize_title(r.name) == norm_t
+        ]
     if not exact_title_matches:
         return None
 
@@ -217,6 +224,12 @@ async def index_local_folders(
     for f in all_files:
         by_parent.setdefault(f.parent, []).append(f)
 
+    title_index: dict[str, list[TrackEntry]] = {}
+    for r in released_rows:
+        nt = normalize_title(r.name)
+        if nt:
+            title_index.setdefault(nt, []).append(r)
+
     candidate_pairs: list[tuple[Path, str, str, TrackEntry]] = []
     for parent, files in by_parent.items():
         ext_counts = Counter(f.suffix.lower() for f in files)
@@ -239,7 +252,9 @@ async def index_local_folders(
                 )
                 continue
 
-            matched = match_to_released_entry(title, album, released_rows)
+            matched = match_to_released_entry(
+                title, album, released_rows, title_index=title_index
+            )
             if matched is not None:
                 matched_to_sheet += 1
                 stable_gk = released_song_key(
@@ -326,22 +341,42 @@ async def index_local_folders(
             else:
                 to_index.append((f, entry))
 
-        for f, entry in to_index:
+        def _decode_and_fp(
+            item: tuple[Path, TrackEntry],
+        ) -> tuple[Path, TrackEntry, float, list[tuple[int, int]] | None, str | None]:
+            file_path, ent = item
             try:
-                pcm, dur = decode_audio_to_pcm(f, max_seconds=None)
+                pcm, dur = decode_audio_to_pcm(
+                    file_path, max_seconds=None, timeout=FFMPEG_INDEX_TIMEOUT_SEC
+                )
                 landmarks = fingerprint_pcm(pcm)
                 if not landmarks:
                     raise RuntimeError("Extracted 0 landmarks")
+                return file_path, ent, dur, landmarks, None
+            except Exception as exc:
+                return file_path, ent, 0.0, None, str(exc)
+
+        workers = min(4, max(1, os.cpu_count() or 2), len(to_index)) if to_index else 1
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                processed = list(ex.map(_decode_and_fp, to_index))
+        else:
+            processed = [_decode_and_fp(item) for item in to_index]
+
+        for f, entry, dur, landmarks, err in processed:
+            if err is None and landmarks is not None:
                 added = db.upsert_indexed_track(entry, "local_rip", dur, landmarks)
                 newly_indexed += 1
                 total_landmarks_added += added
-            except Exception as exc:
-                db.mark_track_failed(entry, str(exc))
+            else:
+                db.mark_track_failed(entry, err or "Unknown error")
                 failed += 1
-                out.print(f"[red]Failed:[/red] {f.name}: {exc}")
+                out.print(f"[red]Failed:[/red] {f.name}: {err}")
 
-        if rebuild_index and newly_indexed > 0:
-            db.build_fast_index()
+        if newly_indexed > 0:
+            db.dedupe_released_rows()
+            if rebuild_index:
+                db.build_fast_index()
     finally:
         db.close()
 

@@ -513,7 +513,11 @@ class TestFingerprintAndDB(unittest.TestCase):
                     raise RuntimeError("HTTP 404")
                 return DownloadResult(audio_path=dummy_audio, source_used="pillows_get", is_temp=False)
 
-            def _fake_decode(path: Path, max_seconds: float | None = None):
+            def _fake_decode(
+                path: Path,
+                max_seconds: float | None = None,
+                timeout: float | None = None,
+            ):
                 return song_a, 20.0
 
             with mock.patch("yeat_fp.sync.download_track_audio", side_effect=_fake_dl), mock.patch(
@@ -1043,6 +1047,357 @@ class TestFingerprintAndDB(unittest.TestCase):
                 noise = rng.normal(0.0, 0.25, size=int(1.2 * SAMPLE_RATE)).astype(np.float32)
                 resp_noise = fp.identify_pcm(noise, top_k=3)
                 self.assertFalse(resp_noise.matched)
+
+    def test_concurrent_mmap_hot_reload_refcount(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        song_a = _make_song(seed=1101, duration_sec=20.0)
+        song_b = _make_song(seed=1102, duration_sec=20.0)
+        q_lms = fingerprint_pcm(song_a[int(2.0 * SAMPLE_RATE) : int(10.0 * SAMPLE_RATE)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "concurrent_reload.db"
+            with FingerprintDB(db_path) as db:
+                db.upsert_indexed_track(
+                    _dummy_entry(1, "Concurrent A"), "pillows_get", 20.0, fingerprint_pcm(song_a)
+                )
+                db.build_fast_index()
+
+                errors: list[Exception] = []
+
+                def _reader(iters: int) -> None:
+                    try:
+                        for _ in range(iters):
+                            res = db.identify(q_lms, top_k=2)
+                            if not res or res[0].name != "Concurrent A":
+                                raise AssertionError(f"Unexpected match: {res}")
+                    except Exception as exc:
+                        errors.append(exc)
+
+                def _reloader() -> None:
+                    try:
+                        for i in range(4):
+                            # Trigger fresh CSR generations while readers are actively querying
+                            with FingerprintDB(db_path) as writer:
+                                if i == 1:
+                                    writer.upsert_indexed_track(
+                                        _dummy_entry(2, "Concurrent B"),
+                                        "pillows_get",
+                                        20.0,
+                                        fingerprint_pcm(song_b),
+                                    )
+                                writer.build_fast_index()
+                    except Exception as exc:
+                        errors.append(exc)
+
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    futs = [ex.submit(_reader, 25) for _ in range(5)]
+                    futs.append(ex.submit(_reloader))
+                    for f in futs:
+                        f.result()
+
+                self.assertEqual(errors, [])
+
+    def test_extreme_speeds_075x_130x_and_buried_short_snippet(self) -> None:
+        song_a = _make_song(seed=1201, duration_sec=24.0)
+        song_b = _make_song(seed=1202, duration_sec=24.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "wide_speed_buried.db"
+            with YeatFingerprinter(db_path) as fp:
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(1, "Wide Song"), "pillows_get", 24.0, fingerprint_pcm(song_a)
+                )
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(2, "Decoy Song"), "pillows_get", 24.0, fingerprint_pcm(song_b)
+                )
+                fp.db.build_fast_index()
+
+                excerpt = song_a[int(5.0 * SAMPLE_RATE) : int(15.0 * SAMPLE_RATE)]
+
+                # 1) 0.75x heavy slowed
+                slow_075 = resample_for_speed(excerpt, 1.0 / 0.75)
+                res_075 = fp.identify_pcm(slow_075, top_k=3)
+                self.assertTrue(res_075.matched)
+                assert res_075.best is not None
+                self.assertEqual(res_075.best.name, "Wide Song")
+                self.assertAlmostEqual(res_075.speed_factor, 0.75, delta=0.03)
+
+                # 2) 1.30x nightcore / heavy sped up
+                fast_130 = resample_for_speed(excerpt, 1.0 / 1.30)
+                res_130 = fp.identify_pcm(fast_130, top_k=3)
+                self.assertTrue(res_130.matched)
+                assert res_130.best is not None
+                self.assertEqual(res_130.best.name, "Wide Song")
+                self.assertAlmostEqual(res_130.speed_factor, 1.30, delta=0.03)
+
+                # 3) Short 1.5s snippet buried after 9s of quiet talking/noise (12.5s total)
+                rng = np.random.default_rng(1203)
+                quiet_intro = rng.normal(0.0, 0.015, size=int(9.0 * SAMPLE_RATE)).astype(np.float32)
+                quiet_tail = rng.normal(0.0, 0.015, size=int(2.0 * SAMPLE_RATE)).astype(np.float32)
+                short_mid = song_a[int(8.0 * SAMPLE_RATE) + 128 : int(9.5 * SAMPLE_RATE) + 128]
+                buried = np.concatenate([quiet_intro, short_mid, quiet_tail])
+                res_buried = fp.identify_pcm(buried, top_k=3)
+                self.assertTrue(res_buried.matched)
+                assert res_buried.best is not None
+                self.assertEqual(res_buried.best.name, "Wide Song")
+
+    def test_released_wins_source_key_overlap_in_merge(self) -> None:
+        from yeat_fp.sync import _merge_parse_results
+
+        unrel = _dummy_entry(1316, "all of it [V1]")
+        unrel.sheet_tab = "Unreleased"
+        rel = _dummy_entry(1316, "All of it")
+        rel.sheet_row = 457
+        rel.sheet_tab = "Released"
+        merged = _merge_parse_results(
+            [
+                SheetParseResult([unrel], [], [], 1),
+                SheetParseResult([rel], [], [], 1),
+            ]
+        )
+        self.assertEqual(len(merged.entries), 1)
+        self.assertEqual(merged.entries[0].sheet_tab, "Released")
+        self.assertEqual(merged.entries[0].name, "All of it")
+
+    def test_fast_index_max_posting_and_exact_parity(self) -> None:
+        from yeat_fp import fast_index as fi_mod
+
+        song_a = _make_song(seed=1301, duration_sec=20.0)
+        song_b = _make_song(seed=1302, duration_sec=20.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "mp_test.db"
+            with FingerprintDB(db_path) as db:
+                db.upsert_indexed_track(
+                    _dummy_entry(1, "Alpha"), "pillows_get", 20.0, fingerprint_pcm(song_a)
+                )
+                db.upsert_indexed_track(
+                    _dummy_entry(2, "Beta"), "pillows_get", 20.0, fingerprint_pcm(song_b)
+                )
+                sql_res = db.identify(
+                    fingerprint_pcm(song_a[int(2.0 * SAMPLE_RATE) : int(10.0 * SAMPLE_RATE)]),
+                    top_k=3,
+                )
+                db.build_fast_index()
+                q_lms = fingerprint_pcm(song_a[int(2.0 * SAMPLE_RATE) : int(10.0 * SAMPLE_RATE)])
+                idx_res = db.identify(q_lms, top_k=3)
+                self.assertEqual(idx_res[0].track_id, sql_res[0].track_id)
+                self.assertEqual(idx_res[0].aligned_hits, sql_res[0].aligned_hits)
+                self.assertEqual(idx_res[0].exact_hits, sql_res[0].exact_hits)
+
+                fast_idx = db._get_fast_index()
+                assert fast_idx is not None
+                with mock.patch.object(fi_mod, "LARGE_INDEX_MIN_UNIQUE_HASHES", 1):
+                    capped = fast_idx.query_top_tracks(
+                        list(set(q_lms)), raw_limit=5, max_posting=1
+                    )
+                    self.assertTrue(capped)
+                    self.assertEqual(capped[0][4], sql_res[0].track_id)
+                    # Floor check: even with max_posting=0.5 (none <= 0), short-clip floor keeps hits
+                    h_list = list(set(q_lms))[:30]
+                    floored = fast_idx.query_top_tracks(
+                        h_list, raw_limit=5, max_posting=1
+                    )
+                    self.assertTrue(floored)
+                    self.assertEqual(floored[0][4], sql_res[0].track_id)
+
+    def test_single_pass_npy_header_csr_v2_roundtrip(self) -> None:
+        from yeat_fp.fast_index import _make_npy_u32_1d_header
+
+        for n in (0, 1, 1234, 37_378_104):
+            hdr = _make_npy_u32_1d_header(n, 128)
+            self.assertEqual(len(hdr), 128)
+            self.assertTrue(hdr.startswith(b"\x93NUMPY\x01\x00"))
+            self.assertTrue(hdr.endswith(b"\n"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "empty_csr.db"
+            with FingerprintDB(db_path) as db:
+                meta = db.build_fast_index()
+                self.assertEqual(meta["rows_written"], 0)
+                self.assertEqual(meta["unique_hashes"], 0)
+                uniq_p, off_p, tt_p, _ = csr_paths_for(db_path)
+                self.assertEqual(np.load(str(uniq_p), mmap_mode="r").shape, (0,))
+                self.assertEqual(np.load(str(off_p), mmap_mode="r").shape, (1,))
+                self.assertEqual(np.load(str(tt_p), mmap_mode="r").shape, (0,))
+
+    def test_zero_write_open_and_metadata_cache_invalidation(self) -> None:
+        song_a = _make_song(seed=1401, duration_sec=20.0)
+        q_lms = fingerprint_pcm(song_a[int(2.0 * SAMPLE_RATE) : int(10.0 * SAMPLE_RATE)])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "zw_cache.db"
+            with FingerprintDB(db_path) as writer:
+                writer.upsert_indexed_track(
+                    _dummy_entry(1, "Original Title"),
+                    "pillows_get",
+                    20.0,
+                    fingerprint_pcm(song_a),
+                )
+                writer.build_fast_index()
+
+            # Flush WAL once and record timestamps
+            with FingerprintDB(db_path) as reader:
+                self.assertEqual(
+                    int(reader.conn.execute("PRAGMA user_version").fetchone()[0]), 2
+                )
+                st_before = (db_path.stat().st_mtime_ns, db_path.stat().st_size)
+                res1 = reader.identify(q_lms, top_k=2)
+                self.assertEqual(res1[0].name, "Original Title")
+                _ = reader.stats()
+
+            # Second read-only open must NOT write to DB file
+            with FingerprintDB(db_path) as reader2:
+                res2 = reader2.identify(q_lms, top_k=2)
+                self.assertEqual(res2[0].name, "Original Title")
+                st_after = (db_path.stat().st_mtime_ns, db_path.stat().st_size)
+                self.assertEqual(st_before, st_after)
+
+                # External connection updates metadata -> PRAGMA data_version invalidates cache
+                with FingerprintDB(db_path) as writer2:
+                    updated = _dummy_entry(1, "Renamed Track")
+                    writer2.upsert_tracks_metadata_bulk([updated])
+
+                res3 = reader2.identify(q_lms, top_k=2)
+                self.assertEqual(res3[0].name, "Renamed Track")
+
+    def test_sibling_song_ratio_in_short_and_sped_up_fallback(self) -> None:
+        song_base = _make_song(seed=1501, duration_sec=24.0)
+        rng = np.random.default_rng(1502)
+        song_rel = (song_base + rng.normal(0.0, 0.008, size=len(song_base))).astype(
+            np.float32
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with YeatFingerprinter(Path(tmpdir) / "sibling_fb.db") as fp:
+                e_demo = _dummy_entry(1, "2 Rich [V1]")
+                e_demo.full_name_cell = "2 Rich [V1]\n(Flawless)"
+                e_demo.sheet_tab = "Unreleased"
+                e_demo.track_type = "Demo"
+                fp.db.upsert_indexed_track(
+                    e_demo, "pillows_get", 24.0, fingerprint_pcm(song_base)
+                )
+
+                e_rel = _dummy_entry(2, "Flawless")
+                e_rel.full_name_cell = "Flawless\n(2 Rich)"
+                e_rel.sheet_tab = "Released"
+                e_rel.track_type = "EP Track"
+                fp.db.upsert_indexed_track(
+                    e_rel, "local_rip", 24.0, fingerprint_pcm(song_rel)
+                )
+                fp.db.build_fast_index()
+
+                # Short 1.4s out-of-phase clip matches despite identical sibling version
+                start = int(6.0 * SAMPLE_RATE) + 128
+                short_clip = song_base[start : start + int(1.4 * SAMPLE_RATE)]
+                r_short = fp.identify_pcm(short_clip, top_k=3)
+                self.assertTrue(r_short.matched)
+                assert r_short.best is not None
+                self.assertIn(r_short.best.name, {"Flawless", "2 Rich [V1]"})
+
+                # Short 2.0s sped-up 1.15x clip matches despite identical sibling version
+                fast_song = resample_for_speed(song_base, 1.0 / 1.15)
+                s_fast = int(5.0 * SAMPLE_RATE)
+                fast_clip = fast_song[s_fast : s_fast + int(2.0 * SAMPLE_RATE)]
+                r_fast = fp.identify_pcm(fast_clip, top_k=3)
+                self.assertTrue(r_fast.matched)
+                assert r_fast.best is not None
+                self.assertIn(r_fast.best.name, {"Flawless", "2 Rich [V1]"})
+
+    def test_quiet_recording_normalization_fallback(self) -> None:
+        from yeat_fp.fingerprint import normalize_quiet_pcm
+
+        song = _make_song(seed=1601, duration_sec=20.0)
+        excerpt = song[int(4.0 * SAMPLE_RATE) : int(14.0 * SAMPLE_RATE)]
+        peak = float(np.max(np.abs(excerpt)))
+        quiet = (excerpt * (0.04 / peak)).astype(np.float32)
+
+        normed = normalize_quiet_pcm(quiet)
+        self.assertIsNotNone(normed)
+        assert normed is not None
+        self.assertAlmostEqual(float(np.max(np.abs(normed))), 0.8, delta=0.01)
+        self.assertIsNone(normalize_quiet_pcm(excerpt))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with YeatFingerprinter(Path(tmpdir) / "quiet.db") as fp:
+                fp.db.upsert_indexed_track(
+                    _dummy_entry(1, "Quiet Grail"),
+                    "pillows_get",
+                    20.0,
+                    fingerprint_pcm(song),
+                )
+                fp.db.build_fast_index()
+                resp = fp.identify_pcm(quiet, top_k=3)
+                self.assertTrue(resp.matched)
+                assert resp.best is not None
+                self.assertEqual(resp.best.name, "Quiet Grail")
+
+    def test_multiphase_stft_and_bisect_slice_parity(self) -> None:
+        from yeat_fp.api import _SHORT_CLIP_PHASES, _slice_landmarks
+        from yeat_fp.fingerprint import extract_peaks_multiphase
+
+        song = _make_song(seed=1701, duration_sec=6.0)
+        mp = extract_peaks_multiphase(
+            song, _SHORT_CLIP_PHASES, peak_percentile=55.0, neighborhood=(7, 9)
+        )
+        for ph in _SHORT_CLIP_PHASES:
+            ref = extract_peaks(
+                song[ph:] if ph > 0 else song,
+                peak_percentile=55.0,
+                neighborhood=(7, 9),
+            )
+            self.assertEqual(mp[ph].shape, ref.shape)
+            self.assertTrue(np.array_equal(mp[ph], ref), f"Mismatch at phase {ph}")
+
+        lms = generate_landmarks(mp[0])
+        lm_times = [t for _, t in lms]
+        for f0, f1 in ((0, 50), (20, 90), (45, 130), (100, 300)):
+            self.assertEqual(
+                _slice_landmarks(lms, f0, f1, lm_times=lm_times),
+                _slice_landmarks(lms, f0, f1),
+            )
+
+    def test_search_tracks_accent_insensitive_and_failed_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "search_qol.db") as db:
+                e1 = _dummy_entry(1, "Flawlëss")
+                e1.sheet_tab = "Released"
+                e1.sheet_row = 553
+                e1.era = "Lyfë"
+                db.upsert_indexed_track(e1, "local_rip", 176.0, [(1, 1)])
+
+                e2 = _dummy_entry(2, "Morning Mudd")
+                e2.sheet_tab = "Unreleased"
+                e2.sheet_row = 200
+                e2.era = "Up 2 Më"
+                db.upsert_indexed_track(e2, "pillows_get", 150.0, [(2, 2)])
+
+                e3 = _dummy_entry(3, "Dead Link")
+                e3.sheet_tab = "Released"
+                e3.sheet_row = 12
+                db.mark_track_failed(e3, "HTTP 404")
+
+                e4 = _dummy_entry(4, "Bad Unrel")
+                e4.sheet_tab = "Unreleased"
+                e4.sheet_row = 99
+                db.mark_track_failed(e4, "HTTP 500")
+
+                r_flaw = db.search_tracks("flawless")
+                self.assertEqual(len(r_flaw), 1)
+                self.assertEqual(r_flaw[0]["name"], "Flawlëss")
+                self.assertIn("range=C553", r_flaw[0]["sheet_url"])
+
+                r_era = db.search_tracks("up 2 me")
+                self.assertEqual(len(r_era), 1)
+                self.assertEqual(r_era[0]["name"], "Morning Mudd")
+
+                self.assertEqual(db.search_tracks("flawless", tab="unreleased"), [])
+                self.assertEqual(len(db.search_tracks("dead", status="failed")), 1)
+
+                failed_all = db.list_failed_tracks()
+                self.assertEqual(len(failed_all), 2)
+                failed_rel = db.list_failed_tracks(tab="released")
+                self.assertEqual(len(failed_rel), 1)
+                self.assertEqual(failed_rel[0]["name"], "Dead Link")
+                self.assertIn("range=C12", failed_rel[0]["sheet_url"])
 
 
 if __name__ == "__main__":

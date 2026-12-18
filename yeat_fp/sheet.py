@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import io
 import re
-import unicodedata
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -18,6 +19,7 @@ from .config import (
     DEFAULT_SHEET_ID,
     RELEASED_SHEET_GID,
 )
+from .text_utils import clean_plain_text
 
 _URL_RE = re.compile(r"https?://[^\s,]+")
 _PILLOWS_RE = re.compile(
@@ -163,11 +165,7 @@ def is_released_file_export(track_type: str, notes: str) -> bool:
 
 
 def _clean_plain_text(text: str) -> str:
-    s = unicodedata.normalize("NFKD", text)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
-    s = re.sub(r"['\"]", "", s)
-    return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
+    return clean_plain_text(text)
 
 
 def released_song_key(era: str, name: str, track_type: str = "") -> str:
@@ -254,12 +252,103 @@ def extract_title_tokens(full_name_cell: str, notes: str = "") -> set[str]:
     return tokens
 
 
+@dataclass(slots=True)
+class PreparedReleasedRow:
+    """Precomputed normalized fields for fast export-to-Released matching."""
+
+    index: int
+    row: TrackEntry
+    r_artist: str
+    r_collab: set[str]
+    r_primary: set[str]
+    r_primary_compact: set[str]
+    r_alt_toks: set[str]
+    r_era_clean: str
+    r_prod: set[str]
+    r_meta_clean: str
+    r_is_clean: bool
+    r_is_physical: bool
+    r_ver: int | None
+    r_dur: float | None
+
+
+class PreparedReleasedIndex:
+    """Pre-indexed Released rows for O(1) candidate lookup in match_export_to_released."""
+
+    def __init__(self, released_rows: list[TrackEntry]) -> None:
+        self.rows: list[PreparedReleasedRow] = []
+        self.by_exact: dict[str, list[PreparedReleasedRow]] = {}
+        self.by_compact: dict[str, list[PreparedReleasedRow]] = {}
+
+        for idx, r in enumerate(released_rows):
+            r_lines = [
+                line.strip()
+                for line in (r.full_name_cell or r.name).splitlines()
+                if line.strip()
+            ]
+            r_first = r_lines[0] if r_lines else ""
+            r_artist, r_title_no_art = _split_artist_prefix(r_first)
+            r_first_full = _clean_title_for_match(r_first)
+            r_alt_toks: set[str] = set()
+            for line in r_lines[1:]:
+                if line.startswith("(") and line.endswith(")") and not _CREDIT_PAREN_RE.match(line):
+                    for part in line[1:-1].split(","):
+                        tok = _clean_title_for_match(part)
+                        if tok:
+                            r_alt_toks.add(tok)
+
+            r_primary = {t for t in (r_first_full, r_title_no_art) if t}
+            r_primary_compact = {t.replace(" ", "") for t in r_primary}
+            r_notes_low = (r.notes or "").lower()
+
+            prep = PreparedReleasedRow(
+                index=idx,
+                row=r,
+                r_artist=r_artist,
+                r_collab=_collaborator_tokens(r_artist) if r_artist else set(),
+                r_primary=r_primary,
+                r_primary_compact=r_primary_compact,
+                r_alt_toks=r_alt_toks,
+                r_era_clean=_clean_title_for_match(r.era or ""),
+                r_prod=_extract_prod_tokens(r.full_name_cell or r.name),
+                r_meta_clean=_clean_plain_text(f"{r.full_name_cell} {r.notes}"),
+                r_is_clean=("clean edition" in r_notes_low or "clean version" in r_notes_low),
+                r_is_physical=any(
+                    k in r_notes_low
+                    for k in ("physical edition", "physical copies", "physical cd")
+                ),
+                r_ver=_extract_version_num(r.name),
+                r_dur=_parse_mmss_sec(r.track_length or ""),
+            )
+            self.rows.append(prep)
+            for tok in r_primary | r_alt_toks:
+                self.by_exact.setdefault(tok, []).append(prep)
+            for ctok in r_primary_compact:
+                self.by_compact.setdefault(ctok, []).append(prep)
+
+    def candidates_for(
+        self,
+        exact_tokens: set[str],
+        compact_tokens: set[str],
+    ) -> list[PreparedReleasedRow]:
+        seen: dict[int, PreparedReleasedRow] = {}
+        for tok in exact_tokens:
+            for prep in self.by_exact.get(tok, ()):
+                seen[prep.index] = prep
+        for ctok in compact_tokens:
+            for prep in self.by_compact.get(ctok, ()):
+                seen[prep.index] = prep
+        return [seen[i] for i in sorted(seen)]
+
+
 def match_export_to_released(
     entry_name_cell: str,
     entry_notes: str,
     entry_era: str,
     released_rows: list[TrackEntry],
     entry_track_length: str = "",
+    *,
+    prepared: PreparedReleasedIndex | None = None,
 ) -> TrackEntry | None:
     """Match an Unreleased OG File / Master / Pre-mp3cut row to its exact Released row."""
     notes = entry_notes or ""
@@ -294,6 +383,7 @@ def match_export_to_released(
     u_prod = _extract_prod_tokens(entry_name_cell)
     u_era_clean = _clean_title_for_match(entry_era)
     u_dur = _parse_mmss_sec(entry_track_length)
+    u_meta_clean: str | None = None
     notes_low = notes.lower()
     lead_low = lead.lower()
     wants_original_v1 = bool(
@@ -311,28 +401,27 @@ def match_export_to_released(
         and not wants_original_v1
     )
 
+    rel_index = prepared if prepared is not None else PreparedReleasedIndex(released_rows)
+    exact_lookup: set[str] = set(lead_quoted)
+    exact_lookup.update(u_alt_toks)
+    if u_first_full:
+        exact_lookup.add(u_first_full)
+    if u_title_no_art:
+        exact_lookup.add(u_title_no_art)
+    compact_lookup: set[str] = set()
+    if lead_quoted:
+        compact_lookup.add(lead_quoted[0].replace(" ", ""))
+    if u_title_no_art:
+        compact_lookup.add(u_title_no_art.replace(" ", ""))
+
     best_score = -10**9
     best_row: TrackEntry | None = None
 
-    for r in released_rows:
-        r_lines = [
-            line.strip()
-            for line in (r.full_name_cell or r.name).splitlines()
-            if line.strip()
-        ]
-        r_first = r_lines[0] if r_lines else ""
-        r_artist, r_title_no_art = _split_artist_prefix(r_first)
-        r_first_full = _clean_title_for_match(r_first)
-        r_alt_toks: set[str] = set()
-        for line in r_lines[1:]:
-            if line.startswith("(") and line.endswith(")") and not _CREDIT_PAREN_RE.match(line):
-                for part in line[1:-1].split(","):
-                    tok = _clean_title_for_match(part)
-                    if tok:
-                        r_alt_toks.add(tok)
-
-        r_primary = {t for t in (r_first_full, r_title_no_art) if t}
-        r_primary_compact = {t.replace(" ", "") for t in r_primary}
+    for prep in rel_index.candidates_for(exact_lookup, compact_lookup):
+        r = prep.row
+        r_primary = prep.r_primary
+        r_primary_compact = prep.r_primary_compact
+        r_alt_toks = prep.r_alt_toks
 
         title_score = 0
         if lead_quoted:
@@ -361,43 +450,36 @@ def match_export_to_released(
 
         # Artist compatibility check (supports collab prefixes like "Drake & Yeat")
         artist_score = 0
-        r_collab = _collaborator_tokens(r_artist) if r_artist else set()
+        r_collab = prep.r_collab
+        r_artist = prep.r_artist
         if u_collab and r_collab:
             if u_collab & r_collab or u_artist in r_artist or r_artist in u_artist:
                 artist_score = 35
             else:
                 continue
         elif u_collab and not r_collab:
-            r_meta_clean = _clean_plain_text(f"{r.full_name_cell} {r.notes}")
-            if any(re.search(rf"\b{re.escape(tok)}\b", r_meta_clean) for tok in u_collab):
+            if any(re.search(rf"\b{re.escape(tok)}\b", prep.r_meta_clean) for tok in u_collab):
                 artist_score = 15
             else:
                 continue
         elif r_collab and not u_collab:
-            u_meta_clean = _clean_plain_text(f"{entry_name_cell} {notes}")
+            if u_meta_clean is None:
+                u_meta_clean = _clean_plain_text(f"{entry_name_cell} {notes}")
             if any(re.search(rf"\b{re.escape(tok)}\b", u_meta_clean) for tok in r_collab):
                 artist_score = 15
             else:
                 artist_score = -25
 
-        e_score = _era_similarity(u_era_clean, lead_low, _clean_title_for_match(r.era or ""))
+        e_score = _era_similarity(u_era_clean, lead_low, prep.r_era_clean)
 
         prod_score = 0
-        if u_prod:
-            r_prod = _extract_prod_tokens(r.full_name_cell or r.name)
-            if r_prod:
-                prod_score = 22 if (u_prod & r_prod) else -10
+        if u_prod and prep.r_prod:
+            prod_score = 22 if (u_prod & prep.r_prod) else -10
 
-        r_notes_low = (r.notes or "").lower()
-        r_is_clean = "clean edition" in r_notes_low or "clean version" in r_notes_low
-        r_is_physical = any(
-            k in r_notes_low
-            for k in ("physical edition", "physical copies", "physical cd")
-        )
-        r_ver = _extract_version_num(r.name)
+        r_ver = prep.r_ver
         ver_score = 0
         if wants_digital_final:
-            if r_is_clean or r_is_physical:
+            if prep.r_is_clean or prep.r_is_physical:
                 ver_score -= 45
             elif r_ver is not None and r_ver >= 2:
                 ver_score += 20
@@ -408,11 +490,11 @@ def match_export_to_released(
                 ver_score += 20
             elif r_ver is not None and r_ver >= 2:
                 ver_score -= 15
-        elif r_is_clean:
+        elif prep.r_is_clean:
             ver_score -= 20
 
         dur_score = 0
-        r_dur = _parse_mmss_sec(r.track_length or "")
+        r_dur = prep.r_dur
         if u_dur and r_dur:
             diff = abs(u_dur - r_dur)
             if diff <= 8:
@@ -650,6 +732,58 @@ def parse_unreleased_csv(
     )
 
 
+_CSV_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_CSV_CACHE_TTL_SEC = 30.0
+
+
+async def _fetch_sheet_csv(
+    sheet_id: str,
+    gid: str,
+    *,
+    timeout: float = 60.0,
+    retries: int = 3,
+    use_cache: bool = True,
+) -> str:
+    """Fetch a Google Sheet CSV export with retry/backoff and a short TTL cache."""
+    cache_key = (sheet_id, gid)
+    now = time.monotonic()
+    if use_cache:
+        cached = _CSV_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) <= _CSV_CACHE_TTL_SEC:
+            return cached[1]
+
+    url = (
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
+        f"/export?format=csv&gid={gid}"
+    )
+    headers = {"User-Agent": "Mozilla/5.0"}
+    last_exc: Exception | None = None
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            async with httpx.AsyncClient(
+                headers=headers, follow_redirects=True, timeout=timeout, http2=False
+            ) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+            text = resp.text
+            if use_cache:
+                _CSV_CACHE[cache_key] = (time.monotonic(), text)
+            return text
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            code = exc.response.status_code
+            if code < 500 and code != 429:
+                raise
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            last_exc = exc
+        if attempt + 1 < attempts:
+            await asyncio.sleep(float(2**attempt))
+
+    assert last_exc is not None
+    raise last_exc
+
+
 async def fetch_unreleased_tracks(
     sheet_id: str = DEFAULT_SHEET_ID,
     gid: str = DEFAULT_SHEET_GID,
@@ -658,18 +792,9 @@ async def fetch_unreleased_tracks(
     exclude_released_exports: bool = True,
 ) -> SheetParseResult:
     """Download the Unreleased Google Sheet CSV export and parse filtered tracks."""
-    url = (
-        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
-        f"/export?format=csv&gid={gid}"
-    )
-    headers = {"User-Agent": "Mozilla/5.0"}
-    async with httpx.AsyncClient(
-        headers=headers, follow_redirects=True, timeout=timeout, http2=False
-    ) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
+    csv_text = await _fetch_sheet_csv(sheet_id, gid, timeout=timeout)
     return parse_unreleased_csv(
-        resp.text,
+        csv_text,
         allowed_lengths=allowed_lengths,
         exclude_released_exports=exclude_released_exports,
     )
@@ -700,16 +825,24 @@ def _locate_released_columns(rows: list[list[str]]) -> tuple[int, dict[str, int]
     raise ValueError("Could not locate Released sheet header columns in CSV.")
 
 
-def _pick_ytdlp_url(urls: list[str]) -> str | None:
-    """Return the first SoundCloud or YouTube URL suitable for yt-dlp fallback."""
+def _pick_ytdlp_urls(urls: list[str]) -> list[str]:
+    """Return all SoundCloud or YouTube URLs suitable for yt-dlp fallback, in order."""
+    out: list[str] = []
     for u in urls:
         host = urlparse(u).netloc.lower()
         if any(
             host == dom or host.endswith(f".{dom}")
             for dom in ("soundcloud.com", "youtube.com", "youtu.be")
         ):
-            return u
-    return None
+            if u not in out:
+                out.append(u)
+    return out
+
+
+def _pick_ytdlp_url(urls: list[str]) -> str | None:
+    """Return the first SoundCloud or YouTube URL suitable for yt-dlp fallback."""
+    picked = _pick_ytdlp_urls(urls)
+    return picked[0] if picked else None
 
 
 def parse_released_csv(
@@ -811,7 +944,8 @@ def parse_released_csv(
                     **common_kwargs,
                 )
             )
-        elif include_ytdlp and (yt_url := _pick_ytdlp_url(all_urls)) is not None:
+        elif include_ytdlp and (yt_urls := _pick_ytdlp_urls(all_urls)):
+            yt_url = yt_urls[0]
             digest = hashlib.sha1(yt_url.encode("utf-8")).hexdigest()[:16]
             entries.append(
                 TrackEntry(
@@ -820,7 +954,7 @@ def parse_released_csv(
                     group_key=stable_gk,
                     link_index=1,
                     link_count=1,
-                    fallback_urls=[],
+                    fallback_urls=yt_urls[1:],
                     **common_kwargs,
                 )
             )
@@ -850,18 +984,9 @@ async def fetch_released_tracks(
     include_ytdlp: bool = True,
 ) -> SheetParseResult:
     """Download the Released Google Sheet CSV export and parse filtered tracks."""
-    url = (
-        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
-        f"/export?format=csv&gid={gid}"
-    )
-    headers = {"User-Agent": "Mozilla/5.0"}
-    async with httpx.AsyncClient(
-        headers=headers, follow_redirects=True, timeout=timeout, http2=False
-    ) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
+    csv_text = await _fetch_sheet_csv(sheet_id, gid, timeout=timeout)
     return parse_released_csv(
-        resp.text, sheet_gid=gid, include_ytdlp=include_ytdlp
+        csv_text, sheet_gid=gid, include_ytdlp=include_ytdlp
     )
 
 
@@ -920,16 +1045,5 @@ async def fetch_all_released_yeat_rows(
     timeout: float = 60.0,
 ) -> list[TrackEntry]:
     """Fetch all Yeat rows from the Released tab for local-rip metadata matching."""
-    url = (
-        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
-        f"/export?format=csv&gid={gid}"
-    )
-    async with httpx.AsyncClient(
-        headers={"User-Agent": "Mozilla/5.0"},
-        follow_redirects=True,
-        timeout=timeout,
-        http2=False,
-    ) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-    return parse_all_released_yeat_rows(resp.text, sheet_gid=gid)
+    csv_text = await _fetch_sheet_csv(sheet_id, gid, timeout=timeout)
+    return parse_all_released_yeat_rows(csv_text, sheet_gid=gid)

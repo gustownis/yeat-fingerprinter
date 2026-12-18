@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 from pathlib import Path
@@ -16,7 +17,8 @@ from .config import MAX_DOWNLOAD_BYTES, MAX_QUERY_SECONDS, get_db_path, load_env
 from .db import _norm_clean_title
 from .sync import SyncSummary, sync_sheet
 
-_URL_RE = re.compile(r"https?://[^\s<>]+")
+logger = logging.getLogger(__name__)
+_URL_RE = re.compile(r"https?://[^\s<>|`]+")
 
 
 def extract_first_url(text: str) -> str | None:
@@ -24,8 +26,16 @@ def extract_first_url(text: str) -> str | None:
     match = _URL_RE.search(text or "")
     if not match:
         return None
-    cleaned = match.group(0).rstrip(").,;!?]}>\"'")
+    cleaned = match.group(0).rstrip(").,;!?]}>\"'|`")
     return cleaned or None
+
+
+def _fmt_error_msg(prefix: str, exc: Exception, max_err_chars: int = 350) -> str:
+    """Format an exception message safely under Discord's 2,000-character limit."""
+    detail = " ".join(str(exc).replace("`", "'").split())
+    if len(detail) > max_err_chars:
+        detail = detail[: max_err_chars - 3].rstrip() + "..."
+    return f"{prefix}: `{detail or type(exc).__name__}`"
 
 
 def _fmt_mmss(seconds: float) -> str:
@@ -46,6 +56,27 @@ def _truncate(text: str, limit: int) -> str:
     return cleaned[: limit - 3].rstrip() + "..."
 
 
+def _truncate_lines(lines: list[str], limit: int) -> str:
+    """Join lines with newlines and truncate cleanly without collapsing line breaks."""
+    out: list[str] = []
+    total = 0
+    for line in lines:
+        cleaned = " ".join(line.split())
+        if not cleaned:
+            continue
+        add_len = len(cleaned) + (1 if out else 0)
+        if total + add_len <= limit:
+            out.append(cleaned)
+            total += add_len
+        elif not out:
+            return cleaned[: max(0, limit - 3)].rstrip() + "..."
+        else:
+            if total + 4 <= limit:
+                out.append("...")
+            break
+    return "\n".join(out)
+
+
 def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
     """Format an IdentifyResponse into a concise Discord Embed."""
     best = response.best
@@ -61,8 +92,11 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
         embed.add_field(
             name="Sheet", value=best.sheet_tab or "Unreleased", inline=True
         )
+        ts_value = _fmt_mmss(best.match_time_sec)
+        if response.clip_offset_sec >= 1.0:
+            ts_value += f" (clip {_fmt_mmss(response.clip_offset_sec)})"
         embed.add_field(
-            name="Timestamp", value=_fmt_mmss(best.match_time_sec), inline=True
+            name="Timestamp", value=ts_value, inline=True
         )
         acc_text = f"{_fmt_pct(best.accuracy_pct)} ({best.confidence.title()})"
         mod_parts: list[str] = []
@@ -89,7 +123,12 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
         leak_info = best.leak_date or "-"
         if best.og_file_leak_date and best.og_file_leak_date != "N/A":
             leak_info = f"{leak_info} (OG: {best.og_file_leak_date})"
-        embed.add_field(name="Leak Date", value=_truncate(leak_info, 256), inline=True)
+        date_label = (
+            "Release Date"
+            if (best.sheet_tab or "Unreleased") == "Released"
+            else "Leak Date"
+        )
+        embed.add_field(name=date_label, value=_truncate(leak_info, 256), inline=True)
 
         link_parts: list[str] = []
         if best.primary_url:
@@ -127,7 +166,7 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
             ]
             embed.add_field(
                 name="Other Close Versions",
-                value=_truncate("\n".join(lines), 1000),
+                value=_truncate_lines(lines, 1000),
                 inline=False,
             )
 
@@ -143,14 +182,15 @@ def build_identify_embed(response: IdentifyResponse) -> discord.Embed:
         ),
         color=discord.Color.orange(),
     )
-    if response.candidates:
+    low_cands = [c for c in response.candidates[:3] if c.accuracy_pct >= 5.0]
+    if low_cands:
         lines = [
             f"• {_truncate(c.name, 60)} ({c.era or '?'}, {c.sheet_tab or 'Unreleased'}, {_fmt_pct(c.accuracy_pct)})"
-            for c in response.candidates[:3]
+            for c in low_cands
         ]
         embed.add_field(
             name="Closest Candidates (Low Confidence)",
-            value=_truncate("\n".join(lines), 1000),
+            value=_truncate_lines(lines, 1000),
             inline=False,
         )
     embed.set_footer(
@@ -249,7 +289,7 @@ def build_sync_log_embed(summary: SyncSummary) -> discord.Embed | None:
             lines.append(f"• {label} ({era} · {tab} · {avail})")
         if len(items) > cap:
             lines.append(f"… and {len(items) - cap} more")
-        return _truncate("\n".join(lines), 1000)
+        return _truncate_lines(lines, 1000)
 
     embed = discord.Embed(
         title="Fingerprint DB Sync Log",
@@ -305,6 +345,7 @@ class YeatIdentifyCog(commands.Cog):
         self.auto_sync_hours = auto_sync_hours
         self.log_channel_id = log_channel_id
         self._sync_lock = asyncio.Lock()
+        self._query_sem = asyncio.Semaphore(4)
         self._ctx_menu = app_commands.ContextMenu(
             name="Identify Song", callback=self._identify_message_ctx
         )
@@ -340,7 +381,9 @@ class YeatIdentifyCog(commands.Cog):
             if hasattr(channel, "send"):
                 await channel.send(embed=embed)
         except Exception:
-            pass
+            logger.exception(
+                "Failed to post sync log embed to channel %s", self.log_channel_id
+            )
 
     async def _run_background_sync(self) -> None:
         await self.bot.wait_until_ready()
@@ -353,7 +396,7 @@ class YeatIdentifyCog(commands.Cog):
                 )
                 await self._post_sync_log(summary)
             except Exception:
-                pass
+                logger.exception("Background tracker sync failed")
 
     @app_commands.command(
         name="identify",
@@ -385,24 +428,26 @@ class YeatIdentifyCog(commands.Cog):
 
         await interaction.response.defer(thinking=True)
         try:
-            if file is not None:
-                data = await file.read()
-                suffix = Path(file.filename).suffix or ".bin"
-                response = await asyncio.to_thread(
-                    self.fp.identify_bytes,
-                    data,
-                    suffix=suffix,
-                    max_seconds=MAX_QUERY_SECONDS,
-                )
-            else:
-                assert url is not None
-                response = await self.fp.identify_url(
-                    url.strip(), max_seconds=MAX_QUERY_SECONDS
-                )
+            async with self._query_sem:
+                if file is not None:
+                    data = await file.read()
+                    suffix = Path(file.filename).suffix or ".bin"
+                    response = await asyncio.to_thread(
+                        self.fp.identify_bytes,
+                        data,
+                        suffix=suffix,
+                        max_seconds=MAX_QUERY_SECONDS,
+                    )
+                else:
+                    assert url is not None
+                    clean_url = extract_first_url(url) or url.strip()
+                    response = await self.fp.identify_url(
+                        clean_url, max_seconds=MAX_QUERY_SECONDS
+                    )
             await interaction.followup.send(embed=build_identify_embed(response))
         except Exception as exc:
             await interaction.followup.send(
-                f"Failed to identify audio: `{exc}`", ephemeral=True
+                _fmt_error_msg("Failed to identify audio", exc), ephemeral=True
             )
 
     @app_commands.command(
@@ -410,7 +455,7 @@ class YeatIdentifyCog(commands.Cog):
         description="Show indexed track counts and fingerprint database size.",
     )
     async def stats_cmd(self, interaction: discord.Interaction) -> None:
-        data = self.fp.stats()
+        data = await asyncio.to_thread(self.fp.stats)
         embed = discord.Embed(
             title="Yeat Fingerprinter Stats",
             color=discord.Color.blurple(),
@@ -480,7 +525,7 @@ class YeatIdentifyCog(commands.Cog):
                 )
             except Exception as exc:
                 await interaction.followup.send(
-                    f"Sync failed: `{exc}`", ephemeral=True
+                    _fmt_error_msg("Sync failed", exc), ephemeral=True
                 )
 
     @app_commands.command(
@@ -513,21 +558,23 @@ class YeatIdentifyCog(commands.Cog):
 
         await interaction.response.defer(thinking=True)
         try:
-            if file is not None:
-                data = await file.read()
-                suffix = Path(file.filename).suffix or ".bin"
-                response = await asyncio.to_thread(
-                    self.fp.identify_timeline_bytes,
-                    data,
-                    suffix=suffix,
-                )
-            else:
-                assert url is not None
-                response = await self.fp.identify_timeline_url(url.strip())
+            async with self._query_sem:
+                if file is not None:
+                    data = await file.read()
+                    suffix = Path(file.filename).suffix or ".bin"
+                    response = await asyncio.to_thread(
+                        self.fp.identify_timeline_bytes,
+                        data,
+                        suffix=suffix,
+                    )
+                else:
+                    assert url is not None
+                    clean_url = extract_first_url(url) or url.strip()
+                    response = await self.fp.identify_timeline_url(clean_url)
             await interaction.followup.send(embed=build_timeline_embed(response))
         except Exception as exc:
             await interaction.followup.send(
-                f"Failed to scan timeline: `{exc}`", ephemeral=True
+                _fmt_error_msg("Failed to scan timeline", exc), ephemeral=True
             )
 
     async def _identify_message_ctx(
@@ -554,6 +601,14 @@ class YeatIdentifyCog(commands.Cog):
             None,
         )
         extracted_url = extract_first_url(message.content or "")
+        if extracted_url is None and message.embeds:
+            for emb in message.embeds:
+                if emb.url:
+                    extracted_url = extract_first_url(str(emb.url))
+                if extracted_url is None and emb.description:
+                    extracted_url = extract_first_url(str(emb.description))
+                if extracted_url is not None:
+                    break
 
         if attachment is None and extracted_url is None:
             await interaction.response.send_message(
@@ -571,24 +626,25 @@ class YeatIdentifyCog(commands.Cog):
 
         await interaction.response.defer(thinking=True)
         try:
-            if attachment is not None:
-                data = await attachment.read()
-                suffix = Path(attachment.filename).suffix or ".bin"
-                response = await asyncio.to_thread(
-                    self.fp.identify_bytes,
-                    data,
-                    suffix=suffix,
-                    max_seconds=MAX_QUERY_SECONDS,
-                )
-            else:
-                assert extracted_url is not None
-                response = await self.fp.identify_url(
-                    extracted_url, max_seconds=MAX_QUERY_SECONDS
-                )
+            async with self._query_sem:
+                if attachment is not None:
+                    data = await attachment.read()
+                    suffix = Path(attachment.filename).suffix or ".bin"
+                    response = await asyncio.to_thread(
+                        self.fp.identify_bytes,
+                        data,
+                        suffix=suffix,
+                        max_seconds=MAX_QUERY_SECONDS,
+                    )
+                else:
+                    assert extracted_url is not None
+                    response = await self.fp.identify_url(
+                        extracted_url, max_seconds=MAX_QUERY_SECONDS
+                    )
             await interaction.followup.send(embed=build_identify_embed(response))
         except Exception as exc:
             await interaction.followup.send(
-                f"Failed to identify audio: `{exc}`", ephemeral=True
+                _fmt_error_msg("Failed to identify audio", exc), ephemeral=True
             )
 
 

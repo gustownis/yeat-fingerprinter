@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import random
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,14 @@ from urllib.parse import urlparse
 import httpx
 import numpy as np
 
-from .config import MAX_DOWNLOAD_BYTES, MAX_INDEX_DOWNLOAD_BYTES, SAMPLE_RATE
+from .config import (
+    FFMPEG_QUERY_TIMEOUT_SEC,
+    MAX_DOWNLOAD_BYTES,
+    MAX_INDEX_DOWNLOAD_BYTES,
+    SAMPLE_RATE,
+)
 from .sheet import TrackEntry, extract_imgur_code, extract_pillows_id
+from .text_utils import clean_plain_text
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -29,7 +36,7 @@ BROWSER_HEADERS = {
     "Referer": "https://pillows.su/",
 }
 
-_RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 _SOCIAL_HOSTS = (
     "tiktok.com",
     "x.com",
@@ -312,15 +319,19 @@ async def download_track_audio(
             except Exception as exc:
                 errors.append(f"imgur_gg({code}): {exc}")
     elif entry.source_key.startswith("ytdlp:"):
-        try:
-            path, is_temp = await asyncio.to_thread(
-                _download_ytdlp_to_file, entry.primary_url, base_dest
-            )
-            return DownloadResult(
-                audio_path=path, source_used="ytdlp", is_temp=is_temp
-            )
-        except Exception as exc:
-            errors.append(f"ytdlp: {exc}")
+        yt_candidates = list(
+            dict.fromkeys([u for u in [entry.primary_url, *entry.fallback_urls] if u])
+        )
+        for yt_url in yt_candidates:
+            try:
+                path, is_temp = await asyncio.to_thread(
+                    _download_ytdlp_to_file, yt_url, base_dest
+                )
+                return DownloadResult(
+                    audio_path=path, source_used="ytdlp", is_temp=is_temp
+                )
+            except Exception as exc:
+                errors.append(f"ytdlp({yt_url}): {exc}")
     else:
         errors.append(f"Unsupported source_key: {entry.source_key}")
 
@@ -435,11 +446,7 @@ def parse_track_length_sec(track_length: str) -> float | None:
 
 
 def _norm_yt_text(text: str) -> str:
-    s = unicodedata.normalize("NFKD", text)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
-    s = re.sub(r"['\"]", "", s)
-    return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
+    return clean_plain_text(text)
 
 
 def split_artist_and_title(track_name: str) -> tuple[str, str]:
@@ -708,16 +715,17 @@ def download_youtube_official_fallback(
 
 
 def decode_audio_to_pcm(
-    path: Path, max_seconds: float | None = None
+    path: Path,
+    max_seconds: float | None = None,
+    *,
+    timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, float]:
     """Decode any audio/video file via FFmpeg into mono 11,025 Hz float32 PCM."""
-    cmd = ["ffmpeg", "-hide_banner", "-v", "error"]
+    cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-i", str(path)]
     if max_seconds is not None and max_seconds > 0:
         cmd.extend(["-t", str(max_seconds)])
     cmd.extend(
         [
-            "-i",
-            str(path),
             "-ac",
             "1",
             "-ar",
@@ -728,7 +736,12 @@ def decode_audio_to_pcm(
             "-",
         ]
     )
-    proc = subprocess.run(cmd, capture_output=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise DecodeError(
+            f"ffmpeg timed out after {timeout}s decoding {path.name}"
+        ) from exc
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()
         raise DecodeError(f"ffmpeg failed ({proc.returncode}): {stderr}")
@@ -744,7 +757,11 @@ def decode_audio_to_pcm(
 
 
 def decode_bytes_to_pcm(
-    data: bytes, suffix: str = ".bin", max_seconds: float | None = 45.0
+    data: bytes,
+    suffix: str = ".bin",
+    max_seconds: float | None = 45.0,
+    *,
+    timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, float]:
     """Write raw audio/video bytes to a temp file, decode via FFmpeg, and clean up."""
     if not suffix.startswith("."):
@@ -756,21 +773,66 @@ def decode_bytes_to_pcm(
     tmp_path = Path(raw_tmp)
     try:
         tmp_path.write_bytes(data)
-        return decode_audio_to_pcm(tmp_path, max_seconds=max_seconds)
+        return decode_audio_to_pcm(tmp_path, max_seconds=max_seconds, timeout=timeout)
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
-def _download_with_ytdlp(url: str, max_seconds: float | None) -> tuple[np.ndarray, float]:
+def validate_public_http_url(url: str) -> None:
+    """Reject non-HTTP(S) schemes and loopback/private/link-local/reserved hosts (SSRF guard)."""
+    parsed = urlparse((url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise DownloadError(f"Unsupported URL scheme: {scheme or '(none)'}")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise DownloadError("URL is missing a hostname.")
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(
+        (".local", ".internal", ".localhost")
+    ):
+        raise DownloadError(f"Blocked non-public URL host: {host}")
+
+    def _check_ip(raw_ip: str) -> None:
+        addr = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if not addr.is_global:
+            raise DownloadError(f"Blocked non-public IP address for host: {host}")
+
+    try:
+        _check_ip(host)
+        return
+    except ValueError:
+        pass
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise DownloadError(f"Could not resolve URL host '{host}': {exc}") from exc
+    if not infos:
+        raise DownloadError(f"Could not resolve URL host '{host}'.")
+    for info in infos:
+        _check_ip(str(info[4][0]))
+
+
+def _download_with_ytdlp(
+    url: str,
+    max_seconds: float | None,
+    *,
+    timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
+) -> tuple[np.ndarray, float]:
     """Use yt-dlp to download audio from social media URLs and decode via FFmpeg."""
+    validate_public_http_url(url)
     ytdlp = shutil.which("yt-dlp")
     if not ytdlp:
         raise DownloadError(
             "Install yt-dlp on PATH to identify social media links directly."
         )
     with tempfile.TemporaryDirectory(prefix="yeatfp_ytdlp_") as tmpdir:
-        out_tmpl = str(Path(tmpdir) / "media.%(ext)s")
-        cmd = [
+        tmp_path = Path(tmpdir)
+        out_tmpl = str(tmp_path / "media.%(ext)s")
+        base_cmd = [
             ytdlp,
             "--no-playlist",
             "--no-warnings",
@@ -781,14 +843,32 @@ def _download_with_ytdlp(url: str, max_seconds: float | None) -> tuple[np.ndarra
             "50M",
             "-o",
             out_tmpl,
-            url,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
-        files = [p for p in Path(tmpdir).iterdir() if p.is_file() and not p.name.endswith(".part")]
-        if proc.returncode != 0 or not files:
-            err = (proc.stderr or proc.stdout or "").strip()
-            raise DownloadError(f"yt-dlp failed for {url}: {err or f'exit {proc.returncode}'}")
-        return decode_audio_to_pcm(files[0], max_seconds=max_seconds)
+        attempts: list[list[str]] = []
+        if max_seconds is not None and max_seconds > 0:
+            clip_end = int(max_seconds) + 5
+            attempts.append([*base_cmd, "--download-sections", f"*0-{clip_end}", url])
+        attempts.append([*base_cmd, url])
+
+        last_err = ""
+        for cmd in attempts:
+            for stale in tmp_path.iterdir():
+                if stale.is_file():
+                    stale.unlink(missing_ok=True)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=45, check=False
+            )
+            files = [
+                p
+                for p in tmp_path.iterdir()
+                if p.is_file() and not p.name.endswith(".part")
+            ]
+            if proc.returncode == 0 and files:
+                return decode_audio_to_pcm(
+                    files[0], max_seconds=max_seconds, timeout=timeout
+                )
+            last_err = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+        raise DownloadError(f"yt-dlp failed for {url}: {last_err}")
 
 
 def _is_social_url(url: str) -> bool:
@@ -802,10 +882,19 @@ async def download_url_to_pcm(
     max_seconds: float | None = 45.0,
     max_bytes: int = MAX_DOWNLOAD_BYTES,
     timeout: float = 30.0,
+    decode_timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, float]:
     """Download an audio/video URL (pillows.su, imgur.gg, direct, or social via yt-dlp)."""
+    await asyncio.to_thread(validate_public_http_url, url)
+
+    async def _guard_request(request: httpx.Request) -> None:
+        await asyncio.to_thread(validate_public_http_url, str(request.url))
+
     async with httpx.AsyncClient(
-        follow_redirects=True, timeout=timeout, http2=False
+        follow_redirects=True,
+        timeout=timeout,
+        http2=False,
+        event_hooks={"request": [_guard_request]},
     ) as client:
         pid = extract_pillows_id(url)
         if pid:
@@ -829,7 +918,10 @@ async def download_url_to_pcm(
             dl = await download_track_audio(entry, client)
             try:
                 return await asyncio.to_thread(
-                    decode_audio_to_pcm, dl.audio_path, max_seconds
+                    decode_audio_to_pcm,
+                    dl.audio_path,
+                    max_seconds,
+                    timeout=decode_timeout,
                 )
             finally:
                 dl.cleanup()
@@ -846,14 +938,16 @@ async def download_url_to_pcm(
             )
             try:
                 return await asyncio.to_thread(
-                    decode_audio_to_pcm, path, max_seconds
+                    decode_audio_to_pcm, path, max_seconds, timeout=decode_timeout
                 )
             finally:
                 if is_temp:
                     path.unlink(missing_ok=True)
 
         if _is_social_url(url):
-            return await asyncio.to_thread(_download_with_ytdlp, url, max_seconds)
+            return await asyncio.to_thread(
+                _download_with_ytdlp, url, max_seconds, timeout=decode_timeout
+            )
 
         try:
             path, is_temp = await _stream_to_file(
@@ -865,12 +959,14 @@ async def download_url_to_pcm(
             )
             try:
                 return await asyncio.to_thread(
-                    decode_audio_to_pcm, path, max_seconds
+                    decode_audio_to_pcm, path, max_seconds, timeout=decode_timeout
                 )
             finally:
                 if is_temp:
                     path.unlink(missing_ok=True)
         except Exception:
             if shutil.which("yt-dlp"):
-                return await asyncio.to_thread(_download_with_ytdlp, url, max_seconds)
+                return await asyncio.to_thread(
+                    _download_with_ytdlp, url, max_seconds, timeout=decode_timeout
+                )
             raise

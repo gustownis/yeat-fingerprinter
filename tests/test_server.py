@@ -96,6 +96,44 @@ class TestHTTPServer(unittest.TestCase):
 
             asyncio.run(_run())
 
+    def test_error_status_codes_and_concurrency(self) -> None:
+        from unittest import mock
+        from yeat_fp.downloader import DecodeError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "err_test.db"
+            app = create_app(db_path=db_path, max_concurrent_identifies=2)
+
+            async def _run() -> None:
+                async with app.router.lifespan_context(app):
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="http://test"
+                    ) as client:
+                        with mock.patch(
+                            "yeat_fp.api.YeatFingerprinter.identify_bytes",
+                            side_effect=DecodeError("bad audio"),
+                        ):
+                            r422 = await client.post(
+                                "/identify",
+                                files={"file": ("clip.wav", b"1234", "audio/wav")},
+                            )
+                            self.assertEqual(r422.status_code, 422)
+                            self.assertIn("bad audio", r422.json()["detail"])
+
+                        with mock.patch(
+                            "yeat_fp.api.YeatFingerprinter.identify_bytes",
+                            side_effect=RuntimeError("sensitive detail"),
+                        ):
+                            r500 = await client.post(
+                                "/identify",
+                                files={"file": ("clip.wav", b"1234", "audio/wav")},
+                            )
+                            self.assertEqual(r500.status_code, 500)
+                            self.assertNotIn("sensitive detail", r500.text)
+
+            asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

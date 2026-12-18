@@ -86,6 +86,58 @@ class TestLocalIndex(unittest.TestCase):
                 db.upsert_indexed_track(m1, "local_rip", 176.0, [(1, 1)])
                 self.assertEqual(db.get_indexed_sheet_rows("Released"), {2})
 
+    def test_parallel_local_index_and_dedupe_cleanup(self) -> None:
+        import asyncio
+        from unittest import mock
+        from tests.test_fingerprint import _make_song
+        from yeat_fp.local_index import index_local_folders
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["Rec. Era", "Rel. Era", "Name", "Notes", "Track Length", "Date", "Type", "Streaming", "Link(s)"])
+        writer.writerow(["Lyfë", "Lyfë", "Flawlëss", "note", "2:56", "Sep 9, 2022", "EP Track", "Yes", "https://soundcloud.com/lilyeat/flawless"])
+        writer.writerow(["Lyfë", "Lyfë", "Talk", "note", "2:54", "Sep 9, 2022", "EP Track", "Yes", "https://soundcloud.com/lilyeat/talk"])
+        rows = parse_all_released_yeat_rows(buf.getvalue(), sheet_gid=RELEASED_SHEET_GID)
+        song1 = _make_song(seed=1801, duration_sec=10.0)
+        song2 = _make_song(seed=1802, duration_sec=10.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            db_path = root / "local_par.db"
+            music_dir = root / "Lyfë"
+            music_dir.mkdir()
+            f1 = music_dir / "1. Flawlëss.flac"
+            f2 = music_dir / "2. Talk.flac"
+            f1.write_bytes(b"flac1")
+            f2.write_bytes(b"flac2")
+
+            # Seed an inferior ytdlp Released row that should be automatically deduped
+            with FingerprintDB(db_path) as db:
+                db.upsert_indexed_track(rows[0], "ytdlp", 29.0, [(1, 1)])
+
+            def _fake_decode(path: Path, max_seconds=None, timeout=None):
+                return (song1, 10.0) if "Flawl" in path.name else (song2, 10.0)
+
+            with mock.patch(
+                "yeat_fp.local_index.fetch_all_released_yeat_rows",
+                new=mock.AsyncMock(return_value=rows),
+            ), mock.patch(
+                "yeat_fp.local_index.decode_audio_to_pcm", side_effect=_fake_decode
+            ):
+                summary = asyncio.run(
+                    index_local_folders([music_dir], db_path=db_path)
+                )
+
+            self.assertEqual(summary.newly_indexed, 2)
+            self.assertEqual(summary.matched_to_sheet, 2)
+            with FingerprintDB(db_path) as db:
+                self.assertEqual(db.stats()["indexed_tracks"], 2)
+                srcs = [
+                    r[0]
+                    for r in db.conn.execute("SELECT download_source FROM tracks WHERE status='indexed'").fetchall()
+                ]
+                self.assertEqual(srcs, ["local_rip", "local_rip"])
+
 
 if __name__ == "__main__":
     unittest.main()

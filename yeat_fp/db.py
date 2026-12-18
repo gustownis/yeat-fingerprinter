@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import lzma
 import math
-import re
 import shutil
 import sqlite3
 import tempfile
 import threading
-import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -25,6 +22,9 @@ from .config import (
     DEFAULT_SHEET_ID,
     DSP_VERSION,
     HOP_LENGTH,
+    IDENTIFY_MAX_POSTING,
+    LARGE_INDEX_MIN_UNIQUE_HASHES,
+    PRESCREEN_MAX_POSTING,
     SAMPLE_RATE,
     SQLITE_MMAP_BYTES,
 )
@@ -35,6 +35,7 @@ from .fast_index import (
     index_paths_for,
 )
 from .sheet import (
+    PreparedReleasedIndex,
     TrackEntry,
     _clean_plain_text,
     _extract_version_num,
@@ -42,6 +43,14 @@ from .sheet import (
     match_export_to_released,
     released_song_key,
 )
+from .text_utils import (
+    clean_plain_text,
+    norm_clean_title,
+    norm_name_tokens,
+    shares_song_identity_text,
+)
+
+_SCHEMA_VERSION = 2
 
 
 def build_sheet_row_url(
@@ -60,44 +69,26 @@ def build_sheet_row_url(
     )
 
 
-_NORM_BRACKET_RE = re.compile(r"\[[^\]]*\]")
-_NORM_CREDIT_RE = re.compile(r"\((?:prod\.?|feat\.?|ft\.?|with\b)[^)]*\)", re.I)
 _KEEP_UNRELEASED_TYPES = frozenset({"og", "demo", "remix", "ref track"})
 
 
 def _norm_clean_title(text: str) -> str:
-    s = unicodedata.normalize("NFKD", text)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = _NORM_BRACKET_RE.sub("", s)
-    s = _NORM_CREDIT_RE.sub("", s)
-    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
-    s = re.sub(r"['\"]", "", s)
-    return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
+    return norm_clean_title(text)
 
 
 def _norm_name_tokens(full_name_cell: str) -> set[str]:
     """Extract normalized primary title and alt-title variants from a Name cell."""
-    tokens: set[str] = set()
-    lines = [line.strip() for line in full_name_cell.splitlines() if line.strip()]
-    if not lines:
-        return tokens
-    first = _norm_clean_title(lines[0])
-    if first:
-        tokens.add(first)
-    for line in lines[1:]:
-        if line.startswith("(") and line.endswith(")") and not _NORM_CREDIT_RE.match(line):
-            for part in line[1:-1].split(","):
-                t = _norm_clean_title(part)
-                if t:
-                    tokens.add(t)
-    return tokens
+    return norm_name_tokens(full_name_cell)
 
 
-def _shares_song_identity(meta_a: sqlite3.Row, meta_b: sqlite3.Row) -> bool:
+def _shares_song_identity(meta_a: Any, meta_b: Any) -> bool:
     """Return True if two tracks share normalized song/alt-title tokens."""
-    toks_a = _norm_name_tokens(meta_a["full_name_cell"] or meta_a["name"])
-    toks_b = _norm_name_tokens(meta_b["full_name_cell"] or meta_b["name"])
-    return bool(toks_a & toks_b)
+    return shares_song_identity_text(
+        meta_a["name"],
+        meta_a["full_name_cell"] or "",
+        meta_b["name"],
+        meta_b["full_name_cell"] or "",
+    )
 
 
 def _is_same_released_version(meta_a: sqlite3.Row, meta_b: sqlite3.Row) -> bool:
@@ -172,6 +163,7 @@ class MatchResult:
     all_urls: list[str] = field(default_factory=list)
     sheet_tab: str = "Unreleased"
     raw_offset_sec: float = 0.0
+    full_name_cell: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize match details to a plain dictionary."""
@@ -220,12 +212,21 @@ class FingerprintDB:
         self._fast_index: FastMmapIndex | None = None
         self._fast_index_checked: bool = False
         self._fast_index_sig: tuple[int, int] | None = None
+        self._write_gen: int = 0
+        self._meta_cache_key: tuple[int, int] | None = None
+        self._meta_cache_tracks: dict[int, dict[str, Any]] = {}
+        self._meta_cache_tokens: dict[int, set[str]] = {}
+        self._meta_cache_urls: dict[int, list[str]] = {}
+        self._meta_cache_sheet_id: str = DEFAULT_SHEET_ID
+        self._meta_cache_sheet_gid: str = DEFAULT_SHEET_GID
         self._configure_pragmas()
         self._init_schema()
 
     def _configure_pragmas(self) -> None:
         self.conn.execute("PRAGMA busy_timeout=30000")
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        jm = self.conn.execute("PRAGMA journal_mode").fetchone()
+        if jm is None or str(jm[0]).lower() != "wal":
+            self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA cache_size=-64000")
         self.conn.execute("PRAGMA temp_store=MEMORY")
@@ -236,6 +237,18 @@ class FingerprintDB:
             pass
 
     def _init_schema(self) -> None:
+        uv_row = self.conn.execute("PRAGMA user_version").fetchone()
+        uv = int(uv_row[0]) if uv_row else 0
+        if uv >= _SCHEMA_VERSION:
+            try:
+                dsp_row = self.conn.execute(
+                    "SELECT value FROM sync_meta WHERE key = 'dsp_version'"
+                ).fetchone()
+                if dsp_row is not None and str(dsp_row[0]) == str(DSP_VERSION):
+                    return
+            except sqlite3.Error:
+                pass
+
         self.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS tracks (
@@ -286,74 +299,211 @@ class FingerprintDB:
             r["name"]
             for r in self.conn.execute("PRAGMA table_info(tracks)").fetchall()
         }
+        added_col = False
         if "group_key" not in existing_cols:
             self.conn.execute("ALTER TABLE tracks ADD COLUMN group_key TEXT")
+            added_col = True
         if "link_index" not in existing_cols:
             self.conn.execute(
                 "ALTER TABLE tracks ADD COLUMN link_index INTEGER DEFAULT 1"
             )
+            added_col = True
         if "link_count" not in existing_cols:
             self.conn.execute(
                 "ALTER TABLE tracks ADD COLUMN link_count INTEGER DEFAULT 1"
             )
+            added_col = True
         if "sheet_tab" not in existing_cols:
             self.conn.execute(
                 "ALTER TABLE tracks ADD COLUMN sheet_tab TEXT DEFAULT 'Unreleased'"
             )
+            added_col = True
         if "sheet_gid" not in existing_cols:
             self.conn.execute("ALTER TABLE tracks ADD COLUMN sheet_gid TEXT")
-        self.conn.execute(
-            "UPDATE tracks SET group_key = source_key "
-            "WHERE group_key IS NULL OR group_key = ''"
-        )
-        self.conn.execute(
-            "UPDATE tracks SET sheet_tab = 'Unreleased' "
-            "WHERE sheet_tab IS NULL OR sheet_tab = ''"
-        )
-        self.conn.execute(
-            "UPDATE tracks SET sheet_gid = ? "
-            "WHERE sheet_gid IS NULL OR sheet_gid = ''",
-            (DEFAULT_SHEET_GID,),
-        )
+            added_col = True
+        if added_col or uv == 0:
+            self.conn.execute(
+                "UPDATE tracks SET group_key = source_key "
+                "WHERE group_key IS NULL OR group_key = ''"
+            )
+            self.conn.execute(
+                "UPDATE tracks SET sheet_tab = 'Unreleased' "
+                "WHERE sheet_tab IS NULL OR sheet_tab = ''"
+            )
+            self.conn.execute(
+                "UPDATE tracks SET sheet_gid = ? "
+                "WHERE sheet_gid IS NULL OR sheet_gid = ''",
+                (DEFAULT_SHEET_GID,),
+            )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tracks_group_key ON tracks(group_key)"
         )
         self.conn.execute(
-            "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
-            ("dsp_version", str(DSP_VERSION)),
+            "CREATE INDEX IF NOT EXISTS idx_tracks_tab_status_row "
+            "ON tracks(sheet_tab, status, sheet_row)"
         )
+        dsp_row = self.conn.execute(
+            "SELECT value FROM sync_meta WHERE key = 'dsp_version'"
+        ).fetchone()
+        if dsp_row is None or str(dsp_row[0]) != str(DSP_VERSION):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
+                ("dsp_version", str(DSP_VERSION)),
+            )
+        self.conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         self.conn.commit()
 
     def _release_fast_index(self) -> None:
         if self._fast_index is not None:
-            self._fast_index.close()
+            self._fast_index.retire()
         self._fast_index = None
         self._fast_index_checked = False
         self._fast_index_sig = None
-        gc.collect()
+
+    def _get_fast_index_locked(self) -> FastMmapIndex | None:
+        meta_p = csr_paths_for(self.db_path)[3]
+        sig: tuple[int, int] | None = None
+        if meta_p.is_file():
+            try:
+                st = meta_p.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = None
+        if self._fast_index_checked and sig == self._fast_index_sig:
+            return self._fast_index
+
+        self._release_fast_index()
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
+        ).fetchone()
+        expected = int(row["total_fp"]) if row else 0
+        self._fast_index = FastMmapIndex.load_if_fresh(self.db_path, expected)
+        self._fast_index_sig = sig
+        self._fast_index_checked = True
+        return self._fast_index
 
     def _get_fast_index(self) -> FastMmapIndex | None:
         with self._lock:
-            meta_p = csr_paths_for(self.db_path)[3]
-            sig: tuple[int, int] | None = None
-            if meta_p.is_file():
-                try:
-                    st = meta_p.stat()
-                    sig = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    sig = None
-            if self._fast_index_checked and sig == self._fast_index_sig:
-                return self._fast_index
+            return self._get_fast_index_locked()
 
-            self._release_fast_index()
-            row = self.conn.execute(
-                "SELECT COALESCE(SUM(fingerprint_count), 0) AS total_fp FROM tracks WHERE status = 'indexed'"
-            ).fetchone()
-            expected = int(row["total_fp"]) if row else 0
-            self._fast_index = FastMmapIndex.load_if_fresh(self.db_path, expected)
-            self._fast_index_sig = sig
-            self._fast_index_checked = True
-            return self._fast_index
+    def _acquire_fast_index(self) -> FastMmapIndex | None:
+        with self._lock:
+            fast_idx = self._get_fast_index_locked()
+            if fast_idx is not None and fast_idx.try_acquire():
+                return fast_idx
+            return None
+
+    def has_fast_index(self) -> bool:
+        """Return True if a fresh CSR v2 memory-mapped index is loaded."""
+        return self._get_fast_index() is not None
+
+    def _get_meta_cache_locked(
+        self,
+    ) -> tuple[
+        dict[int, dict[str, Any]],
+        dict[int, set[str]],
+        dict[int, list[str]],
+        str,
+        str,
+    ]:
+        dv_row = self.conn.execute("PRAGMA data_version").fetchone()
+        dv = int(dv_row[0]) if dv_row else 0
+        key = (dv, self._write_gen)
+        if self._meta_cache_key == key:
+            return (
+                self._meta_cache_tracks,
+                self._meta_cache_tokens,
+                self._meta_cache_urls,
+                self._meta_cache_sheet_id,
+                self._meta_cache_sheet_gid,
+            )
+
+        rows = self.conn.execute("SELECT * FROM tracks").fetchall()
+        sync_rows = self.conn.execute(
+            "SELECT key, value FROM sync_meta WHERE key IN ('sheet_id', 'sheet_gid')"
+        ).fetchall()
+        tracks_map: dict[int, dict[str, Any]] = {}
+        tokens_map: dict[int, set[str]] = {}
+        urls_map: dict[int, list[str]] = {}
+        for r in rows:
+            d = dict(r)
+            tid = int(d["id"])
+            tracks_map[tid] = d
+            tokens_map[tid] = norm_name_tokens(d.get("full_name_cell") or d["name"])
+            try:
+                parsed = json.loads(d.get("all_urls_json") or "[]")
+                urls_map[tid] = parsed if isinstance(parsed, list) else []
+            except json.JSONDecodeError:
+                urls_map[tid] = []
+        sync_info = {r["key"]: r["value"] for r in sync_rows}
+        self._meta_cache_tracks = tracks_map
+        self._meta_cache_tokens = tokens_map
+        self._meta_cache_urls = urls_map
+        self._meta_cache_sheet_id = sync_info.get("sheet_id") or DEFAULT_SHEET_ID
+        self._meta_cache_sheet_gid = sync_info.get("sheet_gid") or DEFAULT_SHEET_GID
+        self._meta_cache_key = key
+        return (
+            self._meta_cache_tracks,
+            self._meta_cache_tokens,
+            self._meta_cache_urls,
+            self._meta_cache_sheet_id,
+            self._meta_cache_sheet_gid,
+        )
+
+    def screen_landmarks(
+        self,
+        query_landmarks: list[tuple[int, int]],
+        *,
+        max_posting: int = PRESCREEN_MAX_POSTING,
+        raw_limit: int = 6,
+    ) -> tuple[int, int, int, int]:
+        """Fast GIL-free screening returning (top1_hits, top2_other_song_hits, unique_q, top1_tid).
+
+        Returns (-1, 0, 0, 0) when the fast mmap index is unavailable.
+        """
+        fast_idx = self._acquire_fast_index()
+        if fast_idx is None:
+            return (-1, 0, 0, 0)
+        if not query_landmarks:
+            fast_idx.release()
+            return (0, 0, 0, 0)
+        uniq_pairs = list(set(query_landmarks))
+        q = len(uniq_pairs)
+        try:
+            raw = fast_idx.screen_top_tracks(
+                uniq_pairs, raw_limit=raw_limit, max_posting=max_posting
+            )
+        finally:
+            fast_idx.release()
+        if not raw:
+            return (0, 0, q, 0)
+
+        h1 = int(raw[0][0])
+        top1_tid = int(raw[0][1])
+        if len(raw) < 2:
+            return (h1, 0, q, top1_tid)
+
+        with self._lock:
+            tracks_map, tokens_map, _, _, _ = self._get_meta_cache_locked()
+            m1 = tracks_map.get(top1_tid)
+            g1 = (m1.get("group_key") or m1.get("source_key")) if m1 else None
+            t1 = tokens_map.get(top1_tid, set())
+            h2 = 0
+            for item in raw[1:]:
+                cid = int(item[1])
+                if cid == top1_tid:
+                    continue
+                mc = tracks_map.get(cid)
+                if mc is not None:
+                    gc = mc.get("group_key") or mc.get("source_key")
+                    if g1 and gc == g1:
+                        continue
+                    tc = tokens_map.get(cid, set())
+                    if t1 and tc and (t1 & tc):
+                        continue
+                h2 = int(item[0])
+                break
+        return (h1, h2, q, top1_tid)
 
     def build_fast_index(self) -> dict[str, Any]:
         """Build or rebuild the CSR v2 memory-mapped NumPy sidecar index."""
@@ -420,6 +570,7 @@ class FingerprintDB:
                 "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
                 (key, value),
             )
+            self._write_gen += 1
 
     def upsert_indexed_track(
         self,
@@ -434,8 +585,8 @@ class FingerprintDB:
         group_key = entry.group_key or entry.source_key
         sheet_tab = entry.sheet_tab or "Unreleased"
         sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
-        self._release_fast_index()
         with self._lock, self.conn:
+            self._release_fast_index()
             existing = self.conn.execute(
                 "SELECT id FROM tracks WHERE source_key = ?", (entry.source_key,)
             ).fetchone()
@@ -481,8 +632,16 @@ class FingerprintDB:
                     ),
                 )
                 track_id = int(cur.lastrowid)
+                if track_id > 0xFFFF:
+                    raise OverflowError(
+                        f"track_id {track_id} exceeds 16-bit packed limit (65535)"
+                    )
             else:
                 track_id = int(existing["id"])
+                if track_id > 0xFFFF:
+                    raise OverflowError(
+                        f"track_id {track_id} exceeds 16-bit packed limit (65535)"
+                    )
                 # Remove old fingerprints for this track before re-inserting.
                 lo = track_id << 16
                 hi = ((track_id + 1) << 16) - 1
@@ -544,16 +703,45 @@ class FingerprintDB:
                 "UPDATE tracks SET fingerprint_count = ? WHERE id = ?",
                 (len(packed_rows), track_id),
             )
+            self._write_gen += 1
         return len(packed_rows)
 
     def upsert_track_metadata_only(self, entry: TrackEntry) -> None:
         """Refresh sheet metadata on an already-indexed track without touching hashes."""
-        all_urls_json = json.dumps(entry.all_urls, ensure_ascii=False)
-        group_key = entry.group_key or entry.source_key
-        sheet_tab = entry.sheet_tab or "Unreleased"
-        sheet_gid = entry.sheet_gid or DEFAULT_SHEET_GID
+        self.upsert_tracks_metadata_bulk([entry])
+
+    def upsert_tracks_metadata_bulk(self, entries: list[TrackEntry]) -> int:
+        """Refresh sheet metadata on many already-indexed tracks in one transaction."""
+        if not entries:
+            return 0
+        params = [
+            (
+                entry.sheet_row,
+                entry.era,
+                entry.name,
+                entry.full_name_cell,
+                entry.notes,
+                entry.track_length,
+                entry.file_date,
+                entry.first_preview,
+                entry.leak_date,
+                entry.og_file_leak_date,
+                entry.track_type,
+                entry.available_length,
+                entry.quality,
+                entry.primary_url,
+                json.dumps(entry.all_urls, ensure_ascii=False),
+                entry.group_key or entry.source_key,
+                entry.link_index,
+                entry.link_count,
+                entry.sheet_tab or "Unreleased",
+                entry.sheet_gid or DEFAULT_SHEET_GID,
+                entry.source_key,
+            )
+            for entry in entries
+        ]
         with self._lock, self.conn:
-            self.conn.execute(
+            self.conn.executemany(
                 """
                 UPDATE tracks SET
                     sheet_row = ?, era = ?, name = ?, full_name_cell = ?, notes = ?,
@@ -563,30 +751,10 @@ class FingerprintDB:
                     link_count = ?, sheet_tab = ?, sheet_gid = ?
                 WHERE source_key = ?
                 """,
-                (
-                    entry.sheet_row,
-                    entry.era,
-                    entry.name,
-                    entry.full_name_cell,
-                    entry.notes,
-                    entry.track_length,
-                    entry.file_date,
-                    entry.first_preview,
-                    entry.leak_date,
-                    entry.og_file_leak_date,
-                    entry.track_type,
-                    entry.available_length,
-                    entry.quality,
-                    entry.primary_url,
-                    all_urls_json,
-                    group_key,
-                    entry.link_index,
-                    entry.link_count,
-                    sheet_tab,
-                    sheet_gid,
-                    entry.source_key,
-                ),
+                params,
             )
+            self._write_gen += 1
+        return len(params)
 
     def mark_track_failed(self, entry: TrackEntry, error_message: str) -> None:
         """Record a failed track download/decode so sync can skip or retry it later."""
@@ -648,6 +816,7 @@ class FingerprintDB:
                     now,
                 ),
             )
+            self._write_gen += 1
 
     def identify(
         self, query_landmarks: list[tuple[int, int]], top_k: int = 5
@@ -656,16 +825,35 @@ class FingerprintDB:
         if not query_landmarks:
             return []
 
-        seen_pairs: set[tuple[int, int]] = set()
-        for h, qt in query_landmarks:
-            pair = (h, qt)
-            if pair not in seen_pairs:
-                seen_pairs.add(pair)
+        seen_pairs = list(set(query_landmarks))
+        q = max(1, len(seen_pairs))
 
         raw_limit = max(top_k * 5, 25)
-        fast_idx = self._get_fast_index()
+        fast_idx = self._acquire_fast_index()
         if fast_idx is not None:
-            raw_top = fast_idx.query_top_tracks(list(seen_pairs), raw_limit=raw_limit)
+            try:
+                use_cap = (
+                    len(fast_idx.uniq_hashes) >= LARGE_INDEX_MIN_UNIQUE_HASHES
+                    and q >= 150
+                )
+                cap = IDENTIFY_MAX_POSTING if use_cap else 0
+                raw_top = fast_idx.query_top_tracks(
+                    seen_pairs, raw_limit=raw_limit, max_posting=cap
+                )
+                if use_cap and raw_top:
+                    nf = max(4.0, 0.0022 * q)
+                    h1 = raw_top[0][0]
+                    h2 = raw_top[1][0] if len(raw_top) > 1 else 0
+                    if (
+                        h1 < max(22, int(0.006 * q))
+                        and h1 >= max(7, int(nf * 1.4))
+                        and (h1 / max(1, h2)) >= 1.35
+                    ):
+                        raw_top = fast_idx.query_top_tracks(
+                            seen_pairs, raw_limit=raw_limit, max_posting=0
+                        )
+            finally:
+                fast_idx.release()
         else:
             hash_to_qtimes: dict[int, list[int]] = defaultdict(list)
             for h, qt in seen_pairs:
@@ -717,26 +905,16 @@ class FingerprintDB:
         if not raw_top:
             return []
 
-        track_ids = [item[4] for item in raw_top]
-        placeholders = ",".join("?" for _ in track_ids)
         with self._lock:
-            meta_rows = self.conn.execute(
-                f"SELECT * FROM tracks WHERE id IN ({placeholders})", track_ids
-            ).fetchall()
-            sync_rows = self.conn.execute(
-                "SELECT key, value FROM sync_meta WHERE key IN ('sheet_id', 'sheet_gid')"
-            ).fetchall()
-        meta_by_id = {int(r["id"]): r for r in meta_rows}
-        sync_info = {r["key"]: r["value"] for r in sync_rows}
-        sheet_id = sync_info.get("sheet_id") or DEFAULT_SHEET_ID
-        sheet_gid = sync_info.get("sheet_gid") or DEFAULT_SHEET_GID
+            meta_by_id, _, urls_by_id, sheet_id, sheet_gid = (
+                self._get_meta_cache_locked()
+            )
 
-        q = max(1, len(seen_pairs))
         noise_floor = max(4.0, 0.0022 * q)
 
         # Group multiple snippet/audio links of the same sheet row into one song entry
         pre_limit = max(top_k * 3, 15)
-        pre_grouped: list[tuple[int, int, int, int, int, sqlite3.Row, str]] = []
+        pre_grouped: list[tuple[int, int, int, int, int, dict[str, Any], str]] = []
         group_matched_counts: dict[str, int] = {}
         for aligned_hits, exact_hits, total_hits, best_dt, track_id in raw_top:
             meta = meta_by_id.get(track_id)
@@ -766,14 +944,9 @@ class FingerprintDB:
             return round(pct, 1)
 
         # Collapse cross-tab duplicates (Released <-> Unreleased non-OG/Demo/Remix)
-        grouped_reps: list[tuple[int, int, int, int, int, sqlite3.Row, str, list[str]]] = []
+        grouped_reps: list[tuple[int, int, int, int, int, dict[str, Any], str, list[str]]] = []
         for aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey in pre_grouped:
-            try:
-                cand_urls = json.loads(meta["all_urls_json"] or "[]")
-            except json.JSONDecodeError:
-                cand_urls = []
-            if not isinstance(cand_urls, list):
-                cand_urls = []
+            cand_urls = list(urls_by_id.get(track_id, ()))
 
             merged_idx: int | None = None
             for i, kept in enumerate(grouped_reps):
@@ -901,8 +1074,8 @@ class FingerprintDB:
                 confidence = "low"
 
             sheet_row = int(meta["sheet_row"] or 0)
-            row_tab = (meta["sheet_tab"] if "sheet_tab" in meta.keys() else None) or "Unreleased"
-            row_gid = (meta["sheet_gid"] if "sheet_gid" in meta.keys() else None) or sheet_gid
+            row_tab = meta.get("sheet_tab") or "Unreleased"
+            row_gid = meta.get("sheet_gid") or sheet_gid
             sheet_url = build_sheet_row_url(
                 sheet_id, row_gid, sheet_row, sheet_tab=row_tab
             )
@@ -942,18 +1115,153 @@ class FingerprintDB:
                     all_urls=parsed_urls if isinstance(parsed_urls, list) else [],
                     sheet_tab=row_tab,
                     raw_offset_sec=raw_offset_sec,
+                    full_name_cell=meta.get("full_name_cell") or meta["name"],
                 )
             )
         return results
 
-    def list_failed_tracks(self, limit: int = 25) -> list[dict[str, str]]:
+    def search_tracks(
+        self,
+        query: str,
+        *,
+        tab: str | None = None,
+        status: str = "indexed",
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Search indexed/failed tracks with accent-insensitive title, alt-name, era, and URL matching."""
+        q_raw = (query or "").strip().lower()
+        q_norm = clean_plain_text(query or "")
+        if not q_raw and not q_norm:
+            return []
+
+        norm_status = (status or "indexed").strip().lower()
+        norm_tab = tab.strip().lower() if tab and tab.strip() else None
+
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT source_key, name, primary_url, error_message FROM tracks "
-                "WHERE status = 'failed' ORDER BY sheet_row LIMIT ?",
-                (limit,),
+            tracks_map, _, _, sheet_id, sheet_gid = self._get_meta_cache_locked()
+            candidates: list[tuple[tuple[int, int, int, str], dict[str, Any]]] = []
+            for d in tracks_map.values():
+                row_status = str(d.get("status") or "").lower()
+                if norm_status != "all" and row_status != norm_status:
+                    continue
+                row_tab = str(d.get("sheet_tab") or "Unreleased")
+                if norm_tab and row_tab.lower() != norm_tab:
+                    continue
+
+                name = str(d.get("name") or "")
+                full_name = str(d.get("full_name_cell") or "")
+                era = str(d.get("era") or "")
+                notes = str(d.get("notes") or "")
+                name_norm = clean_plain_text(name)
+                prio: int | None = None
+
+                if q_norm:
+                    if name_norm == q_norm:
+                        prio = 0
+                    elif name_norm.startswith(q_norm):
+                        prio = 1
+                    elif q_norm in name_norm:
+                        prio = 2
+                    elif q_norm in clean_plain_text(full_name):
+                        prio = 3
+                    elif q_norm in clean_plain_text(era) or q_norm in clean_plain_text(notes):
+                        prio = 4
+
+                if prio is None and q_raw:
+                    if q_raw in name.lower():
+                        prio = 2
+                    elif q_raw in full_name.lower():
+                        prio = 3
+                    elif (
+                        q_raw in str(d.get("source_key") or "").lower()
+                        or q_raw in str(d.get("primary_url") or "").lower()
+                    ):
+                        prio = 4
+
+                if prio is None:
+                    continue
+
+                sheet_row = int(d.get("sheet_row") or 0)
+                row_gid = str(d.get("sheet_gid") or sheet_gid)
+                item = {
+                    "id": int(d["id"]),
+                    "source_key": str(d.get("source_key") or ""),
+                    "sheet_tab": row_tab,
+                    "sheet_row": sheet_row,
+                    "name": name,
+                    "era": era,
+                    "available_length": str(d.get("available_length") or ""),
+                    "quality": str(d.get("quality") or ""),
+                    "track_type": str(d.get("track_type") or ""),
+                    "track_length": str(d.get("track_length") or ""),
+                    "duration_sec": d.get("duration_sec"),
+                    "download_source": str(d.get("download_source") or ""),
+                    "status": str(d.get("status") or ""),
+                    "error_message": str(d.get("error_message") or ""),
+                    "primary_url": str(d.get("primary_url") or ""),
+                    "sheet_url": build_sheet_row_url(
+                        sheet_id, row_gid, sheet_row, sheet_tab=row_tab
+                    ),
+                }
+                sort_key = (
+                    prio,
+                    0 if row_tab.lower() == "released" else 1,
+                    sheet_row,
+                    name.lower(),
+                )
+                candidates.append((sort_key, item))
+
+        candidates.sort(key=lambda pair: pair[0])
+        return [item for _, item in candidates[: max(1, limit)]]
+
+    def list_failed_tracks(
+        self, limit: int = 25, *, tab: str | None = None
+    ) -> list[dict[str, Any]]:
+        norm_tab = tab.strip().lower() if tab and tab.strip() else None
+        with self._lock:
+            sync_rows = self.conn.execute(
+                "SELECT key, value FROM sync_meta WHERE key IN ('sheet_id', 'sheet_gid')"
             ).fetchall()
-        return [dict(r) for r in rows]
+            sync_info = {r["key"]: r["value"] for r in sync_rows}
+            sheet_id = sync_info.get("sheet_id") or DEFAULT_SHEET_ID
+            default_gid = sync_info.get("sheet_gid") or DEFAULT_SHEET_GID
+
+            if norm_tab:
+                rows = self.conn.execute(
+                    "SELECT source_key, sheet_tab, sheet_gid, sheet_row, era, name, "
+                    "primary_url, error_message FROM tracks "
+                    "WHERE status = 'failed' AND LOWER(COALESCE(NULLIF(sheet_tab, ''), 'Unreleased')) = ? "
+                    "ORDER BY sheet_row LIMIT ?",
+                    (norm_tab, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT source_key, sheet_tab, sheet_gid, sheet_row, era, name, "
+                    "primary_url, error_message FROM tracks "
+                    "WHERE status = 'failed' ORDER BY sheet_tab, sheet_row LIMIT ?",
+                    (limit,),
+                ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            row_tab = str(r["sheet_tab"] or "Unreleased")
+            row_gid = str(r["sheet_gid"] or default_gid)
+            srow = int(r["sheet_row"] or 0)
+            out.append(
+                {
+                    "source_key": str(r["source_key"] or ""),
+                    "sheet_tab": row_tab,
+                    "sheet_row": srow,
+                    "era": str(r["era"] or ""),
+                    "name": str(r["name"] or ""),
+                    "primary_url": str(r["primary_url"] or ""),
+                    "error_message": str(r["error_message"] or ""),
+                    "sheet_url": build_sheet_row_url(
+                        sheet_id, row_gid, srow, sheet_tab=row_tab
+                    ),
+                }
+            )
+        return out
 
     def delete_track(self, track_id: int) -> None:
         """Delete a track and all of its packed fingerprints atomically."""
@@ -966,6 +1274,7 @@ class FingerprintDB:
                 (lo, hi),
             )
             self.conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+            self._write_gen += 1
 
     def delete_fingerprints_bulk(self, track_ids: set[int]) -> None:
         """Delete fingerprints for many track IDs in one table scan, keeping tracks rows."""
@@ -985,6 +1294,7 @@ class FingerprintDB:
                 "DELETE FROM fingerprints WHERE (track_t >> 16) IN (SELECT id FROM _del_fp_ids)"
             )
             self.conn.execute("DROP TABLE IF EXISTS _del_fp_ids")
+            self._write_gen += 1
 
     def delete_tracks_bulk(self, track_ids: set[int]) -> None:
         """Delete multiple tracks and their fingerprints in a single table scan."""
@@ -1007,6 +1317,7 @@ class FingerprintDB:
                 "DELETE FROM tracks WHERE id IN (SELECT id FROM _del_track_ids)"
             )
             self.conn.execute("DROP TABLE IF EXISTS _del_track_ids")
+            self._write_gen += 1
 
     def dedupe_released_rows(self) -> int:
         """Keep only the single best indexed track per Released song (identity-safe)."""
@@ -1120,6 +1431,7 @@ class FingerprintDB:
                         "UPDATE tracks SET group_key = ?, link_index = 1, link_count = 1, all_urls_json = ? WHERE id = ?",
                         list(winner_updates.values()),
                     )
+                    self._write_gen += 1
             if dup_ids:
                 self.delete_tracks_bulk(dup_ids)
             return len(dup_ids)
@@ -1188,6 +1500,7 @@ class FingerprintDB:
             unmatched_kept = 0
             ids_to_delete: set[int] = set()
             native_direct_sources = {"local_rip", "pillows_download", "pillows_get", "imgur_gg"}
+            prepared_rel = PreparedReleasedIndex(released_rows)
 
             for u in unrel_rows:
                 utype = u["track_type"] or ""
@@ -1201,6 +1514,7 @@ class FingerprintDB:
                     u["era"] or "",
                     released_rows,
                     entry_track_length=u["track_length"] or "",
+                    prepared=prepared_rel,
                 )
                 if matched is None:
                     unmatched_kept += 1
@@ -1308,6 +1622,7 @@ class FingerprintDB:
                             uid,
                         ),
                     )
+                    self._write_gen += 1
                 promoted += 1
                 if replaced_ytdlp:
                     replaced_previews += 1

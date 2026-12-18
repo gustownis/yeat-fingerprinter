@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
+import struct
+import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -11,9 +14,32 @@ from typing import Any
 
 import numpy as np
 
-from .config import DSP_VERSION
+from .config import DSP_VERSION, LARGE_INDEX_MIN_UNIQUE_HASHES
 
 INDEX_VERSION = 2
+_NPY_HEADER_SIZE = 128
+
+
+def _make_npy_u32_1d_header(length: int, header_size: int = _NPY_HEADER_SIZE) -> bytes:
+    """Build a 64-byte-aligned NumPy v1.0 header for a 1D little-endian uint32 array."""
+    if header_size % 64 != 0 or header_size < 64:
+        raise ValueError("header_size must be a positive multiple of 64")
+    header_len = header_size - 10
+    dict_bytes = f"{{'descr': '<u4', 'fortran_order': False, 'shape': ({length},), }}".encode(
+        "ascii"
+    )
+    pad_len = header_len - len(dict_bytes) - 1
+    if pad_len < 0:
+        raise ValueError(f"Array length {length} overflows {header_size}-byte .npy header")
+    header = (
+        b"\x93NUMPY\x01\x00"
+        + struct.pack("<H", header_len)
+        + dict_bytes
+        + (b" " * pad_len)
+        + b"\n"
+    )
+    assert len(header) == header_size
+    return header
 
 
 def index_paths_for(db_path: Path) -> tuple[Path, Path, Path]:
@@ -86,15 +112,53 @@ class FastMmapIndex:
         self.meta_size = meta_size
         self.index_version = INDEX_VERSION
         self.size_mb = size_mb
+        self._ref_lock = threading.Lock()
+        self._active_readers = 0
+        self._retired = False
+        self._closed = False
 
-    def close(self) -> None:
-        """Release all memory-mapped file handles."""
+    def _close_handles(self) -> None:
         _close_mmap_array(self.uniq_hashes)
         _close_mmap_array(self.offsets)
         _close_mmap_array(self.track_t)
         self.uniq_hashes = np.empty((0,), dtype=np.uint32)
         self.offsets = np.zeros((1,), dtype=np.uint32)
         self.track_t = np.empty((0,), dtype=np.uint32)
+
+    def try_acquire(self) -> bool:
+        """Increment active reader count if this generation has not been retired/closed."""
+        with self._ref_lock:
+            if self._retired or self._closed:
+                return False
+            self._active_readers += 1
+            return True
+
+    def release(self) -> None:
+        """Decrement active reader count and close mmap handles once retired and idle."""
+        should_close = False
+        with self._ref_lock:
+            if self._active_readers > 0:
+                self._active_readers -= 1
+            if self._retired and self._active_readers == 0 and not self._closed:
+                self._closed = True
+                should_close = True
+        if should_close:
+            self._close_handles()
+
+    def retire(self) -> None:
+        """Mark this generation retired; close immediately if idle, else on last release."""
+        should_close = False
+        with self._ref_lock:
+            self._retired = True
+            if self._active_readers == 0 and not self._closed:
+                self._closed = True
+                should_close = True
+        if should_close:
+            self._close_handles()
+
+    def close(self) -> None:
+        """Release memory-mapped file handles safely once any active readers finish."""
+        self.retire()
 
     @classmethod
     def load_if_fresh(
@@ -148,15 +212,28 @@ class FastMmapIndex:
         return (out_tt.astype(np.int64) >> 16), delta_shifted.astype(np.int64)
 
     def _gather_valid_deltas(
-        self, query_pairs: list[tuple[int, int]]
+        self,
+        query_pairs: list[tuple[int, int]] | np.ndarray,
+        *,
+        max_posting: int = 0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Binary-search unique hashes and return (packed_track_t_uint32, delta_shifted_int32)."""
-        if not query_pairs or len(self.uniq_hashes) == 0:
-            return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
+        if isinstance(query_pairs, np.ndarray):
+            if query_pairs.size == 0 or len(self.uniq_hashes) == 0:
+                return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
+            q_arr = query_pairs
+        else:
+            if not query_pairs or len(self.uniq_hashes) == 0:
+                return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
+            q_arr = np.asarray(query_pairs, dtype=np.int64)
 
-        q_arr = np.asarray(query_pairs, dtype=np.int64)
-        q_h = q_arr[:, 0].astype(np.uint32)
-        q_t = q_arr[:, 1].astype(np.int32)
+        q_h = q_arr[:, 0].astype(np.uint32, copy=False)
+        q_t = q_arr[:, 1].astype(np.int32, copy=False)
+
+        # Sort by hash so binary search and posting-list mmap reads stay monotonic.
+        order = np.argsort(q_h)
+        q_h = q_h[order]
+        q_t = q_t[order]
 
         idx = np.searchsorted(self.uniq_hashes, q_h, side="left")
         valid = idx < len(self.uniq_hashes)
@@ -167,24 +244,42 @@ class FastMmapIndex:
             return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
         qt_v = q_t[valid]
 
-        l_bounds = self.offsets[idx].astype(np.int64)
-        r_bounds = self.offsets[idx + 1].astype(np.int64)
+        idx_dtype = np.int32 if len(self.track_t) < 2_147_483_647 else np.int64
+        l_bounds = self.offsets[idx].astype(idx_dtype)
+        r_bounds = self.offsets[idx + 1].astype(idx_dtype)
         counts = r_bounds - l_bounds
+
         non_empty = counts > 0
-        if not np.all(non_empty):
-            l_bounds = l_bounds[non_empty]
-            r_bounds = r_bounds[non_empty]
-            counts = counts[non_empty]
-            qt_v = qt_v[non_empty]
-        total_hits = int(counts.sum())
+        if max_posting > 0 and len(self.uniq_hashes) >= LARGE_INDEX_MIN_UNIQUE_HASHES:
+            keep = non_empty & (counts <= max_posting)
+            if int(np.count_nonzero(keep)) < min(64, int(np.count_nonzero(non_empty))):
+                keep = non_empty
+        else:
+            keep = non_empty
+
+        if not np.all(keep):
+            l_bounds = l_bounds[keep]
+            r_bounds = r_bounds[keep]
+            counts = counts[keep]
+            qt_v = qt_v[keep]
+        if counts.size == 0:
+            return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
+
+        total_hits = int(counts.sum(dtype=np.int64))
         if total_hits == 0:
             return np.empty((0,), dtype=np.uint32), np.empty((0,), dtype=np.int32)
 
+        gather_dtype = idx_dtype if total_hits < 2_147_483_647 else np.int64
+        if gather_dtype != idx_dtype:
+            l_bounds = l_bounds.astype(gather_dtype, copy=False)
+            r_bounds = r_bounds.astype(gather_dtype, copy=False)
+            counts = counts.astype(gather_dtype, copy=False)
+
         # Pure-NumPy GIL-free gather via cumsum index generation.
-        idx_out = np.ones(total_hits, dtype=np.int64)
+        idx_out = np.ones(total_hits, dtype=gather_dtype)
         idx_out[0] = l_bounds[0]
         if l_bounds.size > 1:
-            starts = np.cumsum(counts[:-1])
+            starts = np.cumsum(counts[:-1], dtype=gather_dtype)
             idx_out[starts] = l_bounds[1:] - r_bounds[:-1] + 1
         np.cumsum(idx_out, out=idx_out)
         out_tt = self.track_t[idx_out]
@@ -192,20 +287,27 @@ class FastMmapIndex:
         matched_qt = np.repeat(qt_v, counts)
         db_t = (out_tt & np.uint32(0xFFFF)).astype(np.int32)
         delta_shifted = db_t - matched_qt + 65536
-        ok = (delta_shifted >= 0) & (delta_shifted < 131072)
-        if not np.all(ok):
-            out_tt = out_tt[ok]
-            delta_shifted = delta_shifted[ok]
+        if int(qt_v.min()) < 0 or int(qt_v.max()) > 65535:
+            ok = (delta_shifted >= 0) & (delta_shifted < 131072)
+            if not np.all(ok):
+                out_tt = out_tt[ok]
+                delta_shifted = delta_shifted[ok]
         return out_tt, delta_shifted
 
     def query_top_tracks(
-        self, query_pairs: list[tuple[int, int]], raw_limit: int = 25
+        self,
+        query_pairs: list[tuple[int, int]] | np.ndarray,
+        raw_limit: int = 25,
+        *,
+        max_posting: int = 0,
     ) -> list[tuple[int, int, int, int, int]]:
         """Vectorized C/NumPy lookup + ±1 frame smoothed offset voting.
 
         Returns sorted list of (best_smoothed, best_exact, total_hits, best_dt, track_id).
         """
-        out_tt, delta_shifted = self._gather_valid_deltas(query_pairs)
+        out_tt, delta_shifted = self._gather_valid_deltas(
+            query_pairs, max_posting=max_posting
+        )
         if out_tt.size == 0:
             return []
 
@@ -288,6 +390,75 @@ class FastMmapIndex:
         results.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         return results[:raw_limit]
 
+    def screen_top_tracks(
+        self,
+        query_pairs: list[tuple[int, int]] | np.ndarray,
+        raw_limit: int = 6,
+        *,
+        max_posting: int = 0,
+    ) -> list[tuple[int, int]]:
+        """Fast screening returning top (best_smoothed, track_id) without per-track lexsort."""
+        out_tt, delta_shifted = self._gather_valid_deltas(
+            query_pairs, max_posting=max_posting
+        )
+        if out_tt.size == 0:
+            return []
+
+        tids_u32 = out_tt >> np.uint32(16)
+        if int(tids_u32.max()) < 32768:
+            shift = 17
+            mask = 0x1FFFF
+            keys = (tids_u32 << np.uint32(shift)) | delta_shifted.astype(np.uint32)
+            one = np.uint32(1)
+            mask_val = np.uint32(mask)
+            max_delta = np.uint32(131071)
+        else:
+            shift = 18
+            mask = 0x3FFFF
+            keys = (tids_u32.astype(np.int64) << shift) | delta_shifted.astype(np.int64)
+            one = np.int64(1)
+            mask_val = np.int64(mask)
+            max_delta = np.int64(131071)
+
+        keys.sort()
+        diff = np.empty(keys.size, dtype=np.bool_)
+        diff[0] = True
+        if keys.size > 1:
+            diff[1:] = keys[1:] != keys[:-1]
+        starts = np.flatnonzero(diff)
+        uk = keys[starts]
+        uc = np.empty(starts.size, dtype=np.int32)
+        if starts.size > 1:
+            uc[:-1] = starts[1:] - starts[:-1]
+        uc[-1] = keys.size - starts[-1]
+
+        sm = uc.copy()
+        if uk.size > 1:
+            adj_idx = np.flatnonzero(
+                (uk[1:] == uk[:-1] + one) & ((uk[:-1] & mask_val) < max_delta)
+            )
+            if adj_idx.size:
+                sm[adj_idx + 1] += uc[adj_idx]
+                sm[adj_idx] += uc[adj_idx + 1]
+
+        u_tids = uk >> shift
+        t_change = np.empty(uk.size, dtype=np.bool_)
+        t_change[0] = True
+        if uk.size > 1:
+            t_change[1:] = u_tids[1:] != u_tids[:-1]
+        grp_starts = np.flatnonzero(t_change)
+        grp_tids = u_tids[grp_starts]
+        grp_max_sm = np.maximum.reduceat(sm, grp_starts)
+
+        k = min(len(grp_tids), max(1, raw_limit))
+        if k < len(grp_tids):
+            top_idx = np.argpartition(grp_max_sm, -k)[-k:]
+        else:
+            top_idx = np.arange(len(grp_tids))
+        pairs = [(int(grp_max_sm[gi]), int(grp_tids[gi])) for gi in top_idx.tolist()]
+        pairs.sort(key=lambda item: item[0], reverse=True)
+        return pairs
+
     def query_offsets(
         self, query_pairs: list[tuple[int, int]]
     ) -> dict[int, Counter[int]]:
@@ -316,9 +487,6 @@ def build_mmap_index_from_conn(
     off_p = db_path.parent / f"{stem}.g{gen}.offsets.npy"
     tt_p = db_path.parent / f"{stem}.g{gen}.track_t.npy"
 
-    row = conn.execute("SELECT COUNT(*) AS cnt FROM fingerprints").fetchone()
-    count = int(row["cnt"] if isinstance(row, sqlite3.Row) else row[0])
-
     row_sum = conn.execute(
         "SELECT COALESCE(SUM(fingerprint_count), 0) AS s FROM tracks WHERE status = 'indexed'"
     ).fetchone()
@@ -330,31 +498,32 @@ def build_mmap_index_from_conn(
     tmp_off = Path(f"{off_p}.tmp.npy")
     tmp_tt = Path(f"{tt_p}.tmp.npy")
 
-    uniq_count = 0
-    if count == 0:
-        np.save(str(tmp_uniq), np.empty((0,), dtype=np.uint32))
-        np.save(str(tmp_off), np.zeros((1,), dtype=np.uint32))
-        np.save(str(tmp_tt), np.empty((0,), dtype=np.uint32))
-    else:
-        mm_t = np.lib.format.open_memmap(
-            str(tmp_tt), mode="w+", dtype=np.uint32, shape=(count,)
-        )
-        uniq_chunks: list[np.ndarray] = []
-        off_chunks: list[np.ndarray] = []
-        prev_hash: int | None = None
+    uniq_chunks: list[np.ndarray] = []
+    off_chunks: list[np.ndarray] = []
+    prev_hash: int | None = None
+    pos = 0
+    batch_size = 500_000
 
-        cur = conn.execute("SELECT hash, track_t FROM fingerprints")
-        pos = 0
-        batch_size = 500_000
-        try:
+    # Single-pass streaming write with a reserved 128-byte .npy v1.0 header,
+    # avoiding a redundant SELECT COUNT(*) full-table scan over fingerprints.
+    cur = conn.cursor()
+    cur.row_factory = None
+    try:
+        with tmp_tt.open("wb") as f_tt:
+            f_tt.write(b"\x00" * _NPY_HEADER_SIZE)
+            cur.execute("SELECT hash, track_t FROM fingerprints")
             while True:
                 rows = cur.fetchmany(batch_size)
                 if not rows:
                     break
-                arr = np.asarray(rows, dtype=np.uint32)
-                n = len(arr)
+                n = len(rows)
+                arr = np.fromiter(
+                    itertools.chain.from_iterable(rows),
+                    dtype=np.uint32,
+                    count=n * 2,
+                ).reshape(n, 2)
                 h_col = arr[:, 0]
-                mm_t[pos : pos + n] = arr[:, 1]
+                f_tt.write(arr[:, 1].astype("<u4", copy=False).tobytes())
 
                 change_pos: list[np.ndarray] = []
                 if prev_hash is None or int(h_col[0]) != prev_hash:
@@ -374,20 +543,30 @@ def build_mmap_index_from_conn(
 
                 prev_hash = int(h_col[-1])
                 pos += n
-            mm_t.flush()
-        finally:
-            _close_mmap_array(mm_t)
-            del mm_t
+            f_tt.seek(0)
+            f_tt.write(_make_npy_u32_1d_header(pos, _NPY_HEADER_SIZE))
+            f_tt.flush()
+    finally:
+        cur.close()
 
-        uniq_arr = np.concatenate(uniq_chunks) if uniq_chunks else np.empty((0,), dtype=np.uint32)
+    count = pos
+    if count == 0:
+        uniq_arr = np.empty((0,), dtype=np.uint32)
+        off_arr = np.zeros((1,), dtype=np.uint32)
+    else:
+        uniq_arr = (
+            np.concatenate(uniq_chunks)
+            if uniq_chunks
+            else np.empty((0,), dtype=np.uint32)
+        )
         off_arr = (
             np.concatenate([*off_chunks, np.asarray([pos], dtype=np.uint32)])
             if off_chunks
             else np.zeros((1,), dtype=np.uint32)
         )
-        uniq_count = int(uniq_arr.size)
-        np.save(str(tmp_uniq), uniq_arr)
-        np.save(str(tmp_off), off_arr)
+    uniq_count = int(uniq_arr.size)
+    np.save(str(tmp_uniq), uniq_arr)
+    np.save(str(tmp_off), off_arr)
 
     tmp_uniq.replace(uniq_p)
     tmp_off.replace(off_p)
@@ -413,7 +592,14 @@ def build_mmap_index_from_conn(
     }
     tmp_meta = Path(f"{meta_p}.tmp")
     tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    tmp_meta.replace(meta_p)
+    for attempt in range(6):
+        try:
+            tmp_meta.replace(meta_p)
+            break
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.015 * (attempt + 1))
 
     # Best-effort cleanup of older index generations and legacy hashes.npy
     active_names = {uniq_p.name, off_p.name, tt_p.name}

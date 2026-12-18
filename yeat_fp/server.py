@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -12,11 +15,15 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 
 from .api import YeatFingerprinter
 from .config import MAX_DOWNLOAD_BYTES, MAX_QUERY_SECONDS, get_db_path, load_env
+from .downloader import DecodeError, DownloadError
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
     db_path: Path | str | None = None,
     api_key: str | None = None,
+    max_concurrent_identifies: int = 4,
 ) -> FastAPI:
     """Build a FastAPI app exposing /health, /stats, and /identify."""
     load_env()
@@ -25,6 +32,8 @@ def create_app(
         api_key if api_key is not None else os.environ.get("YEAT_FP_API_KEY", "").strip()
     )
     state: dict[str, YeatFingerprinter] = {}
+    fp_lock = threading.Lock()
+    identify_sem = asyncio.Semaphore(max(1, max_concurrent_identifies))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -43,15 +52,16 @@ def create_app(
     )
 
     def _check_auth(x_api_key: str | None) -> None:
-        if expected_key and x_api_key != expected_key:
+        if expected_key and not hmac.compare_digest(x_api_key or "", expected_key):
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
     def _get_fp() -> YeatFingerprinter:
-        fp = state.get("fp")
-        if fp is None:
-            fp = YeatFingerprinter(resolved_db)
-            state["fp"] = fp
-        return fp
+        with fp_lock:
+            fp = state.get("fp")
+            if fp is None:
+                fp = YeatFingerprinter(resolved_db)
+                state["fp"] = fp
+            return fp
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -109,47 +119,59 @@ def create_app(
             data = b"".join(chunks)
             suffix = Path(file.filename or "clip.bin").suffix or ".bin"
             try:
+                async with identify_sem:
+                    if timeline:
+                        res = await asyncio.to_thread(
+                            fp.identify_timeline_bytes,
+                            data,
+                            suffix=suffix,
+                            speed_search=speed_search,
+                            pitch_search=pitch_search,
+                        )
+                    else:
+                        res = await asyncio.to_thread(
+                            fp.identify_bytes,
+                            data,
+                            suffix=suffix,
+                            top_k=top_k,
+                            max_seconds=MAX_QUERY_SECONDS,
+                            speed_search=speed_search,
+                            pitch_search=pitch_search,
+                        )
+                return res.to_dict()
+            except (DownloadError, DecodeError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.exception("Unexpected error in /identify (file upload)")
+                raise HTTPException(
+                    status_code=500, detail="Internal server error"
+                ) from exc
+
+        assert url is not None
+        clean_url = url.strip()
+        try:
+            async with identify_sem:
                 if timeline:
-                    res = await asyncio.to_thread(
-                        fp.identify_timeline_bytes,
-                        data,
-                        suffix=suffix,
+                    res = await fp.identify_timeline_url(
+                        clean_url,
                         speed_search=speed_search,
                         pitch_search=pitch_search,
                     )
                 else:
-                    res = await asyncio.to_thread(
-                        fp.identify_bytes,
-                        data,
-                        suffix=suffix,
+                    res = await fp.identify_url(
+                        clean_url,
                         top_k=top_k,
                         max_seconds=MAX_QUERY_SECONDS,
                         speed_search=speed_search,
                         pitch_search=pitch_search,
                     )
-                return res.to_dict()
-            except Exception as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-        assert url is not None
-        clean_url = url.strip()
-        try:
-            if timeline:
-                res = await fp.identify_timeline_url(
-                    clean_url,
-                    speed_search=speed_search,
-                    pitch_search=pitch_search,
-                )
-            else:
-                res = await fp.identify_url(
-                    clean_url,
-                    top_k=top_k,
-                    max_seconds=MAX_QUERY_SECONDS,
-                    speed_search=speed_search,
-                    pitch_search=pitch_search,
-                )
             return res.to_dict()
-        except Exception as exc:
+        except (DownloadError, DecodeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error in /identify (url)")
+            raise HTTPException(
+                status_code=500, detail="Internal server error"
+            ) from exc
 
     return app
