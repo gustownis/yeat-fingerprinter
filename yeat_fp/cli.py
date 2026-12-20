@@ -640,15 +640,39 @@ def serve(
         None, "--db", help="Path to SQLite fingerprint database."
     ),
     api_key: Optional[str] = typer.Option(
-        None, "--api-key", help="Optional X-API-Key header required on /identify & /stats."
+        None, "--api-key", help="Optional X-API-Key header required on /identify, /stats, and /api/*."
+    ),
+    open_browser: bool = typer.Option(
+        False, "--open", "-o", help="Open the Web GUI in your default browser on startup."
     ),
 ) -> None:
-    """Start the FastAPI HTTP server for discord.js or external integrations."""
+    """Start the self-hosted Web GUI and FastAPI HTTP server."""
+    import os
+    import threading
+    import webbrowser
+
     import uvicorn
 
     from .server import create_app
 
-    fastapi_app = create_app(db_path=db, api_key=api_key)
+    resolved_db = get_db_path(db)
+    effective_key = (
+        api_key if api_key is not None else os.environ.get("YEAT_FP_API_KEY", "").strip()
+    )
+    display_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    url = f"http://{display_host}:{port}"
+    auth_label = "X-API-Key required" if effective_key else "open (local)"
+    console.print(
+        f"[bold magenta]Yeat Fingerprinter Web GUI:[/bold magenta] {url}  "
+        f"[dim](DB: {resolved_db}, auth: {auth_label})[/dim]"
+    )
+
+    if open_browser:
+        timer = threading.Timer(0.8, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
+
+    fastapi_app = create_app(db_path=resolved_db, api_key=api_key)
     uvicorn.run(fastapi_app, host=host, port=port)
 
 

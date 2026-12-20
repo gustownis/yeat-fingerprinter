@@ -54,13 +54,29 @@ python -m yeat_fp export-db yeat_snapshot.db.xz
 python -m yeat_fp import-db yeat_snapshot.db.xz
 ```
 
-## HTTP API Server (for `discord.js` / TypeScript / Go bots)
+## Self-Hosted Web GUI & HTTP API Server
+
+Double-click a launcher in the repo root (or run `serve --open`):
+
+- **Windows**: `Start GUI.bat`
+- **macOS**: `Start GUI.command`
+- **Linux / macOS shell**: `./start-gui.sh`
+
+Or launch manually from the terminal:
 
 ```powershell
-python -m yeat_fp serve --host 127.0.0.1 --port 8787
+python -m yeat_fp serve --host 127.0.0.1 --port 8787 --open
 ```
 
-Set `YEAT_FP_API_KEY` (or pass `--api-key`) to require an `X-API-Key` header on `/identify` and `/stats`.
+The Web GUI (`http://127.0.0.1:8787`) provides:
+
+- **Drag-and-drop / paste / URL identification**: drop audio or video anywhere in the window, paste a file or link (`Ctrl+V`), or scan multi-song recordings with Timeline mode.
+- **Multiple-match switcher**: pill tabs (with mini era artwork, `REL`/`UNREL` badges, and accuracy) plus a dropdown for lower-confidence candidates so you can inspect every version side by side.
+- **Full tracker metadata & era artwork**: artist, features, producers, alternate names, era cover, dates, OG filename (with copy button), full tracker notes, direct row jump link, and categorized platform links.
+- **Direct preview & download**: inline audio preview with match timestamp scrubbing and one-click proxied downloads when the matched track has a `pillows.su` / `imgur.gg` link or a 1:1 leaked master / OG File export from the Unreleased sheet.
+- **Tracker search**: instant search across indexed `Unreleased` and `Released` rows.
+
+Set `YEAT_FP_API_KEY` (or pass `--api-key`) to require an `X-API-Key` header on `/identify`, `/stats`, and `/api/*`. The GUI will prompt for the key when auth is enabled.
 
 Example request from JavaScript (`node` / `discord.js`):
 

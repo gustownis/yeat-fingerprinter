@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#8901b9" />
+    <title>Yeat Fingerprinter</title>
+    <meta name="description" content="Acoustic fingerprinting and tracker metadata inspector for unreleased and released Yeat tracks." />
+    <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+    <link rel="stylesheet" href="./assets/styles.css" />
+  </head>
+  <body>
+    <div class="ambient-bg" aria-hidden="true"></div>
+
+    <div id="drag-overlay" class="drag-overlay" hidden aria-hidden="true">
+      <div class="drag-overlay-box">
+        <svg class="icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="17 8 12 3 7 8" />
+          <line x1="12" y1="3" x2="12" y2="15" />
+        </svg>
+        <p class="drag-overlay-title">Drop audio or video to identify</p>
+        <p class="muted">MP3, WAV, FLAC, M4A, OGG, Opus, MP4, WebM, MOV</p>
+      </div>
+    </div>
+
+    <div class="app-wrap">
+      <main class="shell">
+        <header class="topbar">
+          <div class="brand">
+            <img class="brand-mark" src="./assets/favicon.svg" alt="" width="40" height="40" />
+            <div class="brand-copy">
+              <p class="eyebrow">ACOUSTIC FINGERPRINTER</p>
+              <h1>Yeat Fingerprinter</h1>
+            </div>
+          </div>
+
+          <div class="top-status">
+            <div id="health-pill" class="health-pill" title="Database &amp; index status">
+              <span class="status-dot" id="health-dot"></span>
+              <span id="health-text">Connecting...</span>
+            </div>
+            <button id="api-key-btn" class="chip" type="button" hidden>API Key</button>
+          </div>
+        </header>
+
+        <section id="auth-banner" class="auth-banner" hidden aria-label="API Key Authentication">
+          <div class="auth-banner-copy">
+            <strong>API key required</strong>
+            <span class="muted">This server enforces <code>X-API-Key</code>. Key stays in sessionStorage for this tab.</span>
+          </div>
+          <form id="api-key-form" class="auth-form">
+            <input id="api-key-input" type="password" placeholder="Enter X-API-Key" autocomplete="off" />
+            <button class="btn solid small" type="submit">Unlock</button>
+            <button id="api-key-clear" class="btn small" type="button">Clear</button>
+          </form>
+        </section>
+
+        <div class="modebar">
+          <nav class="tabs" role="tablist" aria-label="Workspace view">
+            <button id="tab-identify" class="tab on" type="button" role="tab" aria-selected="true" aria-controls="view-identify">Identify</button>
+            <button id="tab-search" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-search">Search Tracker</button>
+          </nav>
+          <span id="sync-meta" class="sync-meta"></span>
+        </div>
+
+        <section id="view-identify" role="tabpanel" aria-labelledby="tab-identify">
+          <div class="panel input-panel">
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop an audio or video file here, or click to choose a file">
+              <input id="file-input" type="file" accept="audio/*,video/*,.opus,.flac,.wav,.mp3,.m4a,.ogg,.aac,.alac,.webm,.mp4,.mov,.mkv" hidden />
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 18V5l12-2v13" />
+                  <circle cx="6" cy="18" r="3" />
+                  <circle cx="18" cy="16" r="3" />
+                </svg>
+              </div>
+              <div class="dropzone-text">
+                <p class="dropzone-title">Drop audio or video file here</p>
+                <p class="dropzone-sub">Click to browse, drag anywhere onto this window, or press Ctrl+V to paste a file or link</p>
+              </div>
+            </div>
+
+            <form id="url-form" class="url-row">
+              <input
+                id="url-input"
+                type="url"
+                placeholder="or paste pillows.su, imgur.gg, TikTok, X, YouTube, Instagram, or SoundCloud link"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button id="url-submit" class="btn solid" type="submit">Identify</button>
+            </form>
+
+            <div class="options-row">
+              <label class="check">
+                <input id="opt-timeline" type="checkbox" />
+                <span>Timeline mode</span>
+              </label>
+              <label class="check">
+                <input id="opt-speed" type="checkbox" checked />
+                <span>Speed search</span>
+              </label>
+              <label class="check">
+                <input id="opt-pitch" type="checkbox" checked />
+                <span>Pitch search</span>
+              </label>
+              <button id="rescan-btn" class="chip rescan-btn" type="button" hidden>Re-scan</button>
+            </div>
+          </div>
+
+          <section id="clip-bar" class="panel clip-bar" hidden aria-label="Loaded query clip">
+            <div class="clip-bar-head">
+              <div class="clip-info">
+                <strong id="clip-name" class="clip-name"></strong>
+                <span id="clip-meta" class="muted"></span>
+              </div>
+              <button id="clip-clear" class="btn small" type="button">Clear</button>
+            </div>
+            <audio id="local-audio" class="local-audio" controls preload="metadata" hidden></audio>
+            <div id="scan-progress" class="scan-progress" hidden>
+              <div class="progress-bar busy"><i></i></div>
+              <p id="scan-status" class="muted" role="status" aria-live="polite">Decoding and fingerprinting audio...</p>
+            </div>
+          </section>
+
+          <p id="identify-error" class="notice error" role="alert" hidden></p>
+
+          <section id="result-area" hidden aria-live="polite"></section>
+
+          <section id="history-wrap" class="history-wrap" hidden>
+            <details id="history-details" class="history-details">
+              <summary>Session history (<span id="history-count">0</span>)</summary>
+              <ul id="history-list" class="history-list"></ul>
+            </details>
+          </section>
+        </section>
+
+        <section id="view-search" role="tabpanel" aria-labelledby="tab-search" hidden>
+          <div class="panel search-panel">
+            <div class="search-controls">
+              <input
+                id="search-input"
+                type="search"
+                placeholder="Search title, alt name, era, producer, notes, or URL..."
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <div class="filter-chips" role="group" aria-label="Filter by tracker tab">
+                <button class="chip filter-chip on" type="button" data-tab="all">All</button>
+                <button class="chip filter-chip" type="button" data-tab="unreleased">Unreleased</button>
+                <button class="chip filter-chip" type="button" data-tab="released">Released</button>
+              </div>
+            </div>
+            <p id="search-status" class="muted">Type to search indexed Unreleased and Released tracker entries.</p>
+            <ul id="search-results" class="search-results"></ul>
+          </div>
+
+          <section id="search-detail" hidden aria-live="polite"></section>
+        </section>
+
+        <footer class="foot">
+          <span>Yeat Fingerprinter · Local CSR v2 Index</span>
+          <span id="foot-stats"></span>
+        </footer>
+      </main>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <script type="module" src="./assets/app.js"></script>
+  </body>
+</html>

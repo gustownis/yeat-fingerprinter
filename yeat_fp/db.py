@@ -39,6 +39,8 @@ from .sheet import (
     TrackEntry,
     _clean_plain_text,
     _extract_version_num,
+    extract_imgur_code,
+    extract_pillows_id,
     is_released_file_export,
     match_export_to_released,
     released_song_key,
@@ -164,6 +166,10 @@ class MatchResult:
     sheet_tab: str = "Unreleased"
     raw_offset_sec: float = 0.0
     full_name_cell: str = ""
+    file_date: str = ""
+    first_preview: str = ""
+    duration_sec: float | None = None
+    download_source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize match details to a plain dictionary."""
@@ -177,17 +183,22 @@ class MatchResult:
             "sheet_tab": self.sheet_tab,
             "sheet_row": self.sheet_row,
             "name": self.name,
+            "full_name_cell": self.full_name_cell,
             "era": self.era,
             "available_length": self.available_length,
             "quality": self.quality,
             "track_type": self.track_type,
             "track_length": self.track_length,
+            "file_date": self.file_date,
+            "first_preview": self.first_preview,
             "leak_date": self.leak_date,
             "og_file_leak_date": self.og_file_leak_date,
             "notes": self.notes,
             "primary_url": self.primary_url,
             "all_urls": self.all_urls,
             "sheet_url": self.sheet_url,
+            "duration_sec": round(self.duration_sec, 2) if self.duration_sec is not None else None,
+            "download_source": self.download_source,
             "aligned_hits": self.aligned_hits,
             "exact_hits": self.exact_hits,
             "total_hits": self.total_hits,
@@ -1116,9 +1127,133 @@ class FingerprintDB:
                     sheet_tab=row_tab,
                     raw_offset_sec=raw_offset_sec,
                     full_name_cell=meta.get("full_name_cell") or meta["name"],
+                    file_date=meta.get("file_date") or "",
+                    first_preview=meta.get("first_preview") or "",
+                    duration_sec=meta.get("duration_sec"),
+                    download_source=meta.get("download_source") or "",
                 )
             )
         return results
+
+    def _serialize_cached_track(
+        self,
+        d: dict[str, Any],
+        urls: list[str],
+        sheet_id: str,
+        default_sheet_gid: str,
+    ) -> dict[str, Any]:
+        sheet_row = int(d.get("sheet_row") or 0)
+        row_tab = str(d.get("sheet_tab") or "Unreleased")
+        row_gid = str(d.get("sheet_gid") or default_sheet_gid)
+        dur = d.get("duration_sec")
+        tid = int(d["id"])
+        return {
+            "track_id": tid,
+            "id": tid,
+            "source_key": str(d.get("source_key") or ""),
+            "group_key": str(d.get("group_key") or d.get("source_key") or ""),
+            "link_index": int(d.get("link_index") or 1),
+            "link_count": int(d.get("link_count") or 1),
+            "sheet_tab": row_tab,
+            "sheet_row": sheet_row,
+            "name": str(d.get("name") or ""),
+            "full_name_cell": str(d.get("full_name_cell") or d.get("name") or ""),
+            "era": str(d.get("era") or ""),
+            "available_length": str(d.get("available_length") or ""),
+            "quality": str(d.get("quality") or ""),
+            "track_type": str(d.get("track_type") or ""),
+            "track_length": str(d.get("track_length") or ""),
+            "file_date": str(d.get("file_date") or ""),
+            "first_preview": str(d.get("first_preview") or ""),
+            "leak_date": str(d.get("leak_date") or ""),
+            "og_file_leak_date": str(d.get("og_file_leak_date") or ""),
+            "notes": str(d.get("notes") or ""),
+            "primary_url": str(d.get("primary_url") or ""),
+            "all_urls": list(urls),
+            "sheet_url": build_sheet_row_url(
+                sheet_id, row_gid, sheet_row, sheet_tab=row_tab
+            ),
+            "duration_sec": round(float(dur), 2) if dur is not None else None,
+            "download_source": str(d.get("download_source") or ""),
+            "status": str(d.get("status") or ""),
+            "error_message": str(d.get("error_message") or ""),
+        }
+
+    def get_track_by_id(self, track_id: int) -> dict[str, Any] | None:
+        """Return full cached track metadata by numeric track ID, or None if missing."""
+        with self._lock:
+            tracks_map, _, urls_map, sheet_id, sheet_gid = self._get_meta_cache_locked()
+            d = tracks_map.get(int(track_id))
+            if d is None:
+                return None
+            return self._serialize_cached_track(
+                d, urls_map.get(int(track_id), []), sheet_id, sheet_gid
+            )
+
+    def get_group_clips(self, group_key: str) -> list[dict[str, Any]]:
+        """Return all indexed clips sharing the given group_key, sorted by link_index."""
+        clean_gk = (group_key or "").strip()
+        if not clean_gk:
+            return []
+        with self._lock:
+            tracks_map, _, urls_map, sheet_id, sheet_gid = self._get_meta_cache_locked()
+            matched: list[dict[str, Any]] = []
+            for tid, d in tracks_map.items():
+                if str(d.get("status") or "").lower() != "indexed":
+                    continue
+                gk = str(d.get("group_key") or d.get("source_key") or "")
+                if gk == clean_gk:
+                    matched.append(
+                        self._serialize_cached_track(
+                            d, urls_map.get(tid, []), sheet_id, sheet_gid
+                        )
+                    )
+        matched.sort(key=lambda item: (int(item["link_index"]), int(item["track_id"])))
+        return matched
+
+    def list_indexed_released_entries(self) -> list[tuple[int, TrackEntry]]:
+        """Return (track_id, TrackEntry) for indexed Released rows lacking pillows/imgur links."""
+        out: list[tuple[int, TrackEntry]] = []
+        with self._lock:
+            tracks_map, _, urls_map, _, default_gid = self._get_meta_cache_locked()
+            for tid, d in tracks_map.items():
+                if str(d.get("status") or "").lower() != "indexed":
+                    continue
+                if str(d.get("sheet_tab") or "Unreleased").strip() != "Released":
+                    continue
+                primary_url = str(d.get("primary_url") or "")
+                all_urls = list(urls_map.get(tid, []))
+                combined = [u for u in (primary_url, *all_urls) if u]
+                if any(
+                    extract_pillows_id(u) is not None or extract_imgur_code(u) is not None
+                    for u in combined
+                ):
+                    continue
+                entry = TrackEntry(
+                    source_key=str(d.get("source_key") or ""),
+                    sheet_row=int(d.get("sheet_row") or 0),
+                    era=str(d.get("era") or ""),
+                    name=str(d.get("name") or ""),
+                    full_name_cell=str(d.get("full_name_cell") or d.get("name") or ""),
+                    notes=str(d.get("notes") or ""),
+                    track_length=str(d.get("track_length") or ""),
+                    file_date=str(d.get("file_date") or ""),
+                    first_preview=str(d.get("first_preview") or ""),
+                    leak_date=str(d.get("leak_date") or ""),
+                    og_file_leak_date=str(d.get("og_file_leak_date") or ""),
+                    track_type=str(d.get("track_type") or ""),
+                    available_length=str(d.get("available_length") or ""),
+                    quality=str(d.get("quality") or ""),
+                    primary_url=primary_url,
+                    sheet_tab="Released",
+                    sheet_gid=str(d.get("sheet_gid") or default_gid),
+                    group_key=str(d.get("group_key") or ""),
+                    link_index=int(d.get("link_index") or 1),
+                    link_count=int(d.get("link_count") or 1),
+                    all_urls=all_urls,
+                )
+                out.append((tid, entry))
+        return out
 
     def search_tracks(
         self,
@@ -1138,7 +1273,7 @@ class FingerprintDB:
         norm_tab = tab.strip().lower() if tab and tab.strip() else None
 
         with self._lock:
-            tracks_map, _, _, sheet_id, sheet_gid = self._get_meta_cache_locked()
+            tracks_map, _, urls_map, sheet_id, sheet_gid = self._get_meta_cache_locked()
             candidates: list[tuple[tuple[int, int, int, str], dict[str, Any]]] = []
             for d in tracks_map.values():
                 row_status = str(d.get("status") or "").lower()
@@ -1183,22 +1318,34 @@ class FingerprintDB:
 
                 sheet_row = int(d.get("sheet_row") or 0)
                 row_gid = str(d.get("sheet_gid") or sheet_gid)
+                tid = int(d["id"])
                 item = {
-                    "id": int(d["id"]),
+                    "id": tid,
+                    "track_id": tid,
                     "source_key": str(d.get("source_key") or ""),
+                    "group_key": str(d.get("group_key") or d.get("source_key") or ""),
+                    "link_index": int(d.get("link_index") or 1),
+                    "link_count": int(d.get("link_count") or 1),
                     "sheet_tab": row_tab,
                     "sheet_row": sheet_row,
                     "name": name,
+                    "full_name_cell": full_name or name,
                     "era": era,
                     "available_length": str(d.get("available_length") or ""),
                     "quality": str(d.get("quality") or ""),
                     "track_type": str(d.get("track_type") or ""),
                     "track_length": str(d.get("track_length") or ""),
+                    "file_date": str(d.get("file_date") or ""),
+                    "first_preview": str(d.get("first_preview") or ""),
+                    "leak_date": str(d.get("leak_date") or ""),
+                    "og_file_leak_date": str(d.get("og_file_leak_date") or ""),
+                    "notes": notes,
                     "duration_sec": d.get("duration_sec"),
                     "download_source": str(d.get("download_source") or ""),
                     "status": str(d.get("status") or ""),
                     "error_message": str(d.get("error_message") or ""),
                     "primary_url": str(d.get("primary_url") or ""),
+                    "all_urls": list(urls_map.get(tid, [])),
                     "sheet_url": build_sheet_row_url(
                         sheet_id, row_gid, sheet_row, sheet_tab=row_tab
                     ),
@@ -1535,7 +1682,7 @@ class FingerprintDB:
                 existing_rel = [
                     r
                     for r in self.conn.execute(
-                        "SELECT id, status, download_source, duration_sec FROM tracks "
+                        "SELECT id, status, download_source, duration_sec, all_urls_json FROM tracks "
                         "WHERE sheet_tab = 'Released' AND sheet_row = ?",
                         (matched.sheet_row,),
                     ).fetchall()
@@ -1543,6 +1690,7 @@ class FingerprintDB:
                 ]
 
                 keep_existing = False
+                kept_row: sqlite3.Row | None = None
                 replaced_ytdlp = False
                 for r in existing_rel:
                     rstat = r["status"]
@@ -1552,6 +1700,7 @@ class FingerprintDB:
                         # Protect user local rips and native Released direct files (e.g. physical CDs).
                         if rsrc in native_direct_sources and rdur > 45.0:
                             keep_existing = True
+                            kept_row = r
                             break
                         if rsrc in {"ytdlp", "ytdlp_yt_fallback"}:
                             if rdur <= 35.0 and udur > 45.0:
@@ -1564,9 +1713,41 @@ class FingerprintDB:
                                 continue
                         if rdur >= udur - 15.0:
                             keep_existing = True
+                            kept_row = r
                             break
 
                 if keep_existing:
+                    if kept_row is not None:
+                        try:
+                            u_urls = json.loads(u["all_urls_json"] or "[]")
+                        except json.JSONDecodeError:
+                            u_urls = []
+                        direct_u = [
+                            url
+                            for url in (u_urls if isinstance(u_urls, list) else [])
+                            if isinstance(url, str)
+                            and (
+                                extract_pillows_id(url) is not None
+                                or extract_imgur_code(url) is not None
+                            )
+                        ]
+                        if direct_u:
+                            try:
+                                k_urls = json.loads(kept_row["all_urls_json"] or "[]")
+                            except json.JSONDecodeError:
+                                k_urls = []
+                            base_k = k_urls if isinstance(k_urls, list) else []
+                            merged_k = list(dict.fromkeys([*base_k, *direct_u]))
+                            if len(merged_k) != len(base_k):
+                                with self.conn:
+                                    self.conn.execute(
+                                        "UPDATE tracks SET all_urls_json = ? WHERE id = ?",
+                                        (
+                                            json.dumps(merged_k, ensure_ascii=False),
+                                            int(kept_row["id"]),
+                                        ),
+                                    )
+                                    self._write_gen += 1
                     ids_to_delete.add(uid)
                     pruned_duplicates += 1
                     continue

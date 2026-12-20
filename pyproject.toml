@@ -32,3 +32,6 @@ yeat-fp = "yeat_fp.cli:app"
 
 [tool.setuptools.packages.find]
 include = ["yeat_fp*"]
+
+[tool.setuptools.package-data]
+yeat_fp = ["web/*.html", "web/*.json", "web/assets/*"]
