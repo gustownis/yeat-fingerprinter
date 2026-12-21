@@ -92,3 +92,13 @@ def test_no_ytdlp_keeps_songs_already_indexed_from_social_links(tmp_path):
     run_sync(db, rows, [])
     summary, _ = run_sync(db, rows, [], include_ytdlp=False)
     assert summary.pruned_stale == 0
+
+
+def test_available_length_case_typo_does_not_delete_the_song(tmp_path):
+    db = tmp_path / "t.db"
+    run_sync(db, _fillers(), [])
+    rows = _fillers()
+    rows[0] = unreleased("U0", link(100), avail="full")
+    summary, _ = run_sync(db, rows, [])
+    assert summary.pruned_stale == 0
+    assert tracks(db)["U0"]["available_length"] == "Full"

@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlparse
 
 import httpx
@@ -248,6 +248,12 @@ def _collaborator_tokens(artist_clean: str) -> set[str]:
     """Return non-Yeat artist names split from a cleaned artist prefix."""
     raw = re.sub(r"\b(?:lil\s+yeat|yeat|and|with|feat|ft)\b", " ", artist_clean)
     return {tok for tok in raw.split() if len(tok) >= 2}
+
+
+def _canonical_label(value: str, allowed: Iterable[str]) -> str | None:
+    """Match a sheet label ignoring case, so an editor's "full" still counts as "Full"."""
+    low = value.strip().lower()
+    return next((a for a in allowed if a.lower() == low), None)
 
 
 def _extract_version_num(name: str) -> int | None:
@@ -735,8 +741,8 @@ def parse_unreleased_csv(
     total_matching_length = 0
 
     for offset, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
-        avail = _cell(row, col_map, "available_length")
-        if avail not in allowed:
+        avail = _canonical_label(_cell(row, col_map, "available_length"), allowed)
+        if avail is None:
             continue
         total_matching_length += 1
 
@@ -1212,8 +1218,10 @@ def parse_all_unreleased_yeat_rows(
     header_idx, col_map = _locate_columns(rows)
     out: list[TrackEntry] = []
     for offset, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
-        avail = _cell(row, col_map, "available_length")
-        if avail not in _ALL_UNRELEASED_AVAIL_VALUES:
+        avail = _canonical_label(
+            _cell(row, col_map, "available_length"), _ALL_UNRELEASED_AVAIL_VALUES
+        )
+        if avail is None:
             continue
         era = _cell(row, col_map, "era")
         full_name_cell = _cell(row, col_map, "name")
