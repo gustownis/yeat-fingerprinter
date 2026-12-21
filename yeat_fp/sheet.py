@@ -1258,9 +1258,9 @@ def parse_all_unreleased_yeat_rows(
     return out
 
 
-_TIER3_ALT_TRACK_TYPES = frozenset({"master", "demo", "og file"})
+_TIER3_ALT_TRACK_TYPES = frozenset({"master", "demo", "og file", "og"})
 _ALT_VERSION_NOTE_RE = re.compile(
-    r"(?:original|earlier|alternate|demo|og|master|mix|version)\b[^\n.]{0,50}\b(?:of|for)\s+[\"“]([^\"”]{1,80})[\"”]",
+    r"(?:original|earlier|alternate|demo|og|master|mix|version)\b[^\n.]{0,70}\b(?:of|for)\b[^\n.\"]{0,55}[\"“]([^\"”]{1,80})[\"”]",
     re.IGNORECASE,
 )
 
@@ -1342,14 +1342,12 @@ def build_tracker_link_maps(
 
     for u in unrel_rows:
         tt_low = (u.track_type or "").strip().lower()
-        if tt_low == "og":
-            continue
         unavail = is_tracker_entry_unavailable(
             u.available_length, u.quality, "Unreleased"
         )
 
-        # Tier 1: Exact shared direct audio file (skip Confirmed/Rumored/Not Available rows)
-        if not unavail:
+        # Tier 1: Exact shared direct audio file (never for OG rows or unavailable entries)
+        if not unavail and tt_low != "og":
             matched_rel: TrackEntry | None = None
             matched_sk = ""
             for sk in _entry_direct_source_keys(u):
@@ -1370,13 +1368,13 @@ def build_tracker_link_maps(
                 )
                 continue
 
-        # Tier 2: Released file export (OG File / Master / final export note)
+        # Tier 2: Released file export (OG File / Master / final export note; never OG type)
         is_exp = is_released_file_export(
             u.track_type,
             u.notes,
             source_key=match_promoted_export_key(u.source_key, u.all_urls),
         )
-        if is_exp:
+        if tt_low != "og" and is_exp:
             matched = match_export_to_released(
                 u.full_name_cell or u.name,
                 u.notes,

@@ -1376,6 +1376,8 @@ class TestSheetFilter(unittest.TestCase):
         w.writerow(["ADL", "ADL", "Dangerous House [V2]", "Track 10 on ADL.", "3:52", "2026", "Album Track", "Yes", "https://soundcloud.com/lilyeat/dangerous-house"])
         w.writerow(["AftërLyfe", "DANGEROUS SUMMER", "PUT IT ONG [V1]", "Track 1 on the physical editions of DANGEROUS SUMMER with an alternate mix.", "2:38", "2025", "EP Track", "Physical Release", "https://pillows.su/f/" + "4" * 32])
         w.writerow(["AftërLyfe", "DANGEROUS SUMMER", "PUT IT ONG [V2]", "Track 1 on DANGEROUS SUMMER.", "2:37", "2025", "Updated Mix", "Yes", "https://soundcloud.com/lilyeat/put-it-ong"])
+        w.writerow(["2 Alivë", "2 Alivë", "Nvr again", "Track 4 on 2 Alivë.", "2:46", "2022", "Album Track", "Yes", "https://soundcloud.com/lilyeat/nvr-again"])
+        w.writerow(["2 Alivë", "2 Alivë", "On tha linë", "Track 8 on 2 Alivë.", "2:34", "2022", "Album Track", "Yes", "https://soundcloud.com/lilyeat/on-tha-line"])
         rel_rows = parse_all_released_yeat_rows(rel_buf.getvalue())
 
         m_bq = match_export_to_released(
@@ -1403,7 +1405,8 @@ class TestSheetFilter(unittest.TestCase):
         )
         self.assertEqual(m_pio.name, "PUT IT ONG [V2]")  # type: ignore[union-attr]
 
-        # OG-type Unreleased row NEVER links to any Released row even with identical URL & title
+        # OG-type Unreleased rows appear ONLY as Tier 3 display-only alt_version links
+        # (never exact_audio/Audio Source exports, even with identical URL & title).
         og_unrel = TrackEntry(
             source_key="pillows:" + "4" * 32,
             sheet_row=1534,
@@ -1423,9 +1426,64 @@ class TestSheetFilter(unittest.TestCase):
             sheet_tab="Unreleased",
             all_urls=["https://pillows.su/f/" + "4" * 32],
         )
-        links = build_tracker_link_maps([og_unrel], rel_rows)
-        self.assertEqual(links["unrel_to_rel"], {})
-        self.assertEqual(links["rel_to_unrel"], {})
+        og_nvr = TrackEntry(
+            source_key="pillows:" + "5" * 32,
+            sheet_row=1422,
+            era="2 Alivë",
+            name="nvr again [V2]",
+            full_name_cell="nvr again [V2]\n(prod. Trgc & bart how)\n(Nvr again)",
+            notes='Original version of track 4 on 2 Alivë, "Nvr again."',
+            track_length="2:46",
+            file_date="",
+            first_preview="",
+            leak_date="",
+            og_file_leak_date="N/A",
+            track_type="OG",
+            available_length="OG File",
+            quality="CD Quality",
+            primary_url="https://pillows.su/f/" + "5" * 32,
+            sheet_tab="Unreleased",
+            all_urls=["https://pillows.su/f/" + "5" * 32],
+        )
+        og_otl = TrackEntry(
+            source_key="pillows:" + "6" * 32,
+            sheet_row=1423,
+            era="2 Alivë",
+            name="on tha line [V1]",
+            full_name_cell="on tha line [V1]\n(prod. Dreamawake & Hue)\n(On tha linë)",
+            notes='Original version of track 8 on 2 Alivë, "On tha linë."',
+            track_length="2:31",
+            file_date="",
+            first_preview="",
+            leak_date="",
+            og_file_leak_date="N/A",
+            track_type="OG",
+            available_length="OG File",
+            quality="CD Quality",
+            primary_url="https://pillows.su/f/" + "6" * 32,
+            sheet_tab="Unreleased",
+            all_urls=["https://pillows.su/f/" + "6" * 32],
+        )
+        links = build_tracker_link_maps([og_unrel, og_nvr, og_otl], rel_rows)
+        pio_v2_row = next(r.sheet_row for r in rel_rows if r.name == "PUT IT ONG [V2]")
+        nvr_row = next(r.sheet_row for r in rel_rows if r.name == "Nvr again")
+        otl_row = next(r.sheet_row for r in rel_rows if r.name == "On tha linë")
+
+        self.assertEqual(links["unrel_to_rel"][1534]["rel_row"], pio_v2_row)
+        self.assertEqual(links["unrel_to_rel"][1534]["relation"], "alt_version")
+        self.assertFalse(links["unrel_to_rel"][1534]["exact_audio"])
+
+        self.assertEqual(links["unrel_to_rel"][1422]["rel_row"], nvr_row)
+        self.assertEqual(links["unrel_to_rel"][1422]["relation"], "alt_version")
+        self.assertFalse(links["unrel_to_rel"][1422]["exact_audio"])
+
+        self.assertEqual(links["unrel_to_rel"][1423]["rel_row"], otl_row)
+        self.assertEqual(links["unrel_to_rel"][1423]["relation"], "alt_version")
+        self.assertFalse(links["unrel_to_rel"][1423]["exact_audio"])
+
+        self.assertEqual(links["rel_to_unrel"][pio_v2_row][0]["unrel_row"], 1534)
+        self.assertEqual(links["rel_to_unrel"][nvr_row][0]["unrel_row"], 1422)
+        self.assertEqual(links["rel_to_unrel"][otl_row][0]["unrel_row"], 1423)
 
     def test_select_best_pillows_urls_prefers_lossless_and_og_filename(self) -> None:
         import asyncio

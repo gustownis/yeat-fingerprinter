@@ -1282,9 +1282,13 @@ class TestHTTPServer(unittest.TestCase):
                             self.assertTrue(det["parsed"]["leaked_master"]["same_audio"])
                             self.assertEqual(det["parsed"]["download_label"], "Master · Lossless")
                             rel_unrel = det["parsed"]["related_unreleased"]
-                            # OG-type Unreleased row #1827 must NEVER link to Released
-                            self.assertEqual([x["sheet_row"] for x in rel_unrel], [1915])
+                            # OG-type Unreleased row #1827 shows in Related Unreleased Versions as
+                            # a display-only alt_version link (never exact_audio / Audio Source).
+                            self.assertEqual([x["sheet_row"] for x in rel_unrel], [1915, 1827])
                             self.assertTrue(rel_unrel[0]["exact_audio"])
+                            self.assertFalse(rel_unrel[1]["exact_audio"])
+                            self.assertEqual(rel_unrel[1]["relation"], "alt_version")
+                            self.assertEqual(rel_unrel[1]["db_state"], "unavailable")
 
                             # /api/tracker/entry returns On 1 [V4] linked to ON 1
                             r_ent = await client.get(
