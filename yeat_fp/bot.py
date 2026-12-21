@@ -498,6 +498,7 @@ class YeatIdentifyCog(commands.Cog):
         description="Incrementally sync Unreleased & Released tracker tracks (Admin only).",
     )
     @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()  # default_permissions doesn't apply in DMs
     async def sync_cmd(self, interaction: discord.Interaction) -> None:
         if self._sync_lock.locked():
             await interaction.response.send_message(
