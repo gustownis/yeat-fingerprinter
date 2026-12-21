@@ -704,6 +704,8 @@ button, input, select { font: inherit; color: inherit; }
 
 .rescan-btn { flex-shrink: 0; }
 
+.scan-limit-note { margin: 12px 2px 0; font-size: 0.82rem; }
+
 .timestamp-field {
   display: inline-flex;
   align-items: center;

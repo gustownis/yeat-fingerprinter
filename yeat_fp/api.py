@@ -28,6 +28,7 @@ from .config import (
 )
 from .db import FingerprintDB, MatchResult
 from .downloader import (
+    SourceInfo,
     decode_audio_to_pcm,
     decode_bytes_to_pcm,
     download_url_to_pcm,
@@ -292,6 +293,14 @@ def _consolidate_sibling_timeline_windows(
     return out
 
 
+def _source_fields(resp: IdentifyResponse | TimelineResponse) -> dict[str, Any]:
+    full = resp.source_duration_sec
+    return {
+        "truncated": resp.truncated,
+        "source_duration_sec": round(full, 2) if full is not None else None,
+    }
+
+
 @dataclass(slots=True)
 class IdentifyResponse:
     """Result returned by YeatFingerprinter identification methods."""
@@ -306,6 +315,8 @@ class IdentifyResponse:
     pitch_semitones: float = 0.0
     clip_offset_sec: float = 0.0
     start_sec: float = 0.0
+    truncated: bool = False  # the audio went on after the part that was scanned
+    source_duration_sec: float | None = None  # its full length, if truncated and known
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize identification response to JSON-compatible dict."""
@@ -320,6 +331,7 @@ class IdentifyResponse:
             "pitch_semitones": round(self.pitch_semitones, 2),
             "clip_offset_sec": round(self.clip_offset_sec, 2),
             "start_sec": round(self.start_sec, 2),
+            **_source_fields(self),
         }
 
 
@@ -351,6 +363,8 @@ class TimelineResponse:
     segments: list[TimelineSegment]
     elapsed_ms: float
     start_sec: float = 0.0
+    truncated: bool = False
+    source_duration_sec: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -358,6 +372,7 @@ class TimelineResponse:
             "segments": [s.to_dict() for s in self.segments],
             "elapsed_ms": round(self.elapsed_ms, 1),
             "start_sec": round(self.start_sec, 2),
+            **_source_fields(self),
         }
 
 
@@ -1258,13 +1273,15 @@ class YeatFingerprinter:
     ) -> IdentifyResponse:
         """Identify a local audio or video file starting at start_sec."""
         clean_start = max(0.0, float(start_sec or 0.0))
+        source = SourceInfo()
         pcm, dur = decode_audio_to_pcm(
-            Path(path), max_seconds=max_seconds, start_sec=clean_start
+            Path(path), max_seconds=max_seconds, start_sec=clean_start, source_info=source
         )
         resp = self._identify_pcm(
             pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
         )
         resp.start_sec = clean_start
+        resp.truncated, resp.source_duration_sec = source.truncated, source.duration_sec
         if clean_start > 0.0:
             resp.clip_offset_sec += clean_start
         return resp
@@ -1301,13 +1318,15 @@ class YeatFingerprinter:
     ) -> IdentifyResponse:
         """Identify raw audio/video bytes starting at start_sec."""
         clean_start = max(0.0, float(start_sec or 0.0))
+        source = SourceInfo()
         pcm, dur = decode_bytes_to_pcm(
-            data, suffix=suffix, max_seconds=max_seconds, start_sec=clean_start
+            data, suffix=suffix, max_seconds=max_seconds, start_sec=clean_start, source_info=source
         )
         resp = self._identify_pcm(
             pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
         )
         resp.start_sec = clean_start
+        resp.truncated, resp.source_duration_sec = source.truncated, source.duration_sec
         if clean_start > 0.0:
             resp.clip_offset_sec += clean_start
         return resp
@@ -1324,13 +1343,15 @@ class YeatFingerprinter:
     ) -> IdentifyResponse:
         """Download and identify an audio/video URL starting at start_sec."""
         clean_start = max(0.0, float(start_sec or 0.0))
+        source = SourceInfo()
         pcm, dur = await download_url_to_pcm(
-            url, max_seconds=max_seconds, start_sec=clean_start
+            url, max_seconds=max_seconds, start_sec=clean_start, source_info=source
         )
         resp = await asyncio.to_thread(
             self._identify_pcm, pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
         )
         resp.start_sec = clean_start
+        resp.truncated, resp.source_duration_sec = source.truncated, source.duration_sec
         if clean_start > 0.0:
             resp.clip_offset_sec += clean_start
         return resp
@@ -1345,16 +1366,19 @@ class YeatFingerprinter:
         pitch_search: bool = True,
     ) -> TimelineResponse:
         clean_start = max(0.0, float(start_sec or 0.0))
+        source = SourceInfo()
         pcm, dur = decode_audio_to_pcm(
             Path(path),
             max_seconds=max_seconds,
             start_sec=clean_start,
+            source_info=source,
             timeout=FFMPEG_INDEX_TIMEOUT_SEC,
         )
         tl = self.identify_timeline_pcm(
             pcm, dur, speed_search=speed_search, pitch_search=pitch_search
         )
         tl.start_sec = clean_start
+        tl.truncated, tl.source_duration_sec = source.truncated, source.duration_sec
         if clean_start > 0.0:
             for seg in tl.segments:
                 seg.start_sec += clean_start
@@ -1372,17 +1396,20 @@ class YeatFingerprinter:
         pitch_search: bool = True,
     ) -> TimelineResponse:
         clean_start = max(0.0, float(start_sec or 0.0))
+        source = SourceInfo()
         pcm, dur = decode_bytes_to_pcm(
             data,
             suffix=suffix,
             max_seconds=max_seconds,
             start_sec=clean_start,
+            source_info=source,
             timeout=FFMPEG_INDEX_TIMEOUT_SEC,
         )
         tl = self.identify_timeline_pcm(
             pcm, dur, speed_search=speed_search, pitch_search=pitch_search
         )
         tl.start_sec = clean_start
+        tl.truncated, tl.source_duration_sec = source.truncated, source.duration_sec
         if clean_start > 0.0:
             for seg in tl.segments:
                 seg.start_sec += clean_start
@@ -1399,16 +1426,19 @@ class YeatFingerprinter:
         pitch_search: bool = True,
     ) -> TimelineResponse:
         clean_start = max(0.0, float(start_sec or 0.0))
+        source = SourceInfo()
         pcm, dur = await download_url_to_pcm(
             url,
             max_seconds=max_seconds,
             start_sec=clean_start,
+            source_info=source,
             decode_timeout=FFMPEG_INDEX_TIMEOUT_SEC,
         )
         tl = await asyncio.to_thread(
             self.identify_timeline_pcm, pcm, dur, speed_search=speed_search, pitch_search=pitch_search
         )
         tl.start_sec = clean_start
+        tl.truncated, tl.source_duration_sec = source.truncated, source.duration_sec
         if clean_start > 0.0:
             for seg in tl.segments:
                 seg.start_sec += clean_start

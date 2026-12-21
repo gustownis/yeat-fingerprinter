@@ -380,6 +380,21 @@ function fmtMmss(sec) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+// Identify stops after 1:30 and Timeline after 10:00, so say so when the clip went on.
+function scanLimitNote(res, scannedSec) {
+  if (!res.truncated) return null;
+  const start = Number(res.start_sec) || 0;
+  const full = Number(res.source_duration_sec) || 0;
+  const scanned =
+    start >= 1
+      ? `Scanned ${fmtMmss(start)} – ${fmtMmss(start + scannedSec)}`
+      : `Scanned first ${fmtMmss(scannedSec)}`;
+  return el("p", {
+    className: "muted scan-limit-note",
+    textContent: full > 0 ? `${scanned} of ${fmtMmss(full)}` : `${scanned} only`,
+  });
+}
+
 function fmtBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
@@ -2385,6 +2400,9 @@ function renderIdentifyResult(restoreFocusSelector = null) {
     return;
   }
 
+  const limitNote = scanLimitNote(res, Number(res.query_duration_sec) || 0);
+  if (limitNote) els.resultArea.appendChild(limitNote);
+
   const rawCandidates =
     Array.isArray(res.candidates) && res.candidates.length > 0
       ? res.candidates
@@ -2598,6 +2616,9 @@ function renderTimelineResult(restoreFocusSelector = null) {
     els.resultArea.hidden = true;
     return;
   }
+
+  const limitNote = scanLimitNote(tl, Number(tl.duration_sec) || 0);
+  if (limitNote) els.resultArea.appendChild(limitNote);
 
   const segs = Array.isArray(tl.segments) ? tl.segments : [];
   if (segs.length === 0) {

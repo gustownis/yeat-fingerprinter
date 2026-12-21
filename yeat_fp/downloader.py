@@ -282,6 +282,7 @@ _OG_FN_LINE_RE = re.compile(
 _CD_FN_STAR_RE = re.compile(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)")
 _CD_FN_PLAIN_RE = re.compile(r'filename\s*=\s*"?([^";]+)"?')
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)\s*$")
+_FFMPEG_DURATION_RE = re.compile(r"Duration: (\d+):(\d\d):(\d\d(?:\.\d+)?)")
 
 
 def _extract_cd_filename(cd_header: str | None) -> str:
@@ -1010,12 +1011,33 @@ def parse_timestamp_sec(value: str | float | int | None) -> float:
     return float(hours * 3600.0 + mins * 60.0 + secs)
 
 
+@dataclass(slots=True)
+class SourceInfo:
+    """Filled in while decoding, to tell when max_seconds cut the audio short."""
+
+    truncated: bool = False
+    duration_sec: float | None = None  # full length of a truncated source, if known
+
+
+def _probe_duration_sec(path: Path) -> float | None:
+    """Read a media file's full length from its header."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-i", str(path)], capture_output=True, timeout=15, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = _FFMPEG_DURATION_RE.search(proc.stderr.decode("utf-8", errors="replace"))
+    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else None
+
+
 def decode_audio_to_pcm(
     path: Path,
     max_seconds: float | None = None,
     *,
     start_sec: float = 0.0,
     timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
+    source_info: SourceInfo | None = None,
 ) -> tuple[np.ndarray, float]:
     """Decode any audio/video file via FFmpeg into mono 11,025 Hz float32 PCM."""
     offset = parse_timestamp_sec(start_sec)
@@ -1058,6 +1080,11 @@ def decode_audio_to_pcm(
 
     pcm = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
     duration_sec = float(len(pcm)) / float(SAMPLE_RATE)
+    if source_info is not None and max_seconds and duration_sec >= max_seconds - 0.1:
+        full_sec = _probe_duration_sec(path)
+        if full_sec is None or full_sec > offset + duration_sec + 0.5:
+            source_info.truncated = True
+            source_info.duration_sec = full_sec
     return pcm, duration_sec
 
 
@@ -1068,6 +1095,7 @@ def decode_bytes_to_pcm(
     *,
     start_sec: float = 0.0,
     timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
+    source_info: SourceInfo | None = None,
 ) -> tuple[np.ndarray, float]:
     """Write raw audio/video bytes to a temp file, decode via FFmpeg, and clean up."""
     if not suffix.startswith("."):
@@ -1080,7 +1108,11 @@ def decode_bytes_to_pcm(
     try:
         tmp_path.write_bytes(data)
         return decode_audio_to_pcm(
-            tmp_path, max_seconds=max_seconds, start_sec=start_sec, timeout=timeout
+            tmp_path,
+            max_seconds=max_seconds,
+            start_sec=start_sec,
+            timeout=timeout,
+            source_info=source_info,
         )
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -1130,6 +1162,7 @@ def _download_with_ytdlp(
     *,
     start_sec: float = 0.0,
     timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
+    source_info: SourceInfo | None = None,
 ) -> tuple[np.ndarray, float]:
     """Use yt-dlp to download audio from social media URLs and decode via FFmpeg."""
     validate_public_http_url(url)
@@ -1201,12 +1234,16 @@ def _download_with_ytdlp(
                 rem_start = (
                     max(0.0, offset - float(int(offset))) if already_trimmed else offset
                 )
-                return decode_audio_to_pcm(
+                pcm, duration_sec = decode_audio_to_pcm(
                     files[0],
                     max_seconds=max_seconds,
                     start_sec=rem_start,
                     timeout=timeout,
+                    source_info=source_info,
                 )
+                if already_trimmed and source_info is not None:
+                    source_info.duration_sec = None  # that was the length of the downloaded part
+                return pcm, duration_sec
             last_err = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
         raise DownloadError(f"yt-dlp failed for {url}: {last_err}")
 
@@ -1224,6 +1261,7 @@ async def download_url_to_pcm(
     max_bytes: int = MAX_INDEX_DOWNLOAD_BYTES,
     timeout: float = 30.0,
     decode_timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
+    source_info: SourceInfo | None = None,
 ) -> tuple[np.ndarray, float]:
     """Download an audio/video URL (pillows.su, imgur.gg, direct, or social via yt-dlp)."""
     offset = parse_timestamp_sec(start_sec)
@@ -1266,6 +1304,7 @@ async def download_url_to_pcm(
                     max_seconds,
                     start_sec=offset,
                     timeout=decode_timeout,
+                    source_info=source_info,
                 )
             finally:
                 dl.cleanup()
@@ -1287,6 +1326,7 @@ async def download_url_to_pcm(
                     max_seconds,
                     start_sec=offset,
                     timeout=decode_timeout,
+                    source_info=source_info,
                 )
             finally:
                 if is_temp:
@@ -1299,6 +1339,7 @@ async def download_url_to_pcm(
                 max_seconds,
                 start_sec=offset,
                 timeout=decode_timeout,
+                source_info=source_info,
             )
 
         try:
@@ -1316,6 +1357,7 @@ async def download_url_to_pcm(
                     max_seconds,
                     start_sec=offset,
                     timeout=decode_timeout,
+                    source_info=source_info,
                 )
             finally:
                 if is_temp:
@@ -1340,6 +1382,7 @@ async def download_url_to_pcm(
                         max_seconds,
                         start_sec=offset,
                         timeout=decode_timeout,
+                        source_info=source_info,
                     )
                 except Exception:
                     if isinstance(direct_exc, DownloadError) and (
