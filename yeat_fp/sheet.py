@@ -1370,18 +1370,17 @@ def build_tracker_link_maps(
                         "matched_source_key": "",
                     }
                 )
-            if relation == "alt_version":
-                sib_list = rel_to_unrel.setdefault(sib.sheet_row, [])
-                if not any(it["unrel_row"] == u.sheet_row for it in sib_list):
-                    sib_list.append(
-                        {
-                            "unrel_row": u.sheet_row,
-                            "relation": "alt_version",
-                            "exact_audio": False,
-                            "matched_source_key": "",
-                            "unavailable": unavailable,
-                        }
-                    )
+            sib_list = rel_to_unrel.setdefault(sib.sheet_row, [])
+            if not any(it["unrel_row"] == u.sheet_row for it in sib_list):
+                sib_list.append(
+                    {
+                        "unrel_row": u.sheet_row,
+                        "relation": "alt_version",
+                        "exact_audio": False,
+                        "matched_source_key": "",
+                        "unavailable": unavailable,
+                    }
+                )
 
     for u in unrel_rows:
         tt_low = (u.track_type or "").strip().lower()

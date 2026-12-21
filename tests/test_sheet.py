@@ -1493,6 +1493,44 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual(links["rel_to_unrel"][nvr_row][0]["unrel_row"], 1422)
         self.assertEqual(links["rel_to_unrel"][otl_row][0]["unrel_row"], 1423)
 
+        # Master export for [V2] shows exact_audio=True on [V2] and display-only on [V1]
+        ptsog_v4 = TrackEntry(
+            source_key="pillows:" + "7" * 32,
+            sheet_row=2137,
+            era="DANGEROUS SUMMER",
+            name="PTSOG [V4]",
+            full_name_cell="PTSOG [V4]\n(PUT IT ONG)",
+            notes='Master file for track 1 on DANGEROUS SUMMER, "PUT IT ONG."',
+            track_length="2:37",
+            file_date="",
+            first_preview="",
+            leak_date="",
+            og_file_leak_date="N/A",
+            track_type="Master",
+            available_length="OG File",
+            quality="Lossless",
+            primary_url="https://pillows.su/f/" + "7" * 32,
+            sheet_tab="Unreleased",
+            all_urls=["https://pillows.su/f/" + "7" * 32],
+        )
+        links2 = build_tracker_link_maps(
+            [og_unrel, ptsog_v4],
+            rel_rows,
+            db_by_source_key={
+                "pillows:" + "7" * 32: {"sheet_tab": "Released", "sheet_row": pio_v2_row}
+            },
+        )
+        v2_map = {x["unrel_row"]: x for x in links2["rel_to_unrel"][pio_v2_row]}
+        v1_map = {x["unrel_row"]: x for x in links2["rel_to_unrel"][pio_v1_row]}
+        self.assertEqual(set(v2_map.keys()), {2137, 1534})
+        self.assertEqual(set(v1_map.keys()), {2137, 1534})
+        self.assertEqual(v2_map[2137]["relation"], "master_export")
+        self.assertTrue(v2_map[2137]["exact_audio"])
+        self.assertEqual(v1_map[2137]["relation"], "alt_version")
+        self.assertFalse(v1_map[2137]["exact_audio"])
+        self.assertEqual(v1_map[1534]["relation"], "alt_version")
+        self.assertFalse(v1_map[1534]["exact_audio"])
+
         # Physical Release download label + master override
         from yeat_fp.metadata import enrich_track_payload
 
