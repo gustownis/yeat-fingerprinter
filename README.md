@@ -100,7 +100,7 @@ python -m yeat_fp export-db yeat_snapshot.zip --lzma
 - **Database management & custom files**: import `.db.xz` / `.zip` / `.db` snapshots in the **Database** tab, or optionally attach your own local audio file (WAV, FLAC, MP3, etc.) to any live Yeat Tracker entry (including unlinked/missing rows).
 - **CSR v2 Memory-mapped NumPy index**: compact `.uniq_hashes.npy` / `.offsets.npy` / `.track_t.npy` sidecar index delivers sub-40 ms warm lookups with hot-reload across concurrent API/bot requests.
 - **Robust matching**: single-pass landmarking with multi-window offset consensus, `Released` vs sibling `OG`/`Demo` tie-breaking, query-only half-hop + bass pre-emphasis recovery, sped-up/slowed (`0.74x–1.32x`) fallback, and pitch-only (`±1..3` semitones) fallback.
-- **Tracker filtering & sync**: fetches `Unreleased` (`gid=1241081326`) and `Released` (`gid=1617341558`), excludes non-Yeat tracks, promotes Unreleased `OG File`/master exports onto matching `Released` rows, upgrades replaced direct links cleanly, and prunes stale snippets.
+- **Tracker filtering & sync**: fetches `Unreleased` (`gid=1241081326`) and `Released` (`gid=1617341558`), excludes non-Yeat tracks, promotes Unreleased `OG File`/master exports onto matching `Released` rows, upgrades replaced direct links cleanly, and prunes stale snippets once two full syncs in a row don't find them.
 
 ## Adding Your Own Audio Files or Syncing from Scratch
 

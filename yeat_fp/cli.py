@@ -239,7 +239,8 @@ def sync(
     prune_stale: bool = typer.Option(
         True,
         "--prune/--no-prune",
-        help="Automatically delete old snippet clips replaced by full leaks or removed from sheet.",
+        help="Automatically delete old snippet clips replaced by full leaks or removed from sheet, "
+        "once two full syncs in a row don't find them (--limit, --categories and --no-ytdlp don't count).",
     ),
     no_index: bool = typer.Option(
         False, "--no-index", help="Skip rebuilding the fast memory-mapped NumPy index."

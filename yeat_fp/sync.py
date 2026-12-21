@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import random
 import re
 from collections.abc import Callable
@@ -57,6 +58,12 @@ from .sheet import (
     match_export_to_released,
     released_song_key,
 )
+
+
+logger = logging.getLogger(__name__)
+
+# Below this share of the indexed clips, a tab was probably only read in part.
+_PRUNE_SAFETY_FLOOR = 0.9
 
 
 @dataclass(slots=True)
@@ -850,82 +857,105 @@ async def sync_sheet(
                     f"[yellow]Warning:[/yellow] Could not refresh Unreleased cell notes: {exc}"
                 )
 
-        # Auto-prune stale/replaced clips (e.g. old snippets once full CDQ is indexed)
-        if not was_cancelled and prune_stale and limit is None and categories is None:
-            synced_tabs: list[str] = []
-            if norm_tab in {"unreleased", "all"}:
-                synced_tabs.append("Unreleased")
-            if norm_tab in {"released", "all"}:
-                synced_tabs.append("Released")
+        # Auto-prune stale/replaced clips (e.g. old snippets once full CDQ is indexed). Only a
+        # complete sync can tell that a clip is gone, and only two in a row delete it.
+        is_complete = (
+            prune_stale
+            and not was_cancelled
+            and limit is None
+            and categories is None
+            and include_ytdlp
+        )
+        synced_tabs: list[str] = []
+        if norm_tab in {"unreleased", "all"}:
+            synced_tabs.append("Unreleased")
+        if norm_tab in {"released", "all"}:
+            synced_tabs.append("Released")
 
+        with db._lock:
+            indexed_released_groups = {
+                str(r[0])
+                for r in db.conn.execute(
+                    "SELECT group_key FROM tracks "
+                    "WHERE status = 'indexed' AND sheet_tab = 'Released' AND group_key IS NOT NULL"
+                ).fetchall()
+            }
+
+        stale_ids: set[int] = set()
+        for tab_name in synced_tabs:
+            active_keys = {
+                e.source_key for e in parsed.entries if e.sheet_tab == tab_name
+            }
             with db._lock:
-                indexed_released_groups = {
-                    str(r[0])
-                    for r in db.conn.execute(
-                        "SELECT group_key FROM tracks "
-                        "WHERE status = 'indexed' AND sheet_tab = 'Released' AND group_key IS NOT NULL"
-                    ).fetchall()
-                }
-
-            stale_ids: set[int] = set()
-            for tab_name in synced_tabs:
-                active_keys = {
-                    e.source_key for e in parsed.entries if e.sheet_tab == tab_name
-                }
-                with db._lock:
-                    existing_rows = db.conn.execute(
-                        "SELECT id, sheet_row, group_key, source_key, name, era, sheet_tab, available_length, download_source "
-                        "FROM tracks WHERE status = 'indexed' AND sheet_tab = ?",
-                        (tab_name,),
-                    ).fetchall()
-                if not existing_rows:
+                existing_rows = db.conn.execute(
+                    "SELECT id, sheet_row, group_key, source_key, name, era, sheet_tab, available_length, download_source "
+                    "FROM tracks WHERE status = 'indexed' AND sheet_tab = ?",
+                    (tab_name,),
+                ).fetchall()
+            missing: dict[str, Any] = {}
+            for r in existing_rows:
+                if (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}:
                     continue
-                # Safety floor against empty/truncated CSV responses
-                active_count = (
-                    max(len(active_keys), len(active_released_rows))
-                    if tab_name == "Released"
-                    else len(active_keys)
+                if r["source_key"] in active_keys:
+                    continue
+                # An export is only redundant once its Released song has audio of its own.
+                exp_gk = export_released_keys.get(r["source_key"])
+                if exp_gk is not None and exp_gk not in indexed_released_groups:
+                    continue
+                if tab_name == "Released" and (
+                    int(r["sheet_row"] or 0) in active_released_rows
+                    or (r["group_key"] or "") in active_released_group_keys
+                ):
+                    continue
+                if _norm_clean_title(r["name"] or "") in unready_norm_names:
+                    continue
+                missing[r["source_key"]] = r
+
+            # Safety floor against empty/truncated CSV responses
+            active_count = (
+                max(len(active_keys), len(active_released_rows))
+                if tab_name == "Released"
+                else len(active_keys)
+            )
+            below_floor = active_count < max(1, int(_PRUNE_SAFETY_FLOOR * len(existing_rows)))
+            if is_complete and below_floor and missing:
+                logger.warning(
+                    "Did not remove %d %s clip(s) missing from the tracker: it only lists %d "
+                    "entries for %d indexed clips, below the %.0f%% safety floor.",
+                    len(missing),
+                    tab_name,
+                    active_count,
+                    len(existing_rows),
+                    _PRUNE_SAFETY_FLOOR * 100,
                 )
-                if active_count < max(1, int(0.5 * len(existing_rows))):
-                    continue
-                for r in existing_rows:
-                    if (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}:
-                        continue
-                    # --no-ytdlp hides these rows from the parse; they are not stale.
-                    if not include_ytdlp and r["source_key"].startswith("ytdlp:"):
-                        continue
-                    # Just lost its row: wait for the next sync to confirm before deleting.
-                    if int(r["id"]) in orphaned_ids:
-                        continue
-                    if r["source_key"] in active_keys:
-                        continue
-                    # An export is only redundant once its Released song has audio of its own.
-                    exp_gk = export_released_keys.get(r["source_key"])
-                    if exp_gk is not None and exp_gk not in indexed_released_groups:
-                        continue
-                    if tab_name == "Released" and (
-                        int(r["sheet_row"] or 0) in active_released_rows
-                        or (r["group_key"] or "") in active_released_group_keys
-                    ):
-                        continue
-                    if _norm_clean_title(r["name"] or "") in unready_norm_names:
-                        continue
-                    stale_ids.add(int(r["id"]))
-                    pruned_stale_tracks.append(
-                        {
-                            "source_key": r["source_key"],
-                            "name": r["name"],
-                            "era": r["era"] or "",
-                            "sheet_tab": r["sheet_tab"] or tab_name,
-                            "available_length": r["available_length"] or "",
-                        }
-                    )
+            missing_before = db.get_missing_once(tab_name)
+            missing_again = missing_before & missing.keys()
+            if is_complete and not below_floor:
+                missing_once = missing.keys() - missing_again
+            else:
+                # Proves nothing about missing clips, but any clip it did find is back.
+                missing_once, missing_again = missing_again, set()
+            if missing_once != missing_before:
+                db.set_missing_once(tab_name, missing_once)
+            for key in sorted(missing_again):
+                r = missing[key]
+                stale_ids.add(int(r["id"]))
+                pruned_stale_tracks.append(
+                    {
+                        "source_key": r["source_key"],
+                        "name": r["name"],
+                        "era": r["era"] or "",
+                        "sheet_tab": r["sheet_tab"] or tab_name,
+                        "available_length": r["available_length"] or "",
+                    }
+                )
 
-            if stale_ids:
-                db.delete_tracks_bulk(stale_ids)
-                pruned_stale += len(stale_ids)
+        if stale_ids:
+            db.delete_tracks_bulk(stale_ids)
+            pruned_stale += len(stale_ids)
 
-        db.set_sync_meta("last_sync_at", datetime.now(timezone.utc).isoformat())
+        if not was_cancelled:
+            db.set_sync_meta("last_sync_at", datetime.now(timezone.utc).isoformat())
         db.set_sync_meta("sheet_id", resolved_sheet_id)
         db.set_sync_meta("sheet_gid", resolved_gid)
         db.set_sync_meta("excluded_non_yeat", str(len(parsed.excluded_non_yeat)))

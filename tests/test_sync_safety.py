@@ -30,7 +30,8 @@ def test_partial_export_is_pruned_once_released_song_has_audio(tmp_path):
     db = tmp_path / "t.db"
     run_sync(db, [*_fillers(), unreleased("Bravo", link(2), "Partial")], [])
     retyped = unreleased("Bravo", link(2), "Partial", typ="OG File", notes=OG_NOTE)
-    run_sync(db, [*_fillers(), retyped], [released("Bravo", link(3))])
+    for _ in range(2):
+        run_sync(db, [*_fillers(), retyped], [released("Bravo", link(3))])
     assert tracks(db)["Bravo"]["sheet_tab"] == "Released"
     with FingerprintDB(db) as d:
         assert d.conn.execute("SELECT COUNT(*) FROM tracks WHERE name = 'Bravo'").fetchone()[0] == 1

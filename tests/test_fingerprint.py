@@ -495,14 +495,21 @@ class TestFingerprintAndDB(unittest.TestCase):
             full_b_fail.source_key = "pillows:" + ("b" * 31) + "9"
             full_b_fail.group_key = "song:" + full_b_fail.source_key
 
+            # Enough unchanged songs to stay above the 90% prune safety floor
+            others = [_dummy_entry(100 + i, f"Other {i}") for i in range(15)]
+            with FingerprintDB(db_path) as db:
+                for i, entry in enumerate(others):
+                    entry.source_key = f"pillows:{i:032x}"
+                    db.upsert_indexed_track(entry, "pillows_get", 20.0, [(i, i)])
+
             parse_1 = SheetParseResult(
-                entries=[snip_a1, snip_a2, snip_b1, extra_c],
+                entries=[snip_a1, snip_a2, snip_b1, extra_c, *others],
                 excluded_non_yeat=[],
                 skipped_no_link=[],
                 total_matching_length=4,
             )
             parse_2 = SheetParseResult(
-                entries=[full_a, full_b_fail, extra_c],
+                entries=[full_a, full_b_fail, extra_c, *others],
                 excluded_non_yeat=[],
                 skipped_no_link=[],
                 total_matching_length=3,
@@ -528,14 +535,16 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(s1.newly_indexed, 4)
                 self.assertEqual(s1.pruned_stale, 0)
 
-                # Song A leaks in full CDQ (succeeds -> old 2 snippets pruned);
+                # Song A leaks in full CDQ (succeeds -> old 2 snippets pruned by the second sync);
                 # Song B's new full link fails -> old snippet b1 MUST be kept!
                 with mock.patch("yeat_fp.sync.fetch_unreleased_tracks", return_value=parse_2):
                     s2 = asyncio.run(sync_sheet(db_path=db_path, show_progress=False))
+                    s3 = asyncio.run(sync_sheet(db_path=db_path, show_progress=False))
 
                 self.assertEqual(s2.newly_indexed, 1)
                 self.assertEqual(s2.failed, 1)
-                self.assertEqual(s2.pruned_stale, 2)
+                self.assertEqual(s2.pruned_stale, 0)
+                self.assertEqual(s3.pruned_stale, 2)
 
             with FingerprintDB(db_path) as db:
                 statuses = db.get_existing_statuses()
@@ -544,7 +553,7 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(statuses.get(full_a.source_key), "indexed")
                 self.assertEqual(statuses.get(snip_b1.source_key), "indexed")
                 self.assertEqual(statuses.get(extra_c.source_key), "indexed")
-                self.assertEqual(db.stats()["indexed_tracks"], 3)
+                self.assertEqual(db.stats()["indexed_tracks"], 3 + len(others))
 
     def test_released_preferred_over_sibling_og_demo_when_close(self) -> None:
         song_rel = _make_song(seed=801, duration_sec=24.0)

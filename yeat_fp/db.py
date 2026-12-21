@@ -872,6 +872,21 @@ class FingerprintDB:
             )
             self._write_gen += 1
 
+    def get_missing_once(self, sheet_tab: str) -> set[str]:
+        """Return source keys that the last complete sync of this tab didn't find on the tracker."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM sync_meta WHERE key = ?", (f"missing_once:{sheet_tab}",)
+            ).fetchone()
+        try:
+            keys = json.loads(row[0]) if row is not None else []
+        except (TypeError, json.JSONDecodeError):
+            keys = []
+        return {k for k in keys if isinstance(k, str)} if isinstance(keys, list) else set()
+
+    def set_missing_once(self, sheet_tab: str, source_keys: set[str]) -> None:
+        self.set_sync_meta(f"missing_once:{sheet_tab}", json.dumps(sorted(source_keys)))
+
     def upsert_indexed_track(
         self,
         entry: TrackEntry,
