@@ -2343,14 +2343,23 @@ def _validate_sqlite_snapshot(db_file: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
+        if not {"tracks", "fingerprints"}.issubset(tables):
+            raise ValueError(
+                "Invalid yeat_fp database snapshot (missing tracks/fingerprints tables)."
+            )
+        # The caller replaces the live database next, so prove this one is usable first.
+        # Only columns that _init_schema cannot add to an older snapshot are required.
+        conn.execute("SELECT id, source_key, sheet_row, name, all_urls_json FROM tracks LIMIT 1")
+        conn.execute("SELECT hash, track_t FROM fingerprints LIMIT 1")
+        damage = conn.execute("PRAGMA quick_check(1)").fetchone()[0]
+        if damage != "ok":
+            raise ValueError(f"Damaged yeat_fp database snapshot ({damage}).")
+        if not conn.execute("SELECT 1 FROM tracks WHERE status = 'indexed' LIMIT 1").fetchone():
+            raise ValueError("This yeat_fp database snapshot has no indexed songs.")
     except sqlite3.Error as exc:
         raise ValueError(f"Invalid yeat_fp database snapshot ({exc}).") from exc
     finally:
         conn.close()
-    if not {"tracks", "fingerprints"}.issubset(tables):
-        raise ValueError(
-            "Invalid yeat_fp database snapshot (missing tracks/fingerprints tables)."
-        )
 
 
 def _is_safe_zip_member(name: str) -> bool:
@@ -2416,13 +2425,13 @@ def extract_snapshot_to_path(
                         raise ValueError(
                             "ZIP archive does not contain a .db or .db.xz database file."
                         )
-            except zipfile.BadZipFile as exc:
+            except (zipfile.BadZipFile, lzma.LZMAError, EOFError) as exc:
                 raise ValueError(f"Corrupted or invalid ZIP archive: {exc}") from exc
         elif magic.startswith(b"\xfd7zXZ\x00") or label.endswith(".xz"):
             try:
                 with lzma.open(source_path, "rb") as src, dest_tmp_path.open("wb") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
-            except lzma.LZMAError as exc:
+            except (lzma.LZMAError, EOFError) as exc:
                 raise ValueError(f"Corrupted or invalid .xz snapshot: {exc}") from exc
         elif magic == b"SQLite format 3\x00":
             shutil.copy2(source_path, dest_tmp_path)

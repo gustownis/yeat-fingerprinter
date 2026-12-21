@@ -1663,6 +1663,7 @@ def create_app(
                     "status": "ok",
                     "stats": {
                         "status": "ok",
+                        "auth_required": bool(expected_key),
                         "unique_songs": st["unique_songs"],
                         "indexed_clips": st["indexed_tracks"],
                         "released_clips": tabs.get("Released", 0),
@@ -1673,7 +1674,7 @@ def create_app(
                         "last_sync_at": st.get("sync_meta", {}).get("last_sync_at", ""),
                     },
                 }
-            except ValueError as exc:
+            except (ValueError, DownloadError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except httpx.HTTPError as exc:
                 raise HTTPException(
