@@ -3858,6 +3858,7 @@ function syncDbImportButton() {
 function selectDbFile(file) {
   state.dbFile = file || null;
   if (file) {
+    els.dbUrlInput.value = "";
     els.dbDropzone.classList.add("has-file");
     els.dbFileLabel.textContent = file.name;
     els.dbFileSub.textContent = `${fmtBytes(file.size)} · Ready to validate and import`;
@@ -4454,6 +4455,7 @@ els.dbFileInput.addEventListener("change", () => {
   els.dbFileInput.value = "";
 });
 els.dbUrlInput.addEventListener("input", () => {
+  if (els.dbUrlInput.value.trim() && state.dbFile) selectDbFile(null);
   els.dbImportNotice.hidden = true;
   syncDbImportButton();
 });

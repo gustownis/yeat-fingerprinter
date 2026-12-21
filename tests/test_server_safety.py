@@ -79,3 +79,11 @@ def test_bad_input_is_a_client_error_not_a_500(db_path):
     assert bad_url.status_code == 400
     assert odd_digit.status_code == 200
     assert odd_key.status_code == 401
+
+
+def test_import_reply_still_says_a_key_is_required(db_path, tmp_path):
+    app = create_app(db_path=tmp_path / "live.db", api_key="k", enable_live_export_lookup=False)
+    files = {"file": ("t.db", db_path.read_bytes())}
+    (res,) = _call(app, ("POST", "/api/database/import", {"files": files, "headers": {"X-API-Key": "k"}}))
+    assert res.status_code == 200
+    assert res.json()["stats"]["auth_required"] is True
