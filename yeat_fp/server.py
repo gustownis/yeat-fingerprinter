@@ -73,6 +73,7 @@ from .sheet import (
     is_released_file_export,
     is_tracker_entry_unavailable,
     match_export_to_released,
+    match_promoted_export_key,
     released_song_key,
 )
 from .sync import sync_sheet
@@ -847,7 +848,11 @@ def create_app(
             rel_by_url = _find_released_db_by_entry_urls(entry, by_skey)
             if rel_by_url is not None:
                 return ("linked_in_db", True, False, int(rel_by_url["track_id"]), True)
-            if is_released_file_export(entry.track_type, entry.notes):
+            if is_released_file_export(
+                entry.track_type,
+                entry.notes,
+                source_key=match_promoted_export_key(entry.source_key, entry.all_urls),
+            ):
                 lk = (links_map.get("unrel_to_rel") or {}).get(entry.sheet_row)
                 if lk:
                     rel_db = by_row.get(("Released", int(lk["rel_row"])))
@@ -1898,7 +1903,13 @@ def create_app(
                     status_code=409,
                     detail=f"This export's audio is already indexed under Released: {rel_by_url['name']} (#{rel_by_url['sheet_row']}).",
                 )
-            if is_released_file_export(matched_entry.track_type, matched_entry.notes):
+            if is_released_file_export(
+                matched_entry.track_type,
+                matched_entry.notes,
+                source_key=match_promoted_export_key(
+                    matched_entry.source_key, matched_entry.all_urls
+                ),
+            ):
                 lk = ((state.get("tracker_links") or {}).get("unrel_to_rel") or {}).get(
                     matched_entry.sheet_row
                 )

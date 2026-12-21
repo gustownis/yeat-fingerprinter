@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import lzma
 import math
 import shutil
@@ -44,6 +45,7 @@ from .sheet import (
     extract_pillows_id,
     is_released_file_export,
     match_export_to_released,
+    match_promoted_export_key,
     released_song_key,
 )
 from .text_utils import (
@@ -53,7 +55,14 @@ from .text_utils import (
     shares_song_identity_text,
 )
 
+logger = logging.getLogger(__name__)
+
 _SCHEMA_VERSION = 4
+
+# Verified 1:1 (unreleased_master_source_key, redundant_released_local_rip_source_key) pairs
+_PROMOTED_PAIR_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("imgur:gVkEGaC", "local:song:released:0dddd4661bcf84f3"),
+)
 
 
 def build_sheet_row_url(
@@ -127,12 +136,24 @@ def _is_cross_tab_duplicate(
     if utype in _KEEP_UNRELEASED_TYPES:
         return False
     unrel_notes = str(unrel_meta["notes"] or "") if "notes" in unrel_meta.keys() else ""
+    unrel_sk = str(unrel_meta["source_key"] or "") if "source_key" in unrel_meta.keys() else ""
+    unrel_urls: list[str] = []
+    if "all_urls_json" in unrel_meta.keys() and unrel_meta["all_urls_json"]:
+        try:
+            parsed_urls = json.loads(str(unrel_meta["all_urls_json"]))
+            if isinstance(parsed_urls, list):
+                unrel_urls = [str(u) for u in parsed_urls if u]
+        except Exception:
+            unrel_urls = []
+    promoted_sk = match_promoted_export_key(unrel_sk, unrel_urls)
     if "pre-mp3cut.net export" in unrel_notes.lower():
         return False
-    if utype == "master" and not is_released_file_export(utype, unrel_notes):
+    if utype == "master" and not is_released_file_export(
+        utype, unrel_notes, source_key=promoted_sk
+    ):
         return False
     if (
-        not is_released_file_export(utype, unrel_notes)
+        not is_released_file_export(utype, unrel_notes, source_key=promoted_sk)
         and _extract_version_num(unrel_meta["name"] or "") is not None
     ):
         return False
@@ -274,6 +295,7 @@ class FingerprintDB:
                     "SELECT value FROM sync_meta WHERE key = 'dsp_version'"
                 ).fetchone()
                 if dsp_row is not None and str(dsp_row[0]) == str(DSP_VERSION):
+                    self.migrate_promoted_pairs(vacuum=True, rebuild_index=True)
                     return
             except sqlite3.Error:
                 pass
@@ -397,6 +419,129 @@ class FingerprintDB:
             )
         self.conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         self.conn.commit()
+        self.migrate_promoted_pairs(vacuum=True, rebuild_index=True)
+
+    def migrate_promoted_pairs(
+        self, *, vacuum: bool = True, rebuild_index: bool = True
+    ) -> int:
+        """Promote verified master exports onto duplicate Released local_rip rows once."""
+        all_keys = [k for pair in _PROMOTED_PAIR_MIGRATIONS for k in pair]
+        if not all_keys:
+            return 0
+        placeholders = ",".join("?" for _ in all_keys)
+        migrated = 0
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT * FROM tracks WHERE source_key IN ({placeholders}) AND status = 'indexed'",
+                all_keys,
+            ).fetchall()
+            if len(rows) < 2:
+                return 0
+            by_sk = {str(r["source_key"]): r for r in rows}
+
+            for master_sk, rip_sk in _PROMOTED_PAIR_MIGRATIONS:
+                master_row = by_sk.get(master_sk)
+                rip_row = by_sk.get(rip_sk)
+                if master_row is None or rip_row is None:
+                    continue
+                if (rip_row["sheet_tab"] or "") != "Released":
+                    continue
+                if (rip_row["download_source"] or "") != "local_rip":
+                    continue
+
+                def _parse_urls(raw: Any) -> list[str]:
+                    if not raw:
+                        return []
+                    try:
+                        data = json.loads(str(raw))
+                        return [str(u) for u in data if u] if isinstance(data, list) else []
+                    except Exception:
+                        return []
+
+                merged_urls = list(
+                    dict.fromkeys(
+                        [
+                            u
+                            for u in [
+                                str(master_row["primary_url"] or ""),
+                                *_parse_urls(master_row["all_urls_json"]),
+                                *_parse_urls(rip_row["all_urls_json"]),
+                            ]
+                            if u
+                        ]
+                    )
+                )
+                merged_urls_json = json.dumps(merged_urls, ensure_ascii=False)
+                master_id = int(master_row["id"])
+                rip_id = int(rip_row["id"])
+
+                with self.conn:
+                    self._release_fast_index()
+                    if (master_row["sheet_tab"] or "Unreleased") != "Released":
+                        self.conn.execute(
+                            """
+                            UPDATE tracks SET
+                                sheet_row = ?, sheet_tab = 'Released', sheet_gid = ?,
+                                era = ?, recording_era = ?, name = ?, full_name_cell = ?,
+                                notes = ?, track_length = ?, file_date = ?, first_preview = ?,
+                                leak_date = ?, og_file_leak_date = ?, track_type = ?,
+                                available_length = ?, quality = ?, quality_note = ?,
+                                file_date_note = ?, group_key = ?, all_urls_json = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                rip_row["sheet_row"],
+                                rip_row["sheet_gid"],
+                                rip_row["era"],
+                                rip_row["recording_era"],
+                                rip_row["name"],
+                                rip_row["full_name_cell"],
+                                rip_row["notes"],
+                                rip_row["track_length"],
+                                rip_row["file_date"],
+                                rip_row["first_preview"],
+                                rip_row["leak_date"],
+                                rip_row["og_file_leak_date"],
+                                rip_row["track_type"],
+                                rip_row["available_length"],
+                                rip_row["quality"],
+                                rip_row["quality_note"],
+                                rip_row["file_date_note"],
+                                rip_row["group_key"],
+                                merged_urls_json,
+                                master_id,
+                            ),
+                        )
+                    else:
+                        self.conn.execute(
+                            "UPDATE tracks SET all_urls_json = ? WHERE id = ?",
+                            (merged_urls_json, master_id),
+                        )
+                    lo = rip_id << 16
+                    hi = ((rip_id + 1) << 16) - 1
+                    self.conn.execute(
+                        "DELETE FROM fingerprints WHERE track_t BETWEEN ? AND ?",
+                        (lo, hi),
+                    )
+                    self.conn.execute("DELETE FROM tracks WHERE id = ?", (rip_id,))
+                    self._write_gen += 1
+                migrated += 1
+
+            if migrated == 0:
+                return 0
+
+            if vacuum:
+                self._release_fast_index()
+                self.conn.commit()
+                self.conn.execute("VACUUM")
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if rebuild_index and self.has_fast_index():
+                self.build_fast_index()
+            logger.info(
+                "Promoted %d verified master pair(s) and removed duplicate local rip(s).",
+                migrated,
+            )
+            return migrated
 
     def _release_fast_index(self) -> None:
         if self._fast_index is not None:

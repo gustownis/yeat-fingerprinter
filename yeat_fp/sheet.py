@@ -56,6 +56,8 @@ _ALT_MASTER_EXCLUDE_RE = re.compile(
     r"scrapped outro|seemingly without)\b",
     re.IGNORECASE,
 )
+# Verified 1:1 Released master exports whose tracker notes otherwise hit _ALT_MASTER_EXCLUDE_RE
+PROMOTED_EXPORT_SOURCE_KEYS: frozenset[str] = frozenset({"imgur:gVkEGaC"})
 _VER_BRACKET_RE = re.compile(r"\[v\d+(?:\s*[-–]\s*v?\d+)?\]", re.IGNORECASE)
 _VER_NUM_RE = re.compile(r"\[v(\d+)\]", re.IGNORECASE)
 _ANY_CREDIT_RE = re.compile(r"\((?:prod\.?|feat\.?|ft\.?|with\b)[^)]*\)", re.IGNORECASE)
@@ -170,8 +172,30 @@ def is_tracker_entry_unavailable(
     return avail_low in {"confirmed", "rumored"} or qual_low == "not available"
 
 
-def is_released_file_export(track_type: str, notes: str) -> bool:
+def match_promoted_export_key(
+    source_key: str = "",
+    all_urls: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Return the matching PROMOTED_EXPORT_SOURCE_KEYS key if this row is allowlisted."""
+    sk = (source_key or "").strip()
+    if sk in PROMOTED_EXPORT_SOURCE_KEYS:
+        return sk
+    for url in all_urls:
+        pid = extract_pillows_id(url)
+        if pid and f"pillows:{pid}" in PROMOTED_EXPORT_SOURCE_KEYS:
+            return f"pillows:{pid}"
+        code = extract_imgur_code(url)
+        if code and f"imgur:{code}" in PROMOTED_EXPORT_SOURCE_KEYS:
+            return f"imgur:{code}"
+    return ""
+
+
+def is_released_file_export(
+    track_type: str, notes: str, *, source_key: str = ""
+) -> bool:
     """Return True when an Unreleased row is just an OG file / final master of a release."""
+    if source_key and source_key in PROMOTED_EXPORT_SOURCE_KEYS:
+        return True
     if "pre-mp3cut.net export" in (notes or "").lower():
         return False
     tt = (track_type or "").strip().lower()
@@ -759,11 +783,14 @@ def parse_unreleased_csv(
             "all_urls": all_urls,
         }
 
+        promoted_key = match_promoted_export_key(all_urls=all_urls)
         target_list = (
             released_exports
             if exclude_released_exports
             and is_released_file_export(
-                common_kwargs["track_type"], common_kwargs["notes"]
+                common_kwargs["track_type"],
+                common_kwargs["notes"],
+                source_key=promoted_key,
             )
             else entries
         )
@@ -1344,7 +1371,11 @@ def build_tracker_link_maps(
                 continue
 
         # Tier 2: Released file export (OG File / Master / final export note)
-        is_exp = is_released_file_export(u.track_type, u.notes)
+        is_exp = is_released_file_export(
+            u.track_type,
+            u.notes,
+            source_key=match_promoted_export_key(u.source_key, u.all_urls),
+        )
         if is_exp:
             matched = match_export_to_released(
                 u.full_name_cell or u.name,

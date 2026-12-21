@@ -681,6 +681,8 @@ class TestFingerprintAndDB(unittest.TestCase):
             "notes": "",
         }
         self.assertFalse(_is_cross_tab_duplicate(rel_bell, alt_master, 100, 95, 2.0))
+        alt_master_promoted = {**alt_master, "source_key": "imgur:gVkEGaC"}
+        self.assertTrue(_is_cross_tab_duplicate(rel_bell, alt_master_promoted, 100, 95, 2.0))
 
         ver_non_export = {
             "sheet_tab": "Unreleased",
@@ -1480,6 +1482,81 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(len(failed_rel), 1)
                 self.assertEqual(failed_rel[0]["name"], "Dead Link")
                 self.assertIn("range=C12", failed_rel[0]["sheet_url"])
+
+    def test_migrate_promoted_bell_pair_removes_local_rip_and_is_idempotent(self) -> None:
+        import json
+
+        song = _make_song(seed=1801, duration_sec=22.0)
+        lms = fingerprint_pcm(song)
+        q_lms = fingerprint_pcm(song[int(2.0 * SAMPLE_RATE) : int(10.0 * SAMPLE_RATE)])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "bell_mig.db"
+            with FingerprintDB(db_path) as db:
+                rel_entry = _dummy_entry(738, "The Bell")
+                rel_entry.sheet_row = 738
+                rel_entry.source_key = "local:song:released:0dddd4661bcf84f3"
+                rel_entry.sheet_tab = "Released"
+                rel_entry.sheet_gid = "1617341558"
+                rel_entry.era = "DANGEROUS SUMMER"
+                rel_entry.recording_era = "ADL [V2]"
+                rel_entry.track_type = "Single"
+                rel_entry.available_length = "Released"
+                rel_entry.quality = "Yes"
+                rel_entry.primary_url = "https://yeat.lnk.to/TheBell"
+                rel_entry.all_urls = [
+                    "https://yeat.lnk.to/TheBell",
+                    "https://open.spotify.com/track/3p1wCo1LLu41XK83rHO4K8",
+                ]
+                rel_entry.group_key = "song:released:0dddd4661bcf84f3"
+                db.upsert_indexed_track(rel_entry, "local_rip", 22.0, lms)
+
+                master_entry = _dummy_entry(2050, "The Bell [V5]")
+                master_entry.source_key = "imgur:gVkEGaC"
+                master_entry.sheet_tab = "Unreleased"
+                master_entry.sheet_gid = "1241081326"
+                master_entry.era = "ADL [V2]"
+                master_entry.track_type = "Master"
+                master_entry.available_length = "OG File"
+                master_entry.quality = "Lossless"
+                master_entry.primary_url = "https://imgur.gg/f/gVkEGaC"
+                master_entry.all_urls = ["https://imgur.gg/f/gVkEGaC"]
+                master_entry.group_key = "song:imgur:gVkEGaC"
+                db.upsert_indexed_track(master_entry, "imgur_gg", 22.0, lms)
+                db.build_fast_index()
+
+            # Reopen triggers automatic one-time migration
+            with FingerprintDB(db_path) as db2:
+                rows = db2.conn.execute(
+                    "SELECT source_key, sheet_tab, sheet_row, era, recording_era, name, "
+                    "download_source, all_urls_json FROM tracks ORDER BY id"
+                ).fetchall()
+                self.assertEqual(len(rows), 1)
+                r = rows[0]
+                self.assertEqual(r["source_key"], "imgur:gVkEGaC")
+                self.assertEqual(r["sheet_tab"], "Released")
+                self.assertEqual(r["sheet_row"], 738)
+                self.assertEqual(r["era"], "DANGEROUS SUMMER")
+                self.assertEqual(r["recording_era"], "ADL [V2]")
+                self.assertEqual(r["name"], "The Bell")
+                self.assertEqual(r["download_source"], "imgur_gg")
+                urls = json.loads(r["all_urls_json"])
+                self.assertEqual(urls[0], "https://imgur.gg/f/gVkEGaC")
+                self.assertIn("https://open.spotify.com/track/3p1wCo1LLu41XK83rHO4K8", urls)
+
+                # Identify returns only the single promoted Released track
+                hits = db2.identify(q_lms, top_k=5)
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].sheet_tab, "Released")
+                self.assertEqual(hits[0].name, "The Bell")
+                self.assertEqual(hits[0].source_key, "imgur:gVkEGaC")
+
+                st_before = (db_path.stat().st_mtime_ns, db_path.stat().st_size)
+
+            # Re-opening again is strictly read-only / zero writes
+            with FingerprintDB(db_path) as db3:
+                _ = db3.stats()
+                st_after = (db_path.stat().st_mtime_ns, db_path.stat().st_size)
+                self.assertEqual(st_before, st_after)
 
 
 if __name__ == "__main__":

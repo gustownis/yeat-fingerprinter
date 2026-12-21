@@ -116,7 +116,7 @@ class TestSheetFilter(unittest.TestCase):
             ]
         )
 
-        res = parse_unreleased_csv(csv_text)
+        res = parse_unreleased_csv(csv_text, exclude_released_exports=False)
         self.assertEqual(res.total_matching_length, 7)
         self.assertEqual(len(res.excluded_non_yeat), 1)
         self.assertEqual(len(res.skipped_no_link), 1)
@@ -1500,6 +1500,57 @@ class TestSheetFilter(unittest.TestCase):
         with mock.patch("yeat_fp.downloader.probe_pillows_file_meta", side_effect=_empty_probe):
             orig = [f"https://pillows.su/f/{p_mp3}", f"https://pillows.su/f/{p_wav}"]
             self.assertEqual(asyncio.run(select_best_pillows_urls(orig)), orig)
+
+    def test_promoted_export_allowlist_is_pair_only(self) -> None:
+        self.assertTrue(
+            is_released_file_export(
+                "Master",
+                'MixedByTheBest mix and master for Yeat\'s single "The Bell" with no outro.',
+                source_key="imgur:gVkEGaC",
+            )
+        )
+        self.assertFalse(
+            is_released_file_export(
+                "Master",
+                'MixedByTheBest mix and master for Yeat\'s single "Other" with no outro.',
+                source_key="imgur:other123",
+            )
+        )
+        csv_text = _make_csv(
+            [
+                [
+                    "ADL [V2]",
+                    "The Bell [V5]\n(prod. Synthetic, Primo & Cai Burns)",
+                    'MixedByTheBest mix and master for Yeat\'s single "The Bell" with no outro.',
+                    "2:45",
+                    "Apr 8, 2025",
+                    "N/A",
+                    "Sep 28, 2026",
+                    "Sep 28, 2026",
+                    "Master",
+                    "OG File",
+                    "Lossless",
+                    "https://imgur.gg/f/gVkEGaC",
+                ],
+                [
+                    "ADL [V2]",
+                    "Other Song [V2]",
+                    'MixedByTheBest mix and master for Yeat\'s single "Other Song" with no outro.',
+                    "2:40",
+                    "Apr 8, 2025",
+                    "N/A",
+                    "Sep 28, 2026",
+                    "Sep 28, 2026",
+                    "Master",
+                    "OG File",
+                    "Lossless",
+                    "https://imgur.gg/f/other99",
+                ],
+            ]
+        )
+        res = parse_unreleased_csv(csv_text, exclude_released_exports=True)
+        self.assertEqual([e.source_key for e in res.released_exports], ["imgur:gVkEGaC"])
+        self.assertEqual([e.source_key for e in res.entries], ["imgur:other99"])
 
 
 if __name__ == "__main__":
