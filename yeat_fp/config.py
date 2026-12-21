@@ -103,7 +103,7 @@ def load_env(env_path: Path | None = None) -> None:
         if resolved in seen or not resolved.is_file():
             continue
         seen.add(resolved)
-        for raw_line in resolved.read_text(encoding="utf-8").splitlines():
+        for raw_line in resolved.read_text(encoding="utf-8-sig").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue

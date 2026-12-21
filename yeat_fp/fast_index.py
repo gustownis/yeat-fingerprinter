@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import sqlite3
 import struct
 import threading
@@ -603,8 +604,12 @@ def build_mmap_index_from_conn(
 
     # Best-effort cleanup of older index generations and legacy hashes.npy
     active_names = {uniq_p.name, off_p.name, tt_p.name}
-    for old_p in db_path.parent.glob(f"{stem}.*.npy"):
-        if old_p.name not in active_names:
+    # Match only this database's files: "fingerprints.*" would also hit fingerprints.backup's.
+    own_file = re.compile(
+        rf"{re.escape(stem)}\.(g\d+\.)?(hashes|uniq_hashes|offsets|track_t)\.npy"
+    )
+    for old_p in db_path.parent.glob("*.npy"):
+        if own_file.fullmatch(old_p.name) and old_p.name not in active_names:
             try:
                 old_p.unlink(missing_ok=True)
             except OSError:
