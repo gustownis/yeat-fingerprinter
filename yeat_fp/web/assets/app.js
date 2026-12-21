@@ -4247,7 +4247,8 @@ function applySyncStatus(syncData) {
 async function pollSyncStatus({ scheduleNext = true } = {}) {
   try {
     const res = await fetch("./api/database/sync/status", { headers: apiHeaders() });
-    if (res.status === 401 || !res.ok) return;
+    if (res.status === 401) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const wasRunning = state.syncRunning;
     if (data?.health) applyHealthData(data.health);
@@ -4261,7 +4262,10 @@ async function pollSyncStatus({ scheduleNext = true } = {}) {
       }
     }
   } catch {
-    /* ignore transient poll error */
+    if (state.syncRunning && scheduleNext) {
+      clearTimeout(state.syncPollTimer);
+      state.syncPollTimer = setTimeout(() => pollSyncStatus({ scheduleNext: true }), 3000);
+    }
   }
 }
 
@@ -4325,7 +4329,9 @@ async function refreshLiveTrackerMetadata() {
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    showToast("Tracker metadata refreshed", "ok");
+    const { source } = await res.json();
+    if (source === "live") showToast("Tracker metadata refreshed", "ok");
+    else showToast("Could not reach the live tracker. Showing the last loaded data.", "err");
     if (els.searchInput.value.trim()) await runSearch();
     if (state.searchSelectedMeta && !els.searchDetail.hidden) {
       const { tab, row, trackId } = state.searchSelectedMeta;
