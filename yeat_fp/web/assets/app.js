@@ -908,7 +908,7 @@ function handleTablistArrowKeys(e, container, selector, onActivate) {
 }
 
 function switchTab(tab, { focus = false } = {}) {
-  if (tab !== "identify" && (state.mic.active || state.mic.finalizing)) {
+  if (tab !== "identify" && (state.mic.starting || state.mic.active || state.mic.finalizing)) {
     stopMicListening({ cancel: true, silent: true });
   }
   const isId = tab === "identify";
@@ -2446,6 +2446,7 @@ function renderIdentifyResult(restoreFocusSelector = null) {
 
 async function loadSpecificClipIntoIdentify(active, clipTrackId, restoreFocusSelector = null) {
   const seq = ++state.clipSeq;
+  const before = state.activeMatchResponse;
   const matchedId = active.matched_track_id || active.track_id;
   try {
     const res = await fetch(`./api/tracks/${encodeURIComponent(clipTrackId)}`, {
@@ -2458,7 +2459,7 @@ async function loadSpecificClipIntoIdentify(active, clipTrackId, restoreFocusSel
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const detail = await res.json();
     const cur = state.activeMatchResponse;
-    if (!cur || seq !== state.clipSeq) return;
+    if (!cur || cur !== before || seq !== state.clipSeq) return;
     const cands = cur.candidates?.length ? [...cur.candidates] : [cur.best];
     const idx = cands.findIndex((c) => (c?.matched_track_id || c?.track_id) === matchedId);
     if (idx >= 0) {
@@ -4631,6 +4632,7 @@ els.clipScanHere.addEventListener("click", () => {
   if (!media) return;
   const curSec = Math.max(0, Math.floor(Number(media.currentTime) || 0));
   els.optTimestamp.value = fmtMmss(curSec);
+  state.timestampSource = null;
   els.optTimestamp.removeAttribute("aria-invalid");
   syncTimestampInputWidth();
   if (state.lastMode === "file" && state.lastFile) {
