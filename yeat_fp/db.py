@@ -1358,7 +1358,6 @@ class FingerprintDB:
                         grouped_reps.insert(0, grouped_reps.pop(j))
                         break
 
-        grouped_reps = grouped_reps[:top_k]
         if not grouped_reps:
             return []
 
@@ -1370,6 +1369,8 @@ class FingerprintDB:
                 top2_hits = cand[0]
                 break
         ratio = top1_hits / max(top2_hits, 1)
+        # Trim only after finding the rival, so top_k can't change the verdict.
+        grouped_reps = grouped_reps[:top_k]
 
         results: list[MatchResult] = []
         for idx, (
