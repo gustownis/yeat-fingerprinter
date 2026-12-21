@@ -182,6 +182,10 @@ if result.matched and result.best:
     print(result.best.name, f"{result.best.accuracy_pct}%", result.best.primary_url, result.best.sheet_url)
 ```
 
+## Adapting for Another Artist's Tracker
+
+Want to build a fingerprint database for a different artist with a similar Google Sheets tracker? Follow [docs/CUSTOM_TRACKER_GUIDE.md](docs/CUSTOM_TRACKER_GUIDE.md) for the exact config, parsing, cover art, host, and build steps.
+
 ## Troubleshooting
 
 - **`ffmpeg` not found**: install `ffmpeg` and make sure it's on your `PATH`, then restart your terminal or launcher. Check with `python -m yeat_fp doctor`.
