@@ -2059,6 +2059,14 @@ class FingerprintDB:
                 if u_avail in {"partial", "snippet"} or (
                     exp_dur is not None and exp_dur >= 90.0 and udur < max(45.0, exp_dur - 45.0)
                 ):
+                    has_released_audio = self.conn.execute(
+                        "SELECT 1 FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Released' "
+                        "AND group_key = ? LIMIT 1",
+                        (released_song_key(matched.era, matched.name, matched.track_type),),
+                    ).fetchone()
+                    if has_released_audio is None:
+                        unmatched_kept += 1
+                        continue
                     ids_to_delete.add(uid)
                     pruned_duplicates += 1
                     continue

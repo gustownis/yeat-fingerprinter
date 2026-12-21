@@ -193,6 +193,7 @@ def _collect_best_exports_detailed(
     exports: list[TrackEntry],
     all_rel_rows: list[TrackEntry],
     rel_gid: str,
+    matched_group_keys: dict[str, str] | None = None,
 ) -> tuple[dict[int, TrackEntry], list[TrackEntry], set[int]]:
     best_by_row: dict[int, tuple[tuple[int, int, int, int, float], TrackEntry]] = {}
     master_rows: set[int] = set()
@@ -210,6 +211,8 @@ def _collect_best_exports_detailed(
         if m is None:
             unmatched.append(exp)
             continue
+        if matched_group_keys is not None:
+            matched_group_keys[exp.source_key] = released_song_key(m.era, m.name, m.track_type)
         avail_low = (exp.available_length or "").strip().lower()
         if avail_low in {"partial", "snippet"}:
             continue
@@ -284,6 +287,7 @@ async def sync_sheet(
     all_rel_rows: list[TrackEntry] = []
     best_export_by_row: dict[int, TrackEntry] = {}
     best_master_rows: set[int] = set()
+    export_released_keys: dict[str, str] = {}
     rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
 
     if norm_tab == "all":
@@ -341,7 +345,7 @@ async def sync_sheet(
 
     if unrel_parsed is not None and unrel_parsed.released_exports:
         best_export_by_row, unmatched_exports, best_master_rows = _collect_best_exports_detailed(
-            unrel_parsed.released_exports, all_rel_rows, rel_gid
+            unrel_parsed.released_exports, all_rel_rows, rel_gid, export_released_keys
         )
         # Keep unmatched exports in Unreleased so they are never lost or falsely pruned.
         if norm_tab in {"unreleased", "all"} and unmatched_exports:
@@ -821,6 +825,15 @@ async def sync_sheet(
             if norm_tab in {"released", "all"}:
                 synced_tabs.append("Released")
 
+            with db._lock:
+                indexed_released_groups = {
+                    str(r[0])
+                    for r in db.conn.execute(
+                        "SELECT group_key FROM tracks "
+                        "WHERE status = 'indexed' AND sheet_tab = 'Released' AND group_key IS NOT NULL"
+                    ).fetchall()
+                }
+
             stale_ids: set[int] = set()
             for tab_name in synced_tabs:
                 active_keys = {
@@ -846,6 +859,10 @@ async def sync_sheet(
                     if (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}:
                         continue
                     if r["source_key"] in active_keys:
+                        continue
+                    # An export is only redundant once its Released song has audio of its own.
+                    exp_gk = export_released_keys.get(r["source_key"])
+                    if exp_gk is not None and exp_gk not in indexed_released_groups:
                         continue
                     if tab_name == "Released" and (
                         int(r["sheet_row"] or 0) in active_released_rows
