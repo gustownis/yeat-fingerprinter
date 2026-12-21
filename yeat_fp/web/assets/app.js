@@ -1036,11 +1036,20 @@ function buildPreviewPlayer(track, matchTimeSec, totalDurHint, mode = "identify"
     type: "range",
     min: "0",
     max: "1",
-    step: "0.02",
+    step: "0.01",
     value: "0.85",
     "aria-label": "Preview volume",
   });
+  const volPctEl = el("span", { className: "preview-vol-pct", textContent: "85%" });
+  const volWrap = el("div", { className: "preview-vol-wrap" }, [vol, volPctEl]);
   audio.volume = 0.85;
+
+  function updateVolDisplay() {
+    const pct = audio.muted ? 0 : Math.round((Number(audio.volume) || 0) * 100);
+    volPctEl.textContent = `${pct}%`;
+    vol.title = `Volume ${pct}%`;
+  }
+  updateVolDisplay();
 
   const muteBtn = el(
     "button",
@@ -1196,6 +1205,7 @@ function buildPreviewPlayer(track, matchTimeSec, totalDurHint, mode = "identify"
       muteBtn.setAttribute("aria-pressed", "false");
       muteBtn.setAttribute("aria-label", "Mute preview");
     }
+    updateVolDisplay();
   });
 
   muteBtn.addEventListener("click", () => {
@@ -1204,6 +1214,7 @@ function buildPreviewPlayer(track, matchTimeSec, totalDurHint, mode = "identify"
     muteBtn.setAttribute("aria-pressed", String(audio.muted));
     muteBtn.setAttribute("aria-label", audio.muted ? "Unmute preview" : "Mute preview");
     muteBtn.title = audio.muted ? "Unmute preview" : "Mute preview";
+    updateVolDisplay();
   });
 
   const footChildren = [captionEl];
@@ -1234,7 +1245,7 @@ function buildPreviewPlayer(track, matchTimeSec, totalDurHint, mode = "identify"
   }
 
   return el("div", { className: "preview-player" }, [
-    el("div", { className: "preview-controls" }, [playBtn, seekWrap, timeEl, vol, muteBtn]),
+    el("div", { className: "preview-controls" }, [playBtn, seekWrap, timeEl, volWrap, muteBtn]),
     el("div", { className: "preview-foot" }, footChildren),
     audio,
   ]);
@@ -2037,6 +2048,111 @@ async function loadSpecificClipIntoIdentify(clipTrackId, restoreFocusSelector = 
   }
 }
 
+const TIMELINE_PALETTE = [
+  { rgb: [155, 48, 214], accent: "#b565e0", tint: "#d6a3f2" }, // Purple
+  { rgb: [59, 130, 246], accent: "#60a5fa", tint: "#93c5fd" }, // Steel Blue
+  { rgb: [29, 185, 84], accent: "#3ecf72", tint: "#5ae68e" }, // Emerald
+  { rgb: [212, 160, 23], accent: "#e5b835", tint: "#f5cc3b" }, // Amber
+  { rgb: [225, 68, 106], accent: "#f06587", tint: "#fda4ba" }, // Rose Crimson
+  { rgb: [20, 168, 184], accent: "#38c5d4", tint: "#7de2ed" }, // Cyan Teal
+  { rgb: [108, 99, 240], accent: "#8a82f8", tint: "#b8b3ff" }, // Indigo
+  { rgb: [224, 112, 48], accent: "#eb8952", tint: "#f7b48b" }, // Warm Orange
+];
+
+function timelineSongKey(seg) {
+  const m = seg?.match || {};
+  return (
+    m.group_key ||
+    m.source_key ||
+    `${m.sheet_tab || "Unreleased"}:${m.sheet_row || 0}:${String(m.parsed?.title || m.name || "").toLowerCase()}`
+  );
+}
+
+function assignTimelineColors(segs) {
+  const keyToPal = new Map();
+  let nextIdx = 0;
+  let prevIdx = -1;
+  return segs.map((seg) => {
+    const key = timelineSongKey(seg);
+    if (keyToPal.has(key)) {
+      const idx = keyToPal.get(key);
+      prevIdx = idx;
+      return TIMELINE_PALETTE[idx];
+    }
+    let idx = nextIdx % TIMELINE_PALETTE.length;
+    if (idx === prevIdx && TIMELINE_PALETTE.length > 1) {
+      idx = (idx + 1) % TIMELINE_PALETTE.length;
+    }
+    nextIdx += 1;
+    prevIdx = idx;
+    keyToPal.set(key, idx);
+    return TIMELINE_PALETTE[idx];
+  });
+}
+
+function mixRgbTriplet(rgbs) {
+  if (!rgbs.length) return [155, 48, 214];
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  for (const c of rgbs) {
+    r += c[0];
+    g += c[1];
+    b += c[2];
+  }
+  const n = rgbs.length;
+  return [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
+}
+
+function computeTimelineOverlaps(segs, colors) {
+  if (segs.length < 2) return [];
+  const rawBounds = [];
+  for (const seg of segs) {
+    const s = Math.max(0, Number(seg.start_sec) || 0);
+    const e = Math.max(s, Number(seg.end_sec) || s);
+    rawBounds.push(s, e);
+  }
+  rawBounds.sort((a, b) => a - b);
+  const bounds = [];
+  for (const t of rawBounds) {
+    if (!bounds.length || t - bounds[bounds.length - 1] > 1e-4) bounds.push(t);
+  }
+
+  const slices = [];
+  for (let i = 0; i < bounds.length - 1; i += 1) {
+    const t0 = bounds[i];
+    const t1 = bounds[i + 1];
+    if (t1 - t0 <= 0.05) continue;
+    const covering = [];
+    for (let j = 0; j < segs.length; j += 1) {
+      const s = Number(segs[j].start_sec) || 0;
+      const e = Number(segs[j].end_sec) || 0;
+      if (s <= t0 + 1e-4 && e >= t1 - 1e-4) covering.push(j);
+    }
+    if (covering.length < 2) continue;
+    covering.sort(
+      (a, b) =>
+        (Number(segs[a].start_sec) || 0) - (Number(segs[b].start_sec) || 0) ||
+        a - b
+    );
+    const sig = covering.join(",");
+    const prev = slices[slices.length - 1];
+    if (prev && prev.sig === sig && Math.abs(prev.end_sec - t0) <= 1e-3) {
+      prev.end_sec = t1;
+    } else {
+      slices.push({
+        start_sec: t0,
+        end_sec: t1,
+        sig,
+        indices: covering,
+        colors: covering.map((j) => colors[j]),
+        titles: covering.map((j) => segs[j].match?.parsed?.title || segs[j].match?.name || "Unknown"),
+      });
+    }
+  }
+  return slices;
+}
+
 function renderTimelineResult(restoreFocusSelector = null) {
   revokePreviewBlob();
   els.resultArea.replaceChildren();
@@ -2069,6 +2185,10 @@ function renderTimelineResult(restoreFocusSelector = null) {
   const idx = Math.max(0, Math.min(state.selectedSegmentIdx, segs.length - 1));
   state.selectedSegmentIdx = idx;
 
+  const segColors = assignTimelineColors(segs);
+  const uniqueSongCount = new Set(segs.map(timelineSongKey)).size;
+  const overlaps = computeTimelineOverlaps(segs, segColors);
+
   const bar = el("div", { className: "timeline-bar", role: "group", "aria-label": "Detected timeline segments" });
   const list = el("ul", { className: "timeline-list" });
 
@@ -2080,29 +2200,34 @@ function renderTimelineResult(restoreFocusSelector = null) {
     const startTxt = fmtMmss(seg.start_sec);
     const endTxt = fmtMmss(seg.end_sec);
     const rangeLabel = `${title}, ${startTxt} to ${endTxt}`;
+    const pal = segColors[i];
+    const rgbStr = pal.rgb.join(",");
 
     const selectSeg = (focusSel) => {
       state.selectedSegmentIdx = i;
       if (!els.localAudio.hidden) {
         els.localAudio.currentTime = Math.max(0, Number(seg.start_sec) || 0);
-        els.localAudio.play().catch(() => {});
       }
       renderTimelineResult(focusSel);
       announce(`Showing segment ${i + 1}: ${rangeLabel}`);
     };
 
+    const segChildren = widthPct > 10 ? [el("span", { className: "timeline-seg-label", textContent: title })] : [];
     bar.appendChild(
-      el("button", {
-        type: "button",
-        tabindex: widthPct < 4 ? "-1" : undefined,
-        className: `timeline-seg-block${i === idx ? " on" : ""}`,
-        style: `left:${leftPct}%;width:${widthPct}%`,
-        title: `${startTxt} – ${endTxt}: ${title}`,
-        "aria-label": rangeLabel,
-        "aria-pressed": String(i === idx),
-        textContent: widthPct > 12 ? title : "",
-        onClick: () => selectSeg(".timeline-item-btn.on"),
-      })
+      el(
+        "button",
+        {
+          type: "button",
+          tabindex: widthPct < 4 ? "-1" : undefined,
+          className: `timeline-seg-block${i === idx ? " on" : ""}`,
+          style: `left:calc(${leftPct}% + 2px);width:max(6px, calc(${widthPct}% - 4px));--seg-rgb:${rgbStr};--seg-accent:${pal.accent};--seg-tint:${pal.tint}`,
+          title: `${startTxt} – ${endTxt}: ${title}`,
+          "aria-label": rangeLabel,
+          "aria-pressed": String(i === idx),
+          onClick: () => selectSeg(".timeline-item-btn.on"),
+        },
+        segChildren
+      )
     );
 
     list.appendChild(
@@ -2112,10 +2237,12 @@ function renderTimelineResult(restoreFocusSelector = null) {
           {
             type: "button",
             className: `timeline-item-btn${i === idx ? " on" : ""}`,
+            style: `--seg-rgb:${rgbStr};--seg-accent:${pal.accent};--seg-tint:${pal.tint}`,
             "aria-current": i === idx ? "true" : undefined,
             onClick: () => selectSeg(".timeline-item-btn.on"),
           },
           [
+            el("span", { className: "timeline-dot", "aria-hidden": "true" }),
             el("span", { className: "timeline-ts", textContent: `${startTxt} – ${endTxt}` }),
             el("div", { className: "timeline-copy" }, [
               el("strong", { textContent: title }),
@@ -2129,15 +2256,52 @@ function renderTimelineResult(restoreFocusSelector = null) {
     );
   });
 
+  overlaps.forEach((ov) => {
+    const ovLeft = Math.max(0, Math.min(100, (ov.start_sec / totalDur) * 100));
+    const ovWidth = Math.max(0.8, Math.min(100 - ovLeft, ((ov.end_sec - ov.start_sec) / totalDur) * 100));
+    const allRgbs = ov.colors.map((c) => c.rgb);
+    const mix = mixRgbTriplet(allRgbs);
+    let ovBg;
+    if (allRgbs.length === 2) {
+      const a = allRgbs[0];
+      const b = allRgbs[1];
+      ovBg = `linear-gradient(90deg, rgba(${a.join(",")}, 0.22) 0%, rgba(${mix.join(",")}, 0.36) 50%, rgba(${b.join(",")}, 0.22) 100%)`;
+    } else {
+      ovBg = `linear-gradient(90deg, rgba(${mix.join(",")}, 0.34), rgba(${mix.join(",")}, 0.34))`;
+    }
+    bar.appendChild(
+      el("div", {
+        className: "timeline-overlap-band",
+        "aria-hidden": "true",
+        style: `left:calc(${ovLeft}% + 1px);width:max(4px, calc(${ovWidth}% - 2px));--ov-bg:${ovBg};--ov-mix-rgb:${mix.join(",")}`,
+        title: `Overlap: ${ov.titles.join(" + ")} (${fmtMmss(ov.start_sec)} – ${fmtMmss(ov.end_sec)})`,
+      })
+    );
+  });
+
+  const tickCount = totalDur < 20 ? 3 : 5;
+  const ruler = el("div", { className: "timeline-ruler", "aria-hidden": "true" });
+  for (let t = 0; t < tickCount; t += 1) {
+    const sec = t === tickCount - 1 ? totalDur : (totalDur * t) / (tickCount - 1);
+    ruler.appendChild(el("span", { textContent: fmtMmss(sec) }));
+  }
+
+  const headText =
+    uniqueSongCount < segs.length
+      ? `Timeline · ${segs.length} segments (${uniqueSongCount} song${uniqueSongCount === 1 ? "" : "s"})${startOffset > 0 ? ` from ${fmtMmss(startOffset)}` : ""} in ${fmtMmss(totalDur)}`
+      : `Timeline · ${segs.length} song${segs.length === 1 ? "" : "s"} found${startOffset > 0 ? ` from ${fmtMmss(startOffset)}` : ""} in ${fmtMmss(totalDur)}`;
+
+  const trackWrap = el("div", { className: "timeline-track" }, [bar, ruler]);
+
   const overview = el("div", { className: "panel", style: "margin-top:16px" }, [
     el("div", { className: "match-switcher-head" }, [
       el("span", {
         className: "match-switcher-label",
-        textContent: `Timeline · ${segs.length} song${segs.length === 1 ? "" : "s"} found${startOffset > 0 ? ` from ${fmtMmss(startOffset)}` : ""} in ${fmtMmss(totalDur)}`,
+        textContent: headText,
       }),
       el("span", { className: "muted", textContent: `${Math.round(Number(tl.elapsed_ms) || 0)} ms` }),
     ]),
-    bar,
+    trackWrap,
     list,
   ]);
   els.resultArea.appendChild(overview);
