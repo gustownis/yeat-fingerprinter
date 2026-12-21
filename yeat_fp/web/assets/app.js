@@ -74,6 +74,7 @@ const state = {
   dragDepth: 0,
   toastTimer: null,
   mic: {
+    starting: false,
     active: false,
     finalizing: false,
     sessionId: 0,
@@ -87,7 +88,7 @@ const state = {
     totalSamples: 0,
     sampleRate: 48000,
     startedAt: 0,
-    rafId: 0,
+    tickTimer: 0,
     probeIdx: 0,
     probeInFlight: false,
     probeAbort: null,
@@ -2931,10 +2932,7 @@ async function refreshMicDeviceList() {
 
 function cleanupMicHardware() {
   const m = state.mic;
-  if (m.rafId) {
-    cancelAnimationFrame(m.rafId);
-    m.rafId = 0;
-  }
+  clearInterval(m.tickTimer);
   for (const node of [m.source, m.analyser, m.captureNode, m.zeroGain]) {
     if (!node) continue;
     try {
@@ -3033,26 +3031,20 @@ async function sendMicIdentifyProbe(wavFile, { allowHeavy = false, signal = unde
   }
 }
 
-function applyMicResult(data, wavFile, elapsedSec, { isFinal = false } = {}) {
-  const durLabel = fmtMmss(Math.max(1, elapsedSec));
-  revokeLocalAudio();
-  state.lastFile = wavFile;
-  state.lastUrl = "";
-  state.lastMode = "file";
+function showMicClip(wavFile, durLabel) {
+  showFileClip(wavFile, "Mic recording", `${fmtBytes(wavFile.size)} · ${durLabel} captured`);
   state.lastScanOpts = {
     timeline: false,
     speed: Boolean(els.optSpeed.checked),
     pitch: Boolean(els.optPitch.checked),
     startSec: 0,
   };
-  els.clipName.textContent = "Mic recording";
-  els.clipMeta.textContent = `${fmtBytes(wavFile.size)} · ${durLabel} captured`;
-  state.localAudioUrl = URL.createObjectURL(wavFile);
-  els.localAudio.src = state.localAudioUrl;
-  els.localAudio.hidden = false;
-  els.clipBar.hidden = false;
-  updateScanHereButton();
   syncRescanVisibility();
+}
+
+function applyMicResult(data, wavFile, elapsedSec, { isFinal = false } = {}) {
+  const durLabel = fmtMmss(Math.max(1, elapsedSec));
+  if (state.lastFile !== wavFile) showMicClip(wavFile, durLabel);
 
   state.activeTimelineResponse = null;
   state.activeMatchResponse = data;
@@ -3075,7 +3067,7 @@ function applyMicResult(data, wavFile, elapsedSec, { isFinal = false } = {}) {
 }
 
 async function startMicListening() {
-  if (state.mic.active || state.mic.finalizing) return;
+  if (state.mic.starting || state.mic.active || state.mic.finalizing) return;
   if (els.emptyDbBanner && !els.emptyDbBanner.hidden) {
     showToast("Load a fingerprint database in the Database tab first", "err");
     return;
@@ -3110,6 +3102,7 @@ async function startMicListening() {
     },
   });
 
+  state.mic.starting = true;
   setMicUiListening("Requesting mic...", "Allow microphone access in your browser");
   let stream;
   try {
@@ -3125,6 +3118,7 @@ async function startMicListening() {
     }
   } catch (err) {
     if (state.mic.sessionId !== sessionId) return;
+    state.mic.starting = false;
     setMicUiIdle();
     const errName = String(err?.name || "");
     if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
@@ -3147,6 +3141,7 @@ async function startMicListening() {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtx) {
     stream.getTracks().forEach((t) => t.stop());
+    state.mic.starting = false;
     setMicUiIdle();
     renderIdentifyError("Your browser does not support Web Audio microphone capture.");
     return;
@@ -3157,6 +3152,11 @@ async function startMicListening() {
     ctx = new AudioCtx();
     if (ctx.state === "suspended") {
       await ctx.resume().catch(() => {});
+    }
+    if (state.mic.sessionId !== sessionId) {
+      stream.getTracks().forEach((t) => t.stop());
+      ctx.close().catch(() => {});
+      return;
     }
     const source = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
@@ -3177,6 +3177,7 @@ async function startMicListening() {
     state.mic.probeInFlight = false;
     state.mic.probeAbort = null;
     state.mic.peakRms = 0;
+    state.mic.starting = false;
     state.mic.active = true;
 
     const pushChunk = (samples) => {
@@ -3227,6 +3228,8 @@ async function startMicListening() {
     zeroGain.connect(ctx.destination);
   } catch (err) {
     cleanupMicHardware();
+    stream.getTracks().forEach((t) => t.stop());
+    state.mic.starting = false;
     state.mic.active = false;
     state.mic.chunks = [];
     state.mic.totalSamples = 0;
@@ -3323,14 +3326,14 @@ async function startMicListening() {
       stopMicListening({ cancel: false });
       return;
     }
-    state.mic.rafId = requestAnimationFrame(tick);
   };
-  state.mic.rafId = requestAnimationFrame(tick);
+  // Not requestAnimationFrame: that stops in a background tab, and so would the 15 s limit.
+  state.mic.tickTimer = setInterval(tick, 33);
 }
 
 async function stopMicListening({ cancel = false, silent = false } = {}) {
   const m = state.mic;
-  if (!m.active && !m.finalizing) return;
+  if (!m.starting && !m.active && !m.finalizing) return;
 
   if (m.probeAbort) {
     try {
@@ -3346,6 +3349,7 @@ async function stopMicListening({ cancel = false, silent = false } = {}) {
     m.sessionId += 1;
     const wasFinalizing = m.finalizing;
     m.finalizing = false;
+    m.starting = false;
     m.active = false;
     cleanupMicHardware();
     m.chunks = [];
@@ -3386,9 +3390,7 @@ async function stopMicListening({ cancel = false, silent = false } = {}) {
 
   const controller = new AbortController();
   state.identifyAbort = controller;
-  els.clipName.textContent = "Mic recording";
-  els.clipMeta.textContent = `${fmtBytes(wavFile.size)} · ${fmtMmss(elapsed)} captured`;
-  els.clipBar.hidden = false;
+  showMicClip(wavFile, fmtMmss(Math.max(1, elapsed)));
   setScanning(true, "Identifying recorded microphone audio...");
 
   const res = await sendMicIdentifyProbe(wavFile, { allowHeavy: true, signal: controller.signal });
@@ -3420,7 +3422,7 @@ function setScanning(busy, statusText = "Decoding and fingerprinting audio...") 
 }
 
 function cancelActiveScan(announceCancel = true) {
-  if (state.mic.active || state.mic.finalizing) {
+  if (state.mic.starting || state.mic.active || state.mic.finalizing) {
     stopMicListening({ cancel: true, silent: !announceCancel });
   }
   if (state.identifyAbort) {
@@ -4548,7 +4550,7 @@ els.micDeviceSelect.addEventListener("change", () => {
 });
 
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && state.mic.active && !state.ackModalOpen) {
+  if (e.key === "Escape" && (state.mic.starting || state.mic.active) && !state.ackModalOpen) {
     stopMicListening({ cancel: true });
   }
 });
