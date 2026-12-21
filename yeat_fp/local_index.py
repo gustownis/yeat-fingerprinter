@@ -49,6 +49,15 @@ _CUSTOM_RE = re.compile(
     r"shorter fix|\bremake\b|type beat|non explicit|dolby atmos|e-ac-3)",
     re.IGNORECASE,
 )
+_OTHER_CUSTOM_RE = re.compile(
+    r"(?:\bgus\b|\bmstr\b|\bmaster\b|\bdeclipped\b|\bunlooped\b|"
+    r"shorter fix|\bremake\b|type beat|dolby atmos|e-ac-3)",
+    re.IGNORECASE,
+)
+_NON_EXPLICIT_RE = re.compile(r"non explicit", re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(
+    r"[,&;]+|\b(?:x|and|feat\.?|ft\.?|with)\b", re.IGNORECASE
+)
 _OFFICIAL_TYPES = frozenset(
     {"EP Track", "Album Track", "Mixtape Track", "Single", "Updated Mix"}
 )
@@ -124,10 +133,39 @@ def is_custom_or_duplicate(
     return None
 
 
-def read_local_tags(path: Path) -> tuple[str, str]:
-    """Read (title, album) from audio tags via mutagen, falling back to filename."""
+def _has_other_custom_markers(path: Path) -> bool:
+    check_str = f"{path.parent.name} / {path.stem}"
+    return bool(_OTHER_CUSTOM_RE.search(check_str))
+
+
+def _is_clean_row(r: TrackEntry) -> bool:
+    notes_low = (r.notes or "").lower()
+    return "clean version" in notes_low or "clean mix" in notes_low
+
+
+def _artist_match_score(r: TrackEntry, norm_artist: str) -> int:
+    if not norm_artist:
+        return 0
+    if " - " in r.name:
+        prefix = r.name.split(" - ", 1)[0]
+        tokens = [
+            clean_plain_text(part) for part in _ARTIST_SPLIT_RE.split(prefix)
+        ]
+        non_yeat = [tok for tok in tokens if tok and tok != "yeat"]
+        if any(tok in norm_artist for tok in non_yeat):
+            return 2
+        return -1
+    if norm_artist == "yeat" or norm_artist.startswith("yeat "):
+        return 1
+    return -1
+
+
+def read_local_meta(path: Path) -> tuple[str, str, str, bool]:
+    """Read (title, album, artist, is_clean) from tags and path markers."""
     title = ""
     album = ""
+    artist = ""
+    is_clean = bool(_NON_EXPLICIT_RE.search(f"{path.parent.name} / {path.stem}"))
     try:
         import mutagen
 
@@ -135,10 +173,21 @@ def read_local_tags(path: Path) -> tuple[str, str]:
         if mf:
             t = mf.get("title")
             a = mf.get("album")
+            ar = mf.get("artist") or mf.get("albumartist")
             if t and isinstance(t, list) and t[0]:
                 title = str(t[0]).strip()
             if a and isinstance(a, list) and a[0]:
                 album = str(a[0]).strip()
+            if ar and isinstance(ar, list) and ar[0]:
+                artist = str(ar[0]).strip()
+        if not is_clean and path.suffix.lower() in {".m4a", ".alac", ".mp4"}:
+            raw = mutagen.File(str(path), easy=False)
+            if raw is not None and raw.tags is not None:
+                rtng = raw.tags.get("rtng")
+                if rtng is not None:
+                    vals = list(rtng) if isinstance(rtng, (list, tuple)) else [rtng]
+                    if any(v == 2 for v in vals):
+                        is_clean = True
     except Exception:
         pass
 
@@ -146,6 +195,12 @@ def read_local_tags(path: Path) -> tuple[str, str]:
         title = _TRACK_PREFIX_RE.sub("", path.stem).strip()
     if not album:
         album = path.parent.name
+    return title, album, artist, is_clean
+
+
+def read_local_tags(path: Path) -> tuple[str, str]:
+    """Read (title, album) from audio tags via mutagen, falling back to filename."""
+    title, album, _, _ = read_local_meta(path)
     return title, album
 
 
@@ -157,12 +212,15 @@ def match_to_released_entry(
     title_index: dict[str, list[TrackEntry]] | None = None,
     base_title_index: dict[str, list[TrackEntry]] | None = None,
     artist_title_index: dict[str, list[TrackEntry]] | None = None,
+    artist: str = "",
+    is_clean: bool = False,
 ) -> TrackEntry | None:
     """Find the best matching Released sheet row for a local track."""
     norm_t = normalize_title(title)
     if not norm_t:
         return None
     norm_a = normalize_title(album)
+    norm_artist = clean_plain_text(artist)
 
     exact_src = (
         title_index.get(norm_t, ())
@@ -178,27 +236,40 @@ def match_to_released_entry(
             if normalize_title(_VER_BRACKET_RE.sub("", r.name)) == norm_t
         )
     )
+    artist_src = (
+        artist_title_index.get(norm_t, ())
+        if artist_title_index is not None
+        else (
+            r
+            for r in released_rows
+            if " - " in r.name
+            and normalize_title(_VER_BRACKET_RE.sub("", r.name.split(" - ", 1)[1]))
+            == norm_t
+        )
+    )
     seen_keys: set[int] = set()
     candidates: list[TrackEntry] = []
-    for r in (*exact_src, *base_src):
+    for r in (*exact_src, *base_src, *artist_src):
         key = r.sheet_row if r.sheet_row > 0 else id(r)
         if key not in seen_keys:
             seen_keys.add(key)
             candidates.append(r)
 
     if not candidates:
-        if artist_title_index is not None:
-            candidates = list(artist_title_index.get(norm_t, ()))
-        else:
-            for r in released_rows:
-                if " - " in r.name:
-                    _, right = r.name.split(" - ", 1)
-                    if normalize_title(_VER_BRACKET_RE.sub("", right)) == norm_t:
-                        candidates.append(r)
-    if not candidates:
         return None
 
-    def _candidate_rank(r: TrackEntry) -> tuple[int, int, int, int, int, int, int]:
+    if norm_artist:
+        artist_hits = [
+            r for r in candidates if _artist_match_score(r, norm_artist) > 0
+        ]
+        if artist_hits:
+            candidates = artist_hits
+
+    def _candidate_rank(
+        r: TrackEntry,
+    ) -> tuple[int, int, int, int, int, int, int, int]:
+        clean_row = _is_clean_row(r)
+        clean_pref = (1 if clean_row else 0) if is_clean else (0 if clean_row else 1)
         norm_era = normalize_title(r.era)
         exact_era = 1 if (norm_a and norm_era == norm_a) else 0
         q_low = (r.quality or "").strip().lower()
@@ -208,6 +279,7 @@ def match_to_released_entry(
         is_updated = 1 if r.track_type == "Updated Mix" else 0
         ver = _version_num(r.name)
         return (
+            clean_pref,
             is_streaming,
             exact_era,
             not_physical,
@@ -377,7 +449,27 @@ async def index_local_folders(
 
         for f in files:
             reason = is_custom_or_duplicate(f, sibling_stems, primary_ext)
-            title, album = read_local_tags(f)
+            title, album, artist, is_clean = read_local_meta(f)
+            matched: TrackEntry | None = None
+            if (
+                reason == "custom_or_non_official"
+                and is_clean
+                and not _has_other_custom_markers(f)
+            ):
+                clean_match = match_to_released_entry(
+                    title,
+                    album,
+                    released_rows,
+                    title_index=title_index,
+                    base_title_index=base_title_index,
+                    artist_title_index=artist_title_index,
+                    artist=artist,
+                    is_clean=True,
+                )
+                if clean_match is not None and _is_clean_row(clean_match):
+                    reason = None
+                    matched = clean_match
+
             if reason is not None:
                 skipped_custom += 1
                 items.append(
@@ -391,14 +483,17 @@ async def index_local_folders(
                 )
                 continue
 
-            matched = match_to_released_entry(
-                title,
-                album,
-                released_rows,
-                title_index=title_index,
-                base_title_index=base_title_index,
-                artist_title_index=artist_title_index,
-            )
+            if matched is None:
+                matched = match_to_released_entry(
+                    title,
+                    album,
+                    released_rows,
+                    title_index=title_index,
+                    base_title_index=base_title_index,
+                    artist_title_index=artist_title_index,
+                    artist=artist,
+                    is_clean=is_clean,
+                )
             if matched is not None:
                 if skip_leaked_exports and matched.sheet_row in leaked_protected_rows:
                     skipped_leaked += 1

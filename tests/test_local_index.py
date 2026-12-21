@@ -364,6 +364,91 @@ class TestLocalIndex(unittest.TestCase):
                 names = {r[0] for r in db.conn.execute("SELECT name FROM tracks WHERE status='indexed'").fetchall()}
                 self.assertEqual(names, {"Goat Emoji", "GoGo"})
 
+    def test_artist_disambiguation_and_clean_version_routing(self) -> None:
+        import asyncio
+        from unittest import mock
+        from tests.test_fingerprint import _make_song
+        from yeat_fp.local_index import index_local_folders
+
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["Rec. Era", "Rel. Era", "Name", "Notes", "Track Length", "Date", "Type", "Streaming", "Link(s)"])
+        w.writerow(["2 Alivë", "2 Alivë", "STFU", "Solo throwaway.", "2:10", "2022", "Throwaway", "SoundCloud", "https://soundcloud.com/stfu-solo"])
+        w.writerow(["2 Alivë", "2 Alivë", "CA$H Cartel, Brandon ThaKidd & Yeat - STFU\n(feat. Yeat)", "Feature.", "3:20", "2021", "Feature", "Yes", "https://open.spotify.com/track/stfu-feat"])
+        w.writerow(["ADL", "ADL", "Drake, Julia Wolf & Yeat - DOG HOUSE [V1]\n(feat. Yeat)", 'Clean version of "DOGHOUSE" with extra ad-libs.', "3:10", "2025", "Feature", "Yes", "https://open.spotify.com/track/dh1"])
+        w.writerow(["ADL", "ADL", "Drake, Julia Wolf & Yeat - DOG HOUSE [V2]\n(feat. Yeat)", "Explicit final mix.", "3:10", "2025", "Updated Mix", "Yes", "https://open.spotify.com/track/dh2"])
+        w.writerow(["Lyfë", "Lyfë", "Flawlëss", "EP track.", "2:56", "2022", "EP Track", "Yes", "https://open.spotify.com/track/flawless"])
+        rel_rows = parse_all_released_yeat_rows(buf.getvalue(), sheet_gid=RELEASED_SHEET_GID)
+
+        # Artist disambiguation
+        m_feat = match_to_released_entry(
+            "STFU",
+            "STFU",
+            rel_rows,
+            artist="CA$H Cartel & Brandon ThaKidd feat. Yeat",
+        )
+        self.assertIsNotNone(m_feat)
+        assert m_feat is not None
+        self.assertEqual(m_feat.name, "CA$H Cartel, Brandon ThaKidd & Yeat - STFU")
+
+        m_solo = match_to_released_entry("STFU", "STFU", rel_rows, artist="Yeat")
+        self.assertIsNotNone(m_solo)
+        assert m_solo is not None
+        self.assertEqual(m_solo.name, "STFU")
+
+        # Clean version routing
+        m_dh_exp = match_to_released_entry(
+            "DOG HOUSE", "DOG HOUSE", rel_rows, artist="Drake;Julia Wolf;Yeat", is_clean=False
+        )
+        m_dh_clean = match_to_released_entry(
+            "DOG HOUSE", "DOG HOUSE", rel_rows, artist="Drake;Julia Wolf;Yeat", is_clean=True
+        )
+        self.assertIsNotNone(m_dh_exp)
+        self.assertIsNotNone(m_dh_clean)
+        assert m_dh_exp is not None and m_dh_clean is not None
+        self.assertEqual(m_dh_exp.name, "Drake, Julia Wolf & Yeat - DOG HOUSE [V2]")
+        self.assertEqual(m_dh_clean.name, "Drake, Julia Wolf & Yeat - DOG HOUSE [V1]")
+
+        song = _make_song(seed=2026, duration_sec=8.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            db_path = root / "clean_routing.db"
+            exp_dir = root / "explicit"
+            clean_dir = root / "non explicit"
+            exp_dir.mkdir()
+            clean_dir.mkdir()
+            f_exp = exp_dir / "1. DOG HOUSE.m4a"
+            f_clean = clean_dir / "1. DOG HOUSE.m4a"
+            f_flawless_clean = clean_dir / "1. Flawlëss.m4a"
+            f_exp.write_bytes(b"exp")
+            f_clean.write_bytes(b"clean")
+            f_flawless_clean.write_bytes(b"flawless_clean")
+
+            with (
+                mock.patch("yeat_fp.local_index.fetch_all_released_yeat_rows", new=mock.AsyncMock(return_value=rel_rows)),
+                mock.patch("yeat_fp.local_index.fetch_unreleased_tracks", new=mock.AsyncMock(return_value=SheetParseResult([], [], [], 0, []))),
+                mock.patch("yeat_fp.local_index.decode_audio_to_pcm", return_value=(song, 8.0)),
+            ):
+                summary = asyncio.run(
+                    index_local_folders(
+                        [root],
+                        db_path=db_path,
+                        recursive=True,
+                        skip_leaked_exports=False,
+                        rebuild_index=False,
+                    )
+                )
+
+            self.assertEqual(summary.skipped_custom, 1)
+            self.assertEqual(summary.newly_indexed, 2)
+            by_name = {it.file_path.parent.name + "/" + it.file_path.name: it for it in summary.items}
+            self.assertEqual(by_name["non explicit/1. Flawlëss.m4a"].skipped_reason, "custom_or_non_official")
+            self.assertIsNone(by_name["non explicit/1. DOG HOUSE.m4a"].skipped_reason)
+            assert by_name["non explicit/1. DOG HOUSE.m4a"].entry is not None
+            self.assertEqual(by_name["non explicit/1. DOG HOUSE.m4a"].entry.name, "Drake, Julia Wolf & Yeat - DOG HOUSE [V1]")
+            assert by_name["explicit/1. DOG HOUSE.m4a"].entry is not None
+            self.assertEqual(by_name["explicit/1. DOG HOUSE.m4a"].entry.name, "Drake, Julia Wolf & Yeat - DOG HOUSE [V2]")
+
 
 if __name__ == "__main__":
     unittest.main()
