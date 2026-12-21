@@ -2634,7 +2634,22 @@ function renderTimelineResult(restoreFocusSelector = null) {
       announce(`Showing segment ${i + 1}: ${rangeLabel}`);
     };
 
-    const segChildren = widthPct > 10 ? [el("span", { className: "timeline-seg-label", textContent: title })] : [];
+    const segDur = Math.max(0.01, seg.end_sec - seg.start_sec);
+    let leftOvSec = 0;
+    let rightOvSec = 0;
+    for (const ov of overlaps) {
+      if (ov.start_sec <= seg.start_sec + 0.05 && ov.end_sec > seg.start_sec) {
+        leftOvSec = Math.max(leftOvSec, Math.min(seg.end_sec, ov.end_sec) - seg.start_sec);
+      }
+      if (ov.end_sec >= seg.end_sec - 0.05 && ov.start_sec < seg.end_sec) {
+        rightOvSec = Math.max(rightOvSec, seg.end_sec - Math.max(seg.start_sec, ov.start_sec));
+      }
+    }
+    const unoccludedSec = Math.max(0, segDur - leftOvSec - rightOvSec);
+    const unoccludedPct = (unoccludedSec / totalDur) * 100;
+    const padLeftPct = Math.min(48, (leftOvSec / segDur) * 100);
+    const padRightPct = Math.min(48, (rightOvSec / segDur) * 100);
+    const segChildren = unoccludedPct >= 9.5 ? [el("span", { className: "timeline-seg-label", textContent: title })] : [];
     bar.appendChild(
       el(
         "button",
@@ -2642,7 +2657,7 @@ function renderTimelineResult(restoreFocusSelector = null) {
           type: "button",
           tabindex: widthPct < 4 ? "-1" : undefined,
           className: `timeline-seg-block${i === idx ? " on" : ""}`,
-          style: `left:calc(${leftPct}% + 2px);width:max(6px, calc(${widthPct}% - 4px));--seg-rgb:${rgbStr};--seg-accent:${pal.accent};--seg-tint:${pal.tint}`,
+          style: `left:calc(${leftPct}% + 2px);width:max(6px, calc(${widthPct}% - 4px));--seg-rgb:${rgbStr};--seg-accent:${pal.accent};--seg-tint:${pal.tint};--seg-pad-l:calc(${padLeftPct.toFixed(1)}% + 8px);--seg-pad-r:calc(${padRightPct.toFixed(1)}% + 8px)`,
           title: `${startTxt} – ${endTxt}: ${title}`,
           "aria-label": rangeLabel,
           "aria-pressed": String(i === idx),
@@ -2687,9 +2702,9 @@ function renderTimelineResult(restoreFocusSelector = null) {
     if (allRgbs.length === 2) {
       const a = allRgbs[0];
       const b = allRgbs[1];
-      ovBg = `linear-gradient(90deg, rgba(${a.join(",")}, 0.22) 0%, rgba(${mix.join(",")}, 0.36) 50%, rgba(${b.join(",")}, 0.22) 100%)`;
+      ovBg = `linear-gradient(90deg, rgba(${a.join(",")}, 0.30) 0%, rgba(${mix.join(",")}, 0.48) 50%, rgba(${b.join(",")}, 0.30) 100%)`;
     } else {
-      ovBg = `linear-gradient(90deg, rgba(${mix.join(",")}, 0.34), rgba(${mix.join(",")}, 0.34))`;
+      ovBg = `linear-gradient(90deg, rgba(${mix.join(",")}, 0.42), rgba(${mix.join(",")}, 0.42))`;
     }
     bar.appendChild(
       el("div", {
