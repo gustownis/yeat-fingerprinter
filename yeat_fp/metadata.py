@@ -19,7 +19,7 @@ _LEADING_TIER_RE = re.compile(r"^[\s\uFE0F\u200D]*([🏆⭐✨]+)\s*")
 _LEADING_DECOR_RE = re.compile(r"^[^\w?#$!(.\"'`]+")
 _PAREN_GROUP_RE = re.compile(r"\(([^()]*)\)")
 _FEAT_PAREN_RE = re.compile(r"^(?:feat\.?|ft\.?|with)\s+(.+)$", re.IGNORECASE)
-_PROD_PAREN_RE = re.compile(r"^prod\.?\s*(?:by\s+)?(.+)$", re.IGNORECASE)
+_PROD_PAREN_RE = re.compile(r"^prod(?:\.\s*|\s+)(?:by\s+)?(.+)$", re.IGNORECASE)
 _UNTITLED_RE = re.compile(r"^\?\?\?")
 _FILENAME_LINE_RE = re.compile(
     r"^(OG Filename|Alternate Filename|Possible OG Filename|Digital Download Filename)"

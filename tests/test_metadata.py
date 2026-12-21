@@ -16,6 +16,14 @@ from yeat_fp.metadata import (
 
 
 class TestMetadata(unittest.TestCase):
+    def test_only_a_prod_credit_counts_as_a_producer(self) -> None:
+        for credit in ("prod. X", "prod.X", "prod X", "Prod. by X", "prod by X", "prod.by X"):
+            parsed = parse_name_cell(f"Song\n({credit})")
+            self.assertEqual((parsed["producers"], parsed["alt_names"]), (["X"], []), credit)
+        for other in ("Prodigy Remix", "Prodigal Son"):
+            parsed = parse_name_cell(f"Song\n({other})")
+            self.assertEqual((parsed["producers"], parsed["alt_names"]), ([], [other]), other)
+
     def test_parse_name_cell_variants(self) -> None:
         solo = parse_name_cell("🏆 Are you serious\n(prod. DKanee & BenjiCold)\n(Siri, hello, Serious)")
         self.assertEqual(solo["tier_badge"], "Grail")
