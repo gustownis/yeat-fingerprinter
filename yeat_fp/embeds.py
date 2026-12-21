@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 from pathlib import Path
@@ -227,10 +228,10 @@ async def resolve_url_embed(
     clean = normalize_input_url(raw_url)
     if not clean:
         raise ValueError("URL is required.")
-    validate_public_http_url(clean)
+    await asyncio.to_thread(validate_public_http_url, clean)
 
     async def _guard_request(request: httpx.Request) -> None:
-        validate_public_http_url(str(request.url))
+        await asyncio.to_thread(validate_public_http_url, str(request.url))
 
     owns_client = client is None
     http = client or httpx.AsyncClient(
@@ -244,7 +245,7 @@ async def resolve_url_embed(
         canonical = _clean_canonical_url(
             await _expand_short_url(http, clean) if _is_short_link(clean) else clean
         )
-        validate_public_http_url(canonical)
+        await asyncio.to_thread(validate_public_http_url, canonical)
         parsed = urlparse(canonical)
         host = _strip_www(parsed.hostname or "")
 

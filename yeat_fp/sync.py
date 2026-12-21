@@ -931,7 +931,7 @@ async def sync_sheet(
                     "current_name": "",
                 }
             )
-            db.build_fast_index()
+            await asyncio.to_thread(db.build_fast_index)
     finally:
         if owns_db:
             db.close()
@@ -1272,7 +1272,7 @@ async def upgrade_released_previews(
 
         _flush_batch()
         if not dry_run and (upgraded_previews + rescued_failed + rescued_unlinked) > 0:
-            db.build_fast_index()
+            await asyncio.to_thread(db.build_fast_index)
     finally:
         db.close()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 import threading
 import time
@@ -1303,8 +1304,8 @@ class YeatFingerprinter:
         pcm, dur = await download_url_to_pcm(
             url, max_seconds=max_seconds, start_sec=clean_start
         )
-        resp = self._identify_pcm(
-            pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
+        resp = await asyncio.to_thread(
+            self._identify_pcm, pcm, dur, top_k, speed_search=speed_search, pitch_search=pitch_search
         )
         resp.start_sec = clean_start
         if clean_start > 0.0:
@@ -1381,8 +1382,8 @@ class YeatFingerprinter:
             start_sec=clean_start,
             decode_timeout=FFMPEG_INDEX_TIMEOUT_SEC,
         )
-        tl = self.identify_timeline_pcm(
-            pcm, dur, speed_search=speed_search, pitch_search=pitch_search
+        tl = await asyncio.to_thread(
+            self.identify_timeline_pcm, pcm, dur, speed_search=speed_search, pitch_search=pitch_search
         )
         tl.start_sec = clean_start
         if clean_start > 0.0:
