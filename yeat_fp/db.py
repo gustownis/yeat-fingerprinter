@@ -1774,6 +1774,11 @@ class FingerprintDB:
         if not track_ids:
             return
         with self._lock, self.conn:
+            self._delete_fingerprints_in_tx(track_ids)
+
+    def _delete_fingerprints_in_tx(self, track_ids: set[int]) -> None:
+        """Body of delete_fingerprints_bulk for callers that already hold the lock and transaction."""
+        if track_ids:
             self._release_fast_index()
             self.conn.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS _del_fp_ids (id INTEGER PRIMARY KEY)"

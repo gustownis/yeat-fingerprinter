@@ -954,10 +954,7 @@ async def upgrade_released_previews(
     resolved_db = get_db_path(db_path)
     out_console = console or Console()
 
-    owns_db = db is None
-    if db is None:
-        db = FingerprintDB(resolved_db)
-    was_cancelled = False
+    db = FingerprintDB(resolved_db)
     try:
         with db._lock:
             sql = (
@@ -1082,9 +1079,10 @@ async def upgrade_released_previews(
 
             if existing_items:
                 ids = {int(c["id"]) for c, _, _, _ in existing_items}
-                db.delete_fingerprints_bulk(ids)
                 now = datetime.now(timezone.utc).isoformat()
                 with db._lock, db.conn:
+                    # Same transaction as the inserts, so a crash can't leave tracks without audio.
+                    db._delete_fingerprints_in_tx(ids)
                     for c, dur_sec, lms, meta in existing_items:
                         tid = int(c["id"])
                         packed = list({(h, (tid << 16) | (t & 0xFFFF)) for h, t in lms})
