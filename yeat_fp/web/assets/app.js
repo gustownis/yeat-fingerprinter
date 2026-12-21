@@ -36,6 +36,7 @@ const state = {
   lastUrl: "",
   lastMode: null, // "file" | "url"
   lastScanOpts: null, // { timeline, speed, pitch }
+  timestampSource: null, // file or URL the current "Start at" value was last used on
   identifyAbort: null,
   localAudioUrl: null,
   embedVisible: true,
@@ -2784,6 +2785,8 @@ function pushHistory(label, type, payload) {
     type,
     sourceKind: state.lastMode,
     sourceUrl: state.lastMode === "url" ? state.lastUrl : "",
+    sourceFile: state.lastMode === "file" ? state.lastFile : null,
+    scanOpts: state.lastScanOpts,
     embedInfo: state.lastMode === "url" ? state.lastEmbedInfo : null,
     payload,
     summary,
@@ -2810,6 +2813,7 @@ function renderHistory() {
             type: "button",
             "aria-current": idx === state.activeHistoryIdx ? "true" : undefined,
             onClick: () => {
+              cancelActiveScan(false);
               state.activeHistoryIdx = idx;
               els.identifyError.hidden = true;
               if (item.sourceKind === "url") {
@@ -2822,7 +2826,12 @@ function renderHistory() {
                 } else if (state.lastUrl) {
                   loadUrlEmbed(state.lastUrl, 0, null);
                 }
+              } else if (item.sourceFile) {
+                showFileClip(item.sourceFile, item.label, fmtBytes(item.sourceFile.size));
               }
+              els.clipBar.hidden = false;
+              state.lastScanOpts = item.scanOpts;
+              syncRescanVisibility();
               if (item.type === "timeline") {
                 state.activeMatchResponse = null;
                 state.activeTimelineResponse = item.payload;
@@ -3427,15 +3436,53 @@ function cancelActiveScan(announceCancel = true) {
   }
 }
 
+function showFileClip(file, name, meta) {
+  revokeLocalAudio();
+  state.lastFile = file;
+  state.lastUrl = "";
+  state.lastMode = "file";
+  state.localAudioUrl = URL.createObjectURL(file);
+  els.localAudio.src = state.localAudioUrl;
+  els.localAudio.hidden = false;
+  els.clipName.textContent = name;
+  els.clipMeta.textContent = meta;
+  els.clipBar.hidden = false;
+  updateScanHereButton();
+}
+
 async function runIdentifyRequest({ file = null, url = "" }) {
+  const source = file || url;
+  if (state.timestampSource && state.timestampSource !== source) {
+    els.optTimestamp.value = "";
+    syncTimestampInputWidth();
+  }
   const opts = currentScanOpts();
   if (!Number.isFinite(opts.startSec)) {
+    if (source !== (state.lastFile || state.lastUrl)) {
+      // Load the new clip anyway, so fixing the time scans this one and not the previous one.
+      cancelActiveScan(false);
+      els.resultArea.hidden = true;
+      state.activeMatchResponse = null;
+      state.activeTimelineResponse = null;
+      if (file) {
+        showFileClip(file, file.name, fmtBytes(file.size));
+      } else {
+        revokeLocalAudio();
+        state.lastFile = null;
+        state.lastUrl = url;
+        state.lastMode = "url";
+        els.clipName.textContent = url;
+        els.clipMeta.textContent = "";
+        els.clipBar.hidden = false;
+      }
+    }
     els.optTimestamp.setAttribute("aria-invalid", "true");
     showToast("Invalid Start at timestamp. Use seconds (e.g. 45) or mm:ss (e.g. 1:30).", "err");
     els.optTimestamp.focus();
     return;
   }
   els.optTimestamp.removeAttribute("aria-invalid");
+  state.timestampSource = els.optTimestamp.value ? source : null;
 
   cancelActiveScan(false);
   clearUrlHint();
@@ -4535,6 +4582,7 @@ els.urlForm.addEventListener("submit", (e) => {
 });
 
 els.optTimestamp.addEventListener("input", () => {
+  state.timestampSource = null;
   els.optTimestamp.removeAttribute("aria-invalid");
   syncTimestampInputWidth();
   syncRescanVisibility();
