@@ -47,6 +47,7 @@ from .sheet import (
     SheetParseResult,
     TrackEntry,
     _clean_plain_text,
+    _extract_version_num,
     extract_imgur_code,
     extract_pillows_id,
     fetch_all_released_yeat_rows,
@@ -549,6 +550,11 @@ async def sync_sheet(
                             _norm_clean_title(dr["name"] or ""),
                         )
                         target = unique_t4_base.get(k4b)
+                        if target is not None:
+                            old_ver = _extract_version_num(dr["name"] or "")
+                            new_ver = _extract_version_num(target.name)
+                            if old_ver and new_ver and old_ver != new_ver:
+                                target = None
 
                     if target is None:
                         # Its row number now belongs to another song: free it, or that song

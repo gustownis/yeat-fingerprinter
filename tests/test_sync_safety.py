@@ -71,3 +71,16 @@ def test_local_rip_of_a_removed_song_is_never_pruned(tmp_path):
     for _ in range(3):
         run_sync(db, [], [released("Alpha", link(1)), released("Delta", link(4))])
     assert {"Alpha", "Bravo", "Delta"} <= set(tracks(db))
+
+
+def test_removed_v2_row_does_not_overwrite_v1(tmp_path):
+    db = tmp_path / "t.db"
+    rows = [released("Hi", link(9)), released("Song [V1]", link(1))]
+    run_sync(db, [], rows)
+    v2 = released_entry("Song [V2]", "local:v2", 4, typ="Updated Mix")
+    with FingerprintDB(db) as d:
+        d.upsert_indexed_track(v2, "local_rip", 150.0, [(1, 1)])
+    run_sync(db, [], rows)
+    found = tracks(db)
+    assert found["Song [V1]"]["download_source"] == "pillows_get"
+    assert found["Song [V2]"]["download_source"] == "local_rip"
