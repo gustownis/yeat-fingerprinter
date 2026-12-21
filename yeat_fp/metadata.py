@@ -464,6 +464,8 @@ def _build_download_label(
                 return lbl
         avail = str(track_dict.get("available_length") or "").strip()
         qual = str(track_dict.get("quality") or "").strip()
+        if qual.lower() == "physical release":
+            return "Physical Release Rip"
         parts: list[str] = []
         if avail and avail.lower() != "released":
             parts.append(avail)
@@ -532,6 +534,7 @@ def enrich_track_payload(
     sibling_clips: list[dict[str, Any]] | None = None,
     leaked_master: dict[str, Any] | None = None,
     linked_release: dict[str, Any] | None = None,
+    linked_releases: list[dict[str, Any]] | None = None,
     related_unreleased: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return a shallow copy of track_dict enriched with a structured 'parsed' block."""
@@ -635,7 +638,16 @@ def enrich_track_payload(
             out, has_own_direct=has_own_direct, leaked_master=active_master
         ),
         "leaked_master": active_master,
-        "linked_release": linked_release,
+        "linked_release": (
+            linked_releases[0]
+            if linked_releases
+            else linked_release
+        ),
+        "linked_releases": (
+            list(linked_releases)
+            if linked_releases
+            else ([linked_release] if linked_release else [])
+        ),
         "related_unreleased": list(related_unreleased or []),
         "clips": clips_payload,
     }

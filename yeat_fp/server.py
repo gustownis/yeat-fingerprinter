@@ -871,11 +871,11 @@ def create_app(
         by_skey: dict[str, dict[str, Any]],
         *,
         sheet_id: str | None = None,
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         catalog_by_row: dict[tuple[str, int], TrackEntry] = state.get("tracker_catalog_by_row") or {}
         links_map: dict[str, Any] = state.get("tracker_links") or {}
         if not catalog_by_row or not links_map or sheet_row <= 0:
-            return None, []
+            return [], []
         sid = sheet_id or get_sheet_id()
 
         def _entry_summary(
@@ -933,22 +933,25 @@ def create_app(
                         exact_audio=bool(it.get("exact_audio")),
                     )
                 )
-            return None, out_unrel
+            return [], out_unrel
 
-        lk = (links_map.get("unrel_to_rel") or {}).get(sheet_row)
-        if not lk:
-            return None, []
-        r_entry = catalog_by_row.get(("Released", int(lk["rel_row"])))
-        if r_entry is None:
-            return None, []
-        return (
-            _entry_summary(
-                r_entry,
-                relation=str(lk.get("relation") or "alt_version"),
-                exact_audio=bool(lk.get("exact_audio")),
-            ),
-            [],
-        )
+        lk_list = (links_map.get("unrel_to_rels") or {}).get(sheet_row)
+        if not lk_list:
+            single = (links_map.get("unrel_to_rel") or {}).get(sheet_row)
+            lk_list = [single] if single else []
+        out_rels: list[dict[str, Any]] = []
+        for lk in lk_list:
+            r_entry = catalog_by_row.get(("Released", int(lk["rel_row"])))
+            if r_entry is None:
+                continue
+            out_rels.append(
+                _entry_summary(
+                    r_entry,
+                    relation=str(lk.get("relation") or "alt_version"),
+                    exact_audio=bool(lk.get("exact_audio")),
+                )
+            )
+        return out_rels, []
 
     def _match_catalog_entry(
         entry: TrackEntry,
@@ -1004,7 +1007,7 @@ def create_app(
         db_state, in_db, can_fetch, linked_tid, same_audio = _classify_catalog_entry(
             entry, by_row, by_skey, links_map
         )
-        linked_release, related_unreleased = _build_link_payloads_for_row(
+        linked_releases, related_unreleased = _build_link_payloads_for_row(
             etab, entry.sheet_row, by_row, by_skey, sheet_id=sheet_id
         )
         q_note = ""
@@ -1050,7 +1053,8 @@ def create_app(
         }
         enriched = enrich_track_payload(
             payload,
-            linked_release=linked_release,
+            linked_release=linked_releases[0] if linked_releases else None,
+            linked_releases=linked_releases,
             related_unreleased=related_unreleased,
         )
         if db_state == "linked_in_db" and same_audio and linked_tid > 0:
@@ -1133,12 +1137,12 @@ def create_app(
         link_count = int(track_dict.get("link_count") or 1)
         siblings = fp.db.get_group_clips(gkey) if (gkey and link_count > 1) else []
         leaked_master = state["leaked_masters"].get(tid) if tid else None
-        linked_release: dict[str, Any] | None = None
+        linked_releases: list[dict[str, Any]] = []
         related_unreleased: list[dict[str, Any]] = []
         if state.get("tracker_catalog_by_row") and state.get("tracker_links"):
             if by_row is None or by_skey is None:
                 by_row, by_skey = fp.db.list_indexed_lookup()
-            linked_release, related_unreleased = _build_link_payloads_for_row(
+            linked_releases, related_unreleased = _build_link_payloads_for_row(
                 str(track_dict.get("sheet_tab") or "Unreleased"),
                 int(track_dict.get("sheet_row") or 0),
                 by_row,
@@ -1148,7 +1152,8 @@ def create_app(
             track_dict,
             sibling_clips=siblings,
             leaked_master=leaked_master,
-            linked_release=linked_release,
+            linked_release=linked_releases[0] if linked_releases else None,
+            linked_releases=linked_releases,
             related_unreleased=related_unreleased,
         )
 
@@ -1319,7 +1324,7 @@ def create_app(
                 )
                 lm = state["leaked_masters"].get(tid) if tid else None
                 overlaid = _overlay_live_catalog_metadata(primary)
-                linked_release, related_unreleased = _build_link_payloads_for_row(
+                linked_releases, related_unreleased = _build_link_payloads_for_row(
                     str(overlaid.get("sheet_tab") or "Unreleased"),
                     int(overlaid.get("sheet_row") or 0),
                     by_row,
@@ -1330,7 +1335,8 @@ def create_app(
                     overlaid,
                     sibling_clips=merged_clips,
                     leaked_master=lm,
-                    linked_release=linked_release,
+                    linked_release=linked_releases[0] if linked_releases else None,
+                    linked_releases=linked_releases,
                     related_unreleased=related_unreleased,
                 )
                 enriched["db_state"] = "in_db"

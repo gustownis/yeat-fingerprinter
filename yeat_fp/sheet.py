@@ -1301,9 +1301,20 @@ def build_tracker_link_maps(
     }
 
     rel_by_direct_key: dict[str, TrackEntry] = {}
+    rel_groups_raw: dict[tuple[str, str, str], list[TrackEntry]] = {}
     for r in rel_rows:
         for sk in _entry_direct_source_keys(r):
             rel_by_direct_key.setdefault(sk, r)
+        art, base_title = _split_artist_prefix(r.name or "")
+        if base_title:
+            gkey = (_clean_title_for_match(r.era or ""), art, base_title)
+            rel_groups_raw.setdefault(gkey, []).append(r)
+    rel_siblings_by_row: dict[int, list[TrackEntry]] = {}
+    for grp in rel_groups_raw.values():
+        if len(grp) > 1:
+            grp_sorted = sorted(grp, key=lambda x: x.sheet_row)
+            for member in grp_sorted:
+                rel_siblings_by_row[member.sheet_row] = grp_sorted
     if db_by_source_key:
         for sk, info in db_by_source_key.items():
             if str(info.get("sheet_tab") or "").lower() != "released":
@@ -1313,6 +1324,7 @@ def build_tracker_link_maps(
                 rel_by_direct_key.setdefault(sk, rel_by_row[r_row])
 
     unrel_to_rel: dict[int, dict[str, Any]] = {}
+    unrel_to_rels: dict[int, list[dict[str, Any]]] = {}
     rel_to_unrel: dict[int, list[dict[str, Any]]] = {}
 
     def _record(
@@ -1324,21 +1336,52 @@ def build_tracker_link_maps(
         matched_source_key: str = "",
         unavailable: bool = False,
     ) -> None:
-        unrel_to_rel[u.sheet_row] = {
+        primary_link = {
             "rel_row": r.sheet_row,
             "relation": relation,
             "exact_audio": exact_audio,
             "matched_source_key": matched_source_key,
         }
-        rel_to_unrel.setdefault(r.sheet_row, []).append(
-            {
-                "unrel_row": u.sheet_row,
-                "relation": relation,
-                "exact_audio": exact_audio,
-                "matched_source_key": matched_source_key,
-                "unavailable": unavailable,
-            }
-        )
+        unrel_to_rel[u.sheet_row] = primary_link
+        u_list = unrel_to_rels.setdefault(u.sheet_row, [])
+        if not any(it["rel_row"] == r.sheet_row for it in u_list):
+            u_list.append(primary_link)
+        r_list = rel_to_unrel.setdefault(r.sheet_row, [])
+        if not any(it["unrel_row"] == u.sheet_row for it in r_list):
+            r_list.append(
+                {
+                    "unrel_row": u.sheet_row,
+                    "relation": relation,
+                    "exact_audio": exact_audio,
+                    "matched_source_key": matched_source_key,
+                    "unavailable": unavailable,
+                }
+            )
+        siblings = rel_siblings_by_row.get(r.sheet_row) or []
+        for sib in siblings:
+            if sib.sheet_row == r.sheet_row:
+                continue
+            if not any(it["rel_row"] == sib.sheet_row for it in u_list):
+                u_list.append(
+                    {
+                        "rel_row": sib.sheet_row,
+                        "relation": "alt_version",
+                        "exact_audio": False,
+                        "matched_source_key": "",
+                    }
+                )
+            if relation == "alt_version":
+                sib_list = rel_to_unrel.setdefault(sib.sheet_row, [])
+                if not any(it["unrel_row"] == u.sheet_row for it in sib_list):
+                    sib_list.append(
+                        {
+                            "unrel_row": u.sheet_row,
+                            "relation": "alt_version",
+                            "exact_audio": False,
+                            "matched_source_key": "",
+                            "unavailable": unavailable,
+                        }
+                    )
 
     for u in unrel_rows:
         tt_low = (u.track_type or "").strip().lower()
@@ -1474,7 +1517,16 @@ def build_tracker_link_maps(
             )
         )
 
-    return {"unrel_to_rel": unrel_to_rel, "rel_to_unrel": rel_to_unrel}
+    for items in unrel_to_rels.values():
+        items.sort(
+            key=lambda it: (0 if it["exact_audio"] else 1, int(it["rel_row"]))
+        )
+
+    return {
+        "unrel_to_rel": unrel_to_rel,
+        "unrel_to_rels": unrel_to_rels,
+        "rel_to_unrel": rel_to_unrel,
+    }
 
 
 async def fetch_all_unreleased_yeat_rows(

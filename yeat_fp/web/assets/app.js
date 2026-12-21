@@ -1402,9 +1402,11 @@ function buildPreviewPlayer(track, matchTimeSec, totalDurHint, mode = "identify"
   const pauseLabel = mode === "search" ? "Pause tracker audio preview" : "Pause matched track preview";
   const defaultCaption = track.parsed?.leaked_master
     ? `Preview via ${track.parsed.leaked_master.label}`
-    : mode === "search"
-      ? "Tracker audio preview"
-      : "Matched tracker audio preview";
+    : track.parsed?.download_label === "Physical Release Rip"
+      ? "Preview via Physical Release Rip"
+      : mode === "search"
+        ? "Tracker audio preview"
+        : "Matched tracker audio preview";
 
   const playBtn = el(
     "button",
@@ -2250,48 +2252,62 @@ function renderTrackCard(track, opts = {}) {
   }
 
   // Bidirectional Unreleased <-> Released cross-links
-  if (p.linked_release) {
-    const lr = p.linked_release;
-    const lrSub = [
-      formatCompactEra(lr),
-      `Released #${lr.sheet_row}`,
-      lr.track_type || null,
-    ].filter(Boolean);
-    const lrBtn = el(
-      "button",
-      {
-        type: "button",
-        className: "related-track-btn",
-        onClick: () =>
-          openTrackerEntry("Released", lr.sheet_row, Number(lr.track_id || 0), {
-            switchToSearch: mode !== "search",
-          }),
-      },
-      [
-        makeCoverElement(lr.cover_url, lr.era, "search-row-art", "search-row-mono", ""),
-        el("div", { className: "related-track-copy" }, [
-          el("span", { className: "related-track-title", textContent: lr.name }),
-          el("span", { className: "related-track-sub", textContent: lrSub.join(" · ") }),
-        ]),
-        el("div", { className: "related-track-badges" }, [
-          lr.exact_audio
-            ? el("span", { className: "source-chip", textContent: "Same Audio" })
-            : null,
-          makeDbStatusChip(lr),
-          el("span", { className: "pill released", textContent: "Open" }),
-        ]),
-      ]
-    );
+  const linkedReleases =
+    Array.isArray(p.linked_releases) && p.linked_releases.length > 0
+      ? p.linked_releases
+      : p.linked_release
+        ? [p.linked_release]
+        : [];
+  if (linkedReleases.length > 0) {
+    const lrList = el("ul", { className: "related-tracks-list" });
+    for (const lr of linkedReleases) {
+      const lrSub = [
+        formatCompactEra(lr),
+        `Released #${lr.sheet_row}`,
+        lr.track_type || null,
+        String(lr.quality || "").toLowerCase() === "physical release"
+          ? "Physical Release"
+          : null,
+      ].filter(Boolean);
+      const lrBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "related-track-btn",
+          onClick: () =>
+            openTrackerEntry("Released", lr.sheet_row, Number(lr.track_id || 0), {
+              switchToSearch: mode !== "search",
+            }),
+        },
+        [
+          makeCoverElement(lr.cover_url, lr.era, "search-row-art", "search-row-mono", ""),
+          el("div", { className: "related-track-copy" }, [
+            el("span", { className: "related-track-title", textContent: lr.name }),
+            el("span", { className: "related-track-sub", textContent: lrSub.join(" · ") }),
+          ]),
+          el("div", { className: "related-track-badges" }, [
+            lr.exact_audio
+              ? el("span", { className: "source-chip", textContent: "Same Audio" })
+              : null,
+            makeDbStatusChip(lr),
+            el("span", { className: "pill released", textContent: "Open" }),
+          ]),
+        ]
+      );
+      lrList.appendChild(el("li", {}, [lrBtn]));
+    }
+    const lrHeading =
+      linkedReleases.length === 1
+        ? dbState === "linked_in_db"
+          ? "Indexed via Released Track"
+          : "Linked Released Track"
+        : `Linked Released Tracks (${linkedReleases.length})`;
     panelWrap.appendChild(
       el("section", { className: "related-tracks-box" }, [
         el("div", { className: "related-tracks-head" }, [
-          el("h3", {
-            className: "section-title",
-            textContent:
-              dbState === "linked_in_db" ? "Indexed via Released Track" : "Linked Released Track",
-          }),
+          el("h3", { className: "section-title", textContent: lrHeading }),
         ]),
-        el("ul", { className: "related-tracks-list" }, [el("li", {}, [lrBtn])]),
+        lrList,
       ])
     );
   }

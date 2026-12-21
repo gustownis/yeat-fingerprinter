@@ -1465,6 +1465,7 @@ class TestSheetFilter(unittest.TestCase):
             all_urls=["https://pillows.su/f/" + "6" * 32],
         )
         links = build_tracker_link_maps([og_unrel, og_nvr, og_otl], rel_rows)
+        pio_v1_row = next(r.sheet_row for r in rel_rows if r.name == "PUT IT ONG [V1]")
         pio_v2_row = next(r.sheet_row for r in rel_rows if r.name == "PUT IT ONG [V2]")
         nvr_row = next(r.sheet_row for r in rel_rows if r.name == "Nvr again")
         otl_row = next(r.sheet_row for r in rel_rows if r.name == "On tha linë")
@@ -1472,6 +1473,12 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual(links["unrel_to_rel"][1534]["rel_row"], pio_v2_row)
         self.assertEqual(links["unrel_to_rel"][1534]["relation"], "alt_version")
         self.assertFalse(links["unrel_to_rel"][1534]["exact_audio"])
+        # Multi-version Released fan-out includes both [V1] and [V2]
+        self.assertEqual(
+            [x["rel_row"] for x in links["unrel_to_rels"][1534]],
+            [pio_v1_row, pio_v2_row],
+        )
+        self.assertTrue(all(x["relation"] == "alt_version" and not x["exact_audio"] for x in links["unrel_to_rels"][1534]))
 
         self.assertEqual(links["unrel_to_rel"][1422]["rel_row"], nvr_row)
         self.assertEqual(links["unrel_to_rel"][1422]["relation"], "alt_version")
@@ -1481,9 +1488,40 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual(links["unrel_to_rel"][1423]["relation"], "alt_version")
         self.assertFalse(links["unrel_to_rel"][1423]["exact_audio"])
 
+        self.assertEqual(links["rel_to_unrel"][pio_v1_row][0]["unrel_row"], 1534)
         self.assertEqual(links["rel_to_unrel"][pio_v2_row][0]["unrel_row"], 1534)
         self.assertEqual(links["rel_to_unrel"][nvr_row][0]["unrel_row"], 1422)
         self.assertEqual(links["rel_to_unrel"][otl_row][0]["unrel_row"], 1423)
+
+        # Physical Release download label + master override
+        from yeat_fp.metadata import enrich_track_payload
+
+        phys_payload = {
+            "sheet_tab": "Released",
+            "name": "PUT IT ONG [V1]",
+            "era": "DANGEROUS SUMMER",
+            "available_length": "Released",
+            "quality": "Physical Release",
+            "primary_url": "https://pillows.su/f/" + "4" * 32,
+            "all_urls": ["https://pillows.su/f/" + "4" * 32],
+        }
+        self.assertEqual(
+            enrich_track_payload(phys_payload)["parsed"]["download_label"],
+            "Physical Release Rip",
+        )
+        self.assertEqual(
+            enrich_track_payload(
+                phys_payload,
+                leaked_master={
+                    "same_audio": True,
+                    "track_type": "Master",
+                    "quality": "Lossless",
+                    "url": "https://pillows.su/f/" + "4" * 32,
+                    "all_urls": ["https://pillows.su/f/" + "4" * 32],
+                },
+            )["parsed"]["download_label"],
+            "Master · Lossless",
+        )
 
     def test_select_best_pillows_urls_prefers_lossless_and_og_filename(self) -> None:
         import asyncio
