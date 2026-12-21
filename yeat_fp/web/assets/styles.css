@@ -2461,7 +2461,7 @@ button, input, select { font: inherit; color: inherit; }
   .tab { min-height: 44px; padding: 10px 0; }
   .check { min-height: 44px; }
   .timestamp-field { min-height: 44px; }
-  .timestamp-field input { min-height: 44px; min-width: 7ch; }
+  .timestamp-field input { min-height: 44px; min-width: 7ch; font-size: 16px; } /* iOS zooms in on anything smaller */
   .chip { min-height: 44px; padding: 8px 13px; }
   .chip.small-chip { min-height: 44px; padding: 8px 12px; font-size: 0.82rem; }
   .btn.small { min-height: 44px; padding: 8px 14px; }
@@ -2517,17 +2517,14 @@ button, input, select { font: inherit; color: inherit; }
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     width: 100%;
     gap: 4px;
-    overflow-x: auto;
-    scrollbar-width: none;
   }
-  .options-controls::-webkit-scrollbar { display: none; }
   .options-row .check { min-height: 30px; font-size: 0.72rem; gap: 4px; white-space: nowrap; flex-shrink: 0; }
   .options-row .check input { width: 14px; height: 14px; }
-  .options-row .timestamp-field { min-height: 30px; font-size: 0.72rem; gap: 4px; white-space: nowrap; flex-shrink: 0; }
-  .options-row .timestamp-field input { min-height: 26px; padding: 2px 4px; font-size: 0.72rem; width: 4.4ch; min-width: 4.4ch; }
+  .options-row .timestamp-field { flex: 1 0 100%; gap: 10px; }
+  .options-row .timestamp-field input { width: 9ch; min-width: 9ch; }
   .options-help { font-size: 0.76rem; }
   .result-top { gap: 12px; }
   .cover-wrap { width: 78px; height: 78px; }
@@ -2660,10 +2657,8 @@ button, input, select { font: inherit; color: inherit; }
 
 @media (max-width: 420px) {
   .options-controls { gap: 3px; }
-  .options-row .check,
-  .options-row .timestamp-field { font-size: 0.64rem; gap: 3px; letter-spacing: -0.01em; }
+  .options-row .check { font-size: 0.64rem; gap: 3px; letter-spacing: -0.01em; }
   .options-row .check input { width: 12px; height: 12px; }
-  .options-row .timestamp-field input { width: 3.9ch; min-width: 3.9ch; padding: 2px 2px; font-size: 0.64rem; }
 }
 
 @media (max-width: 380px) {
