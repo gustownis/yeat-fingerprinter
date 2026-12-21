@@ -1120,10 +1120,10 @@ function formatIdentifyError(rawMsg, statusCode = 0) {
       detail: msg,
     };
   }
-  if (low.includes("requires localhost") || low.includes("https")) {
+  if (low.includes("requires localhost")) {
     return {
       title: "Microphone requires localhost or HTTPS",
-      body: "Open the GUI at http://127.0.0.1:8789 or http://localhost:8789 (or HTTPS) so your browser allows microphone access.",
+      body: `Open the GUI at http://localhost${location.port ? `:${location.port}` : ""} (or HTTPS) so your browser allows microphone access.`,
       detail: msg,
     };
   }
