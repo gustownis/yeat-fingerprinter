@@ -1558,6 +1558,105 @@ class TestFingerprintAndDB(unittest.TestCase):
                 st_after = (db_path.stat().st_mtime_ns, db_path.stat().st_size)
                 self.assertEqual(st_before, st_after)
 
+    def test_timeline_consolidates_pingpong_sibling_versions_without_hijacking_og(
+        self,
+    ) -> None:
+        from yeat_fp.api import _consolidate_sibling_timeline_windows
+        from yeat_fp.db import MatchResult
+
+        def _mr(
+            tid: int,
+            sk: str,
+            name: str,
+            full_name: str,
+            tab: str,
+            ttype: str,
+            hits: int,
+            acc: float,
+            *,
+            conf: bool = True,
+        ) -> MatchResult:
+            return MatchResult(
+                track_id=tid,
+                source_key=sk,
+                group_key=sk,
+                sheet_row=tid,
+                name=name,
+                full_name_cell=full_name,
+                era="2 Alivë",
+                available_length="Released" if tab == "Released" else "OG File",
+                quality="Yes" if tab == "Released" else "CD Quality",
+                track_type=ttype,
+                track_length="2:34",
+                leak_date="",
+                og_file_leak_date="",
+                notes="",
+                primary_url="",
+                sheet_url="",
+                aligned_hits=hits,
+                exact_hits=hits,
+                total_hits=hits,
+                match_time_sec=0.0,
+                accuracy_pct=acc,
+                confidence="high" if conf else "low",
+                is_confident=conf,
+                sheet_tab=tab,
+            )
+
+        # 1) Ping-ponging Released vs Unreleased OG + distinct outro song (Nvr again)
+        win_results = []
+        win_cands = []
+        spec = [
+            (0.0, 18.0, 100, 89.4, True, 93, 73.2, True, "rel"),
+            (10.0, 28.0, 238, 88.2, True, 245, 95.2, True, "unr"),
+            (20.0, 38.0, 356, 93.9, True, 364, 97.0, True, "unr"),
+            (30.0, 48.0, 191, 89.5, True, 189, 72.5, True, "rel"),
+            (40.0, 58.0, 141, 62.8, True, 160, 87.6, True, "unr"),
+            (50.0, 68.0, 57, 50.7, True, 29, 17.1, False, "rel"),
+        ]
+        for s, e, rh, ra, rc, uh, ua, uc, winner in spec:
+            m_rel = _mr(
+                1, "rel:ont", "On tha linë", "On tha linë\n(on tha line)", "Released", "Album Track", rh, ra, conf=rc
+            )
+            m_unr = _mr(
+                2, "unr:ont", "on tha line [V1]", "on tha line [V1]\n(On tha linë)", "Unreleased", "OG", uh, ua, conf=uc
+            )
+            cands = [m_rel, m_unr] if winner == "rel" else [m_unr, m_rel]
+            win_results.append((s, e, cands[0], 1.0, 0.0))
+            win_cands.append(cands)
+        nvr = _mr(3, "rel:nvr", "Nvr again", "Nvr again", "Released", "Album Track", 40, 55.0, conf=True)
+        win_results.append((60.0, 78.0, nvr, 1.0, 0.0))
+        win_cands.append([nvr])
+
+        fixed = _consolidate_sibling_timeline_windows(win_results, win_cands, 25.0)
+        self.assertTrue(all(w[2].source_key == "rel:ont" for w in fixed[:6]))
+        self.assertEqual(fixed[6][2].source_key, "rel:nvr")
+
+        # 2) Genuine Unreleased OG dominating all windows must NOT be hijacked by Released
+        og_results = []
+        og_cands = []
+        for idx in range(4):
+            s, e = idx * 10.0, idx * 10.0 + 18.0
+            m_unr = _mr(
+                2, "unr:ont", "on tha line [V1]", "on tha line [V1]\n(On tha linë)", "Unreleased", "OG", 260, 96.0, conf=True
+            )
+            m_rel = _mr(
+                1, "rel:ont", "On tha linë", "On tha linë\n(on tha line)", "Released", "Album Track", 150, 58.0, conf=(idx == 0)
+            )
+            og_results.append((s, e, m_unr, 1.0, 0.0))
+            og_cands.append([m_unr, m_rel])
+        fixed_og = _consolidate_sibling_timeline_windows(og_results, og_cands, 25.0)
+        self.assertTrue(all(w[2].source_key == "unr:ont" for w in fixed_og))
+
+        # 3) Distinct A -> B -> A mashup stays 3 separate segments
+        a1 = _mr(10, "unr:aint", "Aint worried", "Aint worried", "Unreleased", "Throwaway", 120, 94.0)
+        b1 = _mr(11, "unr:not", "not worried", "not worried", "Unreleased", "Throwaway", 140, 98.0)
+        a2 = _mr(10, "unr:aint", "Aint worried", "Aint worried", "Unreleased", "Throwaway", 118, 94.0)
+        mash_res = [(0.0, 18.0, a1, 1.0, 0.0), (15.0, 33.0, b1, 1.0, 0.0), (30.0, 48.0, a2, 1.0, 0.0)]
+        mash_cands = [[a1], [b1], [a2]]
+        fixed_mash = _consolidate_sibling_timeline_windows(mash_res, mash_cands, 25.0)
+        self.assertEqual([w[2].source_key for w in fixed_mash], ["unr:aint", "unr:not", "unr:aint"])
+
 
 if __name__ == "__main__":
     unittest.main()

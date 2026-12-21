@@ -138,6 +138,148 @@ def _clears_screen(
     return h1 >= gate and (h1 / max(1, h2) >= 1.35 or h1 >= gate + 8)
 
 
+def _consolidate_sibling_timeline_windows(
+    win_results: list[tuple[float, float, MatchResult | None, float, float]],
+    win_cands: list[list[MatchResult]],
+    merge_gap_sec: float,
+) -> list[tuple[float, float, MatchResult | None, float, float]]:
+    """Collapse ping-ponging sibling versions (e.g. Released vs OG) inside a contiguous run."""
+    out = list(win_results)
+    matched_idxs = [i for i, w in enumerate(out) if w[2] is not None]
+    if len(matched_idxs) < 2:
+        return out
+
+    def _gk(m: MatchResult) -> str:
+        return m.group_key or m.source_key
+
+    def _is_sibling(a: MatchResult, b: MatchResult) -> bool:
+        if _gk(a) == _gk(b):
+            return True
+        return shares_song_identity_text(
+            a.name, a.full_name_cell, b.name, b.full_name_cell
+        )
+
+    runs: list[list[int]] = [[matched_idxs[0]]]
+    for idx in matched_idxs[1:]:
+        prev_idx = runs[-1][-1]
+        ps, pe, pm, pspd, ppit = out[prev_idx]
+        cs, ce, cm, cspd, cpit = out[idx]
+        assert pm is not None and cm is not None
+        if (
+            cs <= pe + merge_gap_sec
+            and abs(cspd - pspd) <= 0.03
+            and abs(cpit - ppit) <= 0.25
+            and _is_sibling(pm, cm)
+        ):
+            runs[-1].append(idx)
+        else:
+            runs.append([idx])
+
+    for run in runs:
+        run_gks = [_gk(out[i][2]) for i in run if out[i][2] is not None]
+        uniq_gks = set(run_gks)
+        if len(uniq_gks) <= 1:
+            continue
+
+        transitions = sum(1 for a, b in zip(run_gks, run_gks[1:]) if a != b)
+        close_overlap_windows = 0
+        for i in run:
+            cands = win_cands[i] if i < len(win_cands) else []
+            by_g: dict[str, MatchResult] = {}
+            for c in cands:
+                cgk = _gk(c)
+                if cgk in uniq_gks and (
+                    cgk not in by_g or c.aligned_hits > by_g[cgk].aligned_hits
+                ):
+                    by_g[cgk] = c
+            if len(by_g) >= 2:
+                top_hits = max(c.aligned_hits for c in by_g.values())
+                second_hits = sorted(
+                    (c.aligned_hits for c in by_g.values()), reverse=True
+                )[1]
+                if second_hits >= max(15, int(0.55 * top_hits)):
+                    close_overlap_windows += 1
+
+        if transitions < 2 and close_overlap_windows < max(1, len(run) // 2):
+            continue
+
+        stats: dict[str, dict[str, Any]] = {}
+        for i in run:
+            top_m = out[i][2]
+            assert top_m is not None
+            top_gk = _gk(top_m)
+            cands = win_cands[i] if (i < len(win_cands) and win_cands[i]) else [top_m]
+            best_in_win: dict[str, MatchResult] = {}
+            for c in cands:
+                cgk = _gk(c)
+                if cgk not in uniq_gks:
+                    continue
+                if cgk not in best_in_win or c.aligned_hits > best_in_win[cgk].aligned_hits:
+                    best_in_win[cgk] = c
+            if top_gk not in best_in_win:
+                best_in_win[top_gk] = top_m
+
+            for cgk, c in best_in_win.items():
+                st = stats.get(cgk)
+                if st is None:
+                    st = {
+                        "gk": cgk,
+                        "wins": 0,
+                        "conf_windows": 0,
+                        "total_hits": 0,
+                        "best_cand": c,
+                        "is_released": 1 if (c.sheet_tab or "").strip() == "Released" else 0,
+                    }
+                    stats[cgk] = st
+                if cgk == top_gk:
+                    st["wins"] += 1
+                if c.is_confident:
+                    st["conf_windows"] += 1
+                st["total_hits"] += c.aligned_hits
+                prev_best: MatchResult = st["best_cand"]
+                if (c.accuracy_pct, c.aligned_hits) > (
+                    prev_best.accuracy_pct,
+                    prev_best.aligned_hits,
+                ):
+                    st["best_cand"] = c
+
+        rel_stats = [s for s in stats.values() if s["is_released"] == 1]
+        unrel_stats = [s for s in stats.values() if s["is_released"] == 0]
+        rank_key = lambda s: (s["conf_windows"], s["wins"], s["total_hits"])
+        if rel_stats and unrel_stats:
+            best_rel = max(rel_stats, key=rank_key)
+            best_unrel = max(unrel_stats, key=rank_key)
+            rel_wins = (
+                (
+                    best_rel["conf_windows"] > best_unrel["conf_windows"]
+                    and best_rel["total_hits"] >= 0.78 * best_unrel["total_hits"]
+                )
+                or (
+                    best_rel["conf_windows"] == best_unrel["conf_windows"]
+                    and best_rel["wins"] >= best_unrel["wins"]
+                    and best_rel["total_hits"] >= 0.85 * best_unrel["total_hits"]
+                )
+                or (
+                    best_rel["conf_windows"] == best_unrel["conf_windows"]
+                    and best_rel["total_hits"] >= 0.90 * best_unrel["total_hits"]
+                )
+            )
+            winner_gk = best_rel["gk"] if rel_wins else best_unrel["gk"]
+        else:
+            winner_gk = max(stats.values(), key=rank_key)["gk"]
+
+        fallback_cand: MatchResult = stats[winner_gk]["best_cand"]
+        for i in run:
+            ws, we, _, wspd, wpit = out[i]
+            replacement = next(
+                (c for c in (win_cands[i] if i < len(win_cands) else []) if _gk(c) == winner_gk),
+                fallback_cand,
+            )
+            out[i] = (ws, we, replacement, wspd, wpit)
+
+    return out
+
+
 @dataclass(slots=True)
 class IdentifyResponse:
     """Result returned by YeatFingerprinter identification methods."""
@@ -875,6 +1017,7 @@ class YeatFingerprinter:
         win_results: list[tuple[float, float, MatchResult | None, float, float]] = [
             (start_s, end_s, None, 1.0, 0.0) for _, _, start_s, end_s, _, _ in windows
         ]
+        win_cands: list[list[MatchResult]] = [[] for _ in windows]
         active_tasks: list[tuple[int, list[tuple[int, int]]]] = []
         for idx, (s_samp, e_samp, start_s, end_s, f0, f1) in enumerate(windows):
             seg = pcm[s_samp:e_samp]
@@ -890,19 +1033,21 @@ class YeatFingerprinter:
         if len(active_tasks) >= 4 and has_fast_idx:
             batch_cands = list(
                 self._get_pool().map(
-                    lambda it: self.db.identify(it[1], top_k=2), active_tasks
+                    lambda it: self.db.identify(it[1], top_k=3), active_tasks
                 )
             )
             for (idx, _), cands in zip(active_tasks, batch_cands):
                 if cands and cands[0].is_confident:
                     start_s, end_s = windows[idx][2], windows[idx][3]
                     win_results[idx] = (start_s, end_s, cands[0], 1.0, 0.0)
+                    win_cands[idx] = cands
         else:
             for idx, win_lms in active_tasks:
-                cands = self.db.identify(win_lms, top_k=2)
+                cands = self.db.identify(win_lms, top_k=3)
                 if cands and cands[0].is_confident:
                     start_s, end_s = windows[idx][2], windows[idx][3]
                     win_results[idx] = (start_s, end_s, cands[0], 1.0, 0.0)
+                    win_cands[idx] = cands
 
         # Pass 2: tonality-gated peak-space coarse fallback only on unmatched music windows.
         if speed_search or pitch_search:
@@ -919,6 +1064,8 @@ class YeatFingerprinter:
                     if prev_m is not None and next_m is not None:
                         if (prev_m.group_key or prev_m.source_key) == (
                             next_m.group_key or next_m.source_key
+                        ) or shares_song_identity_text(
+                            prev_m.name, prev_m.full_name_cell, next_m.name, next_m.full_name_cell
                         ):
                             continue
 
@@ -1035,6 +1182,11 @@ class YeatFingerprinter:
             for idx, start_s, end_s, best_cand, best_spd, best_pit in p2_out:
                 if best_cand is not None:
                     win_results[idx] = (start_s, end_s, best_cand, best_spd, best_pit)
+                    win_cands[idx] = [best_cand]
+
+        win_results = _consolidate_sibling_timeline_windows(
+            win_results, win_cands, merge_gap_sec
+        )
 
         segments: list[TimelineSegment] = []
         for start_s, end_s, cand, spd, pit in win_results:
