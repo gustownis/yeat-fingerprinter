@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -47,6 +48,10 @@ app = typer.Typer(
     help="Shazam-style audio fingerprinter for Yeat's unreleased & released tracker.",
     no_args_is_help=True,
 )
+# Piped output on Windows defaults to cp1252, which can't write many song titles.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure") and not _stream.isatty():
+        _stream.reconfigure(encoding="utf-8")
 console = Console()
 
 
