@@ -31,17 +31,5 @@ if errorlevel 1 (
   echo.
 )
 
-rem Keep everything below in one block. cmd loads a block whole, so the update can replace this file safely.
-(
-  if /I not "%YEAT_FP_AUTO_UPDATE%"=="0" %PY_CMD% -m yeat_fp update --startup
-
-  %PY_CMD% -m yeat_fp serve --open %*
-  if errorlevel 1 (
-    echo.
-    echo Yeat Fingerprinter GUI stopped with an error. Read the message above.
-    echo If FastAPI or Uvicorn is missing, run: pip install -e ".[server]"
-    pause
-    exit /b 1
-  )
-  exit /b 0
-)
+rem Keep this on one line. cmd loads a line whole, so the update can replace this file safely.
+(if /I not "%YEAT_FP_AUTO_UPDATE%"=="0" %PY_CMD% -m yeat_fp update --startup) & %PY_CMD% -m yeat_fp serve --open %* & if errorlevel 1 (echo.& echo Yeat Fingerprinter GUI stopped with an error. Read the message above.& echo If FastAPI or Uvicorn is missing, run: pip install -e ".[server]"& pause& exit /b 1) else exit /b 0
