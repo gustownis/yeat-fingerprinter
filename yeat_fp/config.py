@@ -42,6 +42,7 @@ DEFAULT_CONCURRENCY = 6
 MAX_QUERY_SECONDS = 90.0
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB for query/Discord uploads
 MAX_INDEX_DOWNLOAD_BYTES = 150 * 1024 * 1024  # 150 MB for WAV masters during indexing
+MAX_SNAPSHOT_UNPACKED_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB for a .db unpacked from .xz/.zip
 SQLITE_MMAP_BYTES = 536870912  # 512 MB mmap cache for fast fingerprint lookups
 PRESCREEN_MAX_POSTING = 150
 IDENTIFY_MAX_POSTING = 600

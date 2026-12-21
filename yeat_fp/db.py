@@ -15,7 +15,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 
@@ -26,6 +26,7 @@ from .config import (
     HOP_LENGTH,
     IDENTIFY_MAX_POSTING,
     LARGE_INDEX_MIN_UNIQUE_HASHES,
+    MAX_SNAPSHOT_UNPACKED_BYTES,
     PRESCREEN_MAX_POSTING,
     SAMPLE_RATE,
     SQLITE_MMAP_BYTES,
@@ -2373,6 +2374,17 @@ def _is_safe_zip_member(name: str) -> bool:
     return ".." not in parts
 
 
+def _copy_unpacked(src: BinaryIO, dst: BinaryIO) -> None:
+    """Copy decompressed data in chunks, refusing more than MAX_SNAPSHOT_UNPACKED_BYTES."""
+    total = 0
+    while chunk := src.read(1024 * 1024):
+        total += len(chunk)
+        if total > MAX_SNAPSHOT_UNPACKED_BYTES:
+            limit_gb = MAX_SNAPSHOT_UNPACKED_BYTES / 1024**3
+            raise ValueError(f"Snapshot unpacks to more than the {limit_gb:g} GB limit.")
+        dst.write(chunk)
+
+
 def extract_snapshot_to_path(
     source_path: Path,
     dest_tmp_path: Path,
@@ -2415,13 +2427,13 @@ def extract_snapshot_to_path(
                     if db_members:
                         chosen = max(db_members, key=lambda i: i.file_size)
                         with zf.open(chosen, "r") as src, dest_tmp_path.open("wb") as dst:
-                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                            _copy_unpacked(src, dst)
                     elif xz_members:
                         chosen = max(xz_members, key=lambda i: i.file_size)
                         with zf.open(chosen, "r") as zsrc, lzma.open(
                             zsrc, "rb"
                         ) as src, dest_tmp_path.open("wb") as dst:
-                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                            _copy_unpacked(src, dst)
                     else:
                         raise ValueError(
                             "ZIP archive does not contain a .db or .db.xz database file."
@@ -2431,7 +2443,7 @@ def extract_snapshot_to_path(
         elif magic.startswith(b"\xfd7zXZ\x00") or label.endswith(".xz"):
             try:
                 with lzma.open(source_path, "rb") as src, dest_tmp_path.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    _copy_unpacked(src, dst)
             except (lzma.LZMAError, EOFError) as exc:
                 raise ValueError(f"Corrupted or invalid .xz snapshot: {exc}") from exc
         elif magic == b"SQLite format 3\x00":
