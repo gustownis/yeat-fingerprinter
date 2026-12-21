@@ -84,3 +84,11 @@ def test_removed_v2_row_does_not_overwrite_v1(tmp_path):
     found = tracks(db)
     assert found["Song [V1]"]["download_source"] == "pillows_get"
     assert found["Song [V2]"]["download_source"] == "local_rip"
+
+
+def test_no_ytdlp_keeps_songs_already_indexed_from_social_links(tmp_path):
+    db = tmp_path / "t.db"
+    rows = [*_fillers(), unreleased("SC", "https://soundcloud.com/x/1")]
+    run_sync(db, rows, [])
+    summary, _ = run_sync(db, rows, [], include_ytdlp=False)
+    assert summary.pruned_stale == 0

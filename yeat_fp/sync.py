@@ -876,6 +876,9 @@ async def sync_sheet(
                 for r in existing_rows:
                     if (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}:
                         continue
+                    # --no-ytdlp hides these rows from the parse; they are not stale.
+                    if not include_ytdlp and r["source_key"].startswith("ytdlp:"):
+                        continue
                     # Just lost its row: wait for the next sync to confirm before deleting.
                     if int(r["id"]) in orphaned_ids:
                         continue
