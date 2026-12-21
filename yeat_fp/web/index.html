@@ -143,30 +143,32 @@
               <p id="url-hint" class="field-hint" role="alert" hidden></p>
 
               <div class="options-row">
-                <label class="check" title="Scan an entire multi-song recording, IG Live, or compilation and map every song segment.">
-                  <input id="opt-timeline" type="checkbox" />
-                  <span>Timeline mode</span>
-                </label>
-                <label class="check" title="Check sped-up and slowed edits (0.74x–1.32x) if no normal-speed match is found.">
-                  <input id="opt-speed" type="checkbox" checked />
-                  <span>Speed search</span>
-                </label>
-                <label class="check" title="Check pitch-shifted edits (-3 to +3 semitones) if no standard match is found.">
-                  <input id="opt-pitch" type="checkbox" checked />
-                  <span>Pitch search</span>
-                </label>
-                <label class="timestamp-field" title="Start identifying from this offset (seconds like 45, or mm:ss like 1:30).">
-                  <span>Start at</span>
-                  <input
-                    id="opt-timestamp"
-                    type="text"
-                    inputmode="decimal"
-                    placeholder="0:00"
-                    autocomplete="off"
-                    spellcheck="false"
-                    aria-label="Start timestamp (seconds or mm:ss)"
-                  />
-                </label>
+                <div class="options-controls">
+                  <label class="check" title="Scan an entire multi-song recording, IG Live, or compilation and map every song segment.">
+                    <input id="opt-timeline" type="checkbox" />
+                    <span>Timeline mode</span>
+                  </label>
+                  <label class="check" title="Check sped-up and slowed edits (0.74x–1.32x) if no normal-speed match is found.">
+                    <input id="opt-speed" type="checkbox" checked />
+                    <span>Speed search</span>
+                  </label>
+                  <label class="check" title="Check pitch-shifted edits (-3 to +3 semitones) if no standard match is found.">
+                    <input id="opt-pitch" type="checkbox" checked />
+                    <span>Pitch search</span>
+                  </label>
+                  <label class="timestamp-field" title="Start identifying from this offset (seconds like 45, or mm:ss like 1:30).">
+                    <span>Start at</span>
+                    <input
+                      id="opt-timestamp"
+                      type="text"
+                      inputmode="decimal"
+                      placeholder="0:00"
+                      autocomplete="off"
+                      spellcheck="false"
+                      aria-label="Start timestamp (seconds or mm:ss)"
+                    />
+                  </label>
+                </div>
                 <details class="options-help">
                   <summary>What do these do?</summary>
                   <p><strong>Timeline mode</strong> scans a full recording to list every song with timestamps. <strong>Speed search</strong> catches sped-up or slowed clips, <strong>Pitch search</strong> catches pitch-shifted uploads without tempo change, and <strong>Start at</strong> jumps into a specific second or mm:ss in a multi-snippet file or link.</p>
@@ -383,6 +385,7 @@
         <footer class="foot">
           <div class="foot-left">
             <span title="Local memory-mapped CSR v2 fingerprint index">Yeat Fingerprinter · Local Audio Index</span>
+            <span class="foot-sep" aria-hidden="true">·</span>
             <button id="credits-btn" class="link-btn" type="button">About &amp; Credits</button>
           </div>
           <span id="foot-stats"></span>

@@ -662,6 +662,10 @@ button, input, select { font: inherit; color: inherit; }
   border-top: 1px solid var(--line-soft);
 }
 
+.options-controls {
+  display: contents;
+}
+
 .options-help {
   flex-basis: 100%;
   font-size: 0.8rem;
@@ -1494,6 +1498,14 @@ button, input, select { font: inherit; color: inherit; }
   font-size: 0.82rem;
   color: #fff;
   overflow-wrap: anywhere;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.og-box .chip,
+.og-box .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 
 .notes-box {
@@ -1877,23 +1889,34 @@ button, input, select { font: inherit; color: inherit; }
 
 .foot-left {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  align-items: baseline;
+  gap: 6px;
   flex-wrap: wrap;
+  line-height: 1.4;
+}
+
+.foot-sep {
+  color: var(--muted-dim);
+  user-select: none;
 }
 
 .link-btn {
   padding: 2px 0;
   background: none;
   border: none;
-  color: var(--accent-soft);
+  color: var(--text-soft);
   font: inherit;
   font-size: 0.78rem;
   text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.28);
   text-underline-offset: 3px;
   cursor: pointer;
+  transition: color 0.14s ease, text-decoration-color 0.14s ease;
 }
-.link-btn:hover { color: #fff; }
+.link-btn:hover {
+  color: var(--accent-soft);
+  text-decoration-color: var(--accent-soft);
+}
 
 /* Empty DB banner */
 .empty-db-banner {
@@ -2402,10 +2425,22 @@ button, input, select { font: inherit; color: inherit; }
   .url-row { flex-direction: row; gap: 6px; margin-top: 8px; }
   .url-row input { padding: 8px 10px; font-size: 0.84rem; }
   .url-row button { width: auto; min-height: 38px; padding: 6px 13px; font-size: 0.84rem; flex-shrink: 0; }
-  .options-row { margin-top: 8px; padding-top: 8px; gap: 2px 12px; }
-  .options-row .check { min-height: 34px; font-size: 0.8rem; gap: 6px; }
-  .options-row .timestamp-field { min-height: 34px; font-size: 0.8rem; gap: 5px; }
-  .options-row .timestamp-field input { min-height: 32px; padding: 3px 6px; font-size: 0.8rem; min-width: 6ch; }
+  .options-row { margin-top: 8px; padding-top: 8px; gap: 4px 10px; }
+  .options-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    width: 100%;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .options-controls::-webkit-scrollbar { display: none; }
+  .options-row .check { min-height: 30px; font-size: 0.72rem; gap: 4px; white-space: nowrap; flex-shrink: 0; }
+  .options-row .check input { width: 14px; height: 14px; }
+  .options-row .timestamp-field { min-height: 30px; font-size: 0.72rem; gap: 4px; white-space: nowrap; flex-shrink: 0; }
+  .options-row .timestamp-field input { min-height: 26px; padding: 2px 4px; font-size: 0.72rem; width: 4.4ch; min-width: 4.4ch; }
   .options-help { font-size: 0.76rem; }
   .result-top { gap: 12px; }
   .cover-wrap { width: 78px; height: 78px; }
@@ -2525,10 +2560,18 @@ button, input, select { font: inherit; color: inherit; }
   .db-action-row .btn { width: 100%; }
   .selected-entry-card { flex-wrap: wrap; }
   .foot { margin-top: 12px; padding-top: 10px; gap: 6px 12px; font-size: 0.74rem; }
-  .foot .link-btn { min-height: 30px; }
+  .foot .link-btn { min-height: auto; padding: 2px 0; font-size: 0.74rem; }
   .modal-card { padding: 18px 16px; }
   .modal-actions { flex-direction: column-reverse; }
   .modal-actions .btn { width: 100%; }
+}
+
+@media (max-width: 420px) {
+  .options-controls { gap: 3px; }
+  .options-row .check,
+  .options-row .timestamp-field { font-size: 0.64rem; gap: 3px; letter-spacing: -0.01em; }
+  .options-row .check input { width: 12px; height: 12px; }
+  .options-row .timestamp-field input { width: 3.9ch; min-width: 3.9ch; padding: 2px 2px; font-size: 0.64rem; }
 }
 
 @media (max-width: 380px) {
