@@ -1605,6 +1605,8 @@ async def fetch_unreleased_cell_notes(
             async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
+            if not zipfile.is_zipfile(io.BytesIO(resp.content)):
+                raise zipfile.BadZipFile("Google returned a web page instead of the spreadsheet")
             parsed = parse_xlsx_cell_notes(resp.content)
             _CELL_NOTES_CACHE[cache_key] = (time.monotonic(), parsed)
             return {"K": dict(parsed["K"]), "E": dict(parsed["E"])}

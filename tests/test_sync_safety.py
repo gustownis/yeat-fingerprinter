@@ -102,3 +102,20 @@ def test_available_length_case_typo_does_not_delete_the_song(tmp_path):
     summary, _ = run_sync(db, rows, [])
     assert summary.pruned_stale == 0
     assert tracks(db)["U0"]["available_length"] == "Full"
+
+
+def test_html_error_page_is_not_cached_as_empty_cell_notes(monkeypatch):
+    import asyncio
+    import zipfile
+
+    import httpx
+
+    import yeat_fp.sheet as sheet_mod
+
+    real_client = httpx.AsyncClient
+    page = httpx.MockTransport(lambda req: httpx.Response(200, content=b"<html>Sorry</html>"))
+    monkeypatch.setattr(sheet_mod.httpx, "AsyncClient", lambda **kw: real_client(transport=page))
+    monkeypatch.setattr(sheet_mod, "_CELL_NOTES_CACHE", {})
+    with pytest.raises(zipfile.BadZipFile):
+        asyncio.run(sheet_mod.fetch_unreleased_cell_notes(use_cache=False, retries=0))
+    assert sheet_mod._CELL_NOTES_CACHE == {}
