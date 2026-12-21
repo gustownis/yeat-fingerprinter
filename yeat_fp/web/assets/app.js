@@ -68,6 +68,8 @@ const state = {
   addIndexing: false,
   ackModalOpen: false,
   ackInfoMode: false,
+  clipSeq: 0,
+  detailSeq: 0,
   history: [],
   activeHistoryIdx: -1,
   copyTimers: new WeakMap(),
@@ -1784,6 +1786,9 @@ function renderTrackCard(track, opts = {}) {
   const p = track.parsed || {};
   const isRel = (track.sheet_tab || "Unreleased").toLowerCase() === "released";
   const trackId = Number(track.track_id || track.id || 0);
+  const matchedId = Number(track.matched_track_id || trackId);
+  // The scores belong to the clip that matched, not to another clip picked from the dropdown.
+  const isOtherClip = matchedId !== trackId;
   const card = el("article", { className: "result-card" });
 
   if (headerExtra) card.appendChild(headerExtra);
@@ -1812,7 +1817,9 @@ function renderTrackCard(track, opts = {}) {
   // Status pills
   const dbState = getDbState(track);
   const statusItems = [];
-  if (mode === "identify" || mode === "timeline") {
+  if (isOtherClip) {
+    statusItems.push(el("span", { className: "outcome-pill browse", textContent: "OTHER CLIP OF THIS SONG" }));
+  } else if (mode === "identify" || mode === "timeline") {
     const conf = String(track.confidence || (isMatched ? "medium" : "low")).toLowerCase();
     const outcomeLabel =
       mode === "timeline"
@@ -1978,8 +1985,8 @@ function renderTrackCard(track, opts = {}) {
   copyBtn.addEventListener("click", () =>
     copyText(
       buildCopySummary(track, {
-        accuracyPct: track.accuracy_pct,
-        isIdentify: mode === "identify" || mode === "timeline",
+        accuracyPct: isOtherClip ? undefined : track.accuracy_pct,
+        isIdentify: !isOtherClip && (mode === "identify" || mode === "timeline"),
       }),
       copyBtn,
       "Copy Info",
@@ -2004,7 +2011,7 @@ function renderTrackCard(track, opts = {}) {
         clip.available_length || null,
         clip.duration_sec ? fmtMmss(clip.duration_sec) : null,
       ].filter(Boolean);
-      const label = `${parts.join(" · ")}${isCurrent && mode === "identify" ? " (Matched)" : ""}`;
+      const label = `${parts.join(" · ")}${Number(clip.track_id) === matchedId && mode === "identify" ? " (Matched)" : ""}`;
       clipSelect.appendChild(
         el("option", {
           value: String(clip.track_id),
@@ -2085,13 +2092,13 @@ function renderTrackCard(track, opts = {}) {
   }
 
   if (canDownloadEffective && (Boolean(p.streamable) || (dbState === "linked_in_db" && Boolean(track.same_audio_release)))) {
-    const mTime = mode === "identify" || mode === "timeline" ? Number(track.match_time_sec) || 0 : null;
+    const mTime = !isOtherClip && (mode === "identify" || mode === "timeline") ? Number(track.match_time_sec) || 0 : null;
     const playerTrack = effectiveTrackId === trackId ? track : { ...track, track_id: effectiveTrackId };
     panelWrap.appendChild(buildPreviewPlayer(playerTrack, mTime, track.duration_sec, mode));
   }
 
   // 5-column Telemetry Strip (identify & timeline modes)
-  if ((mode === "identify" || mode === "timeline") && responseMeta) {
+  if (!isOtherClip && (mode === "identify" || mode === "timeline") && responseMeta) {
     const spd = Number(responseMeta.speed_factor) || 1.0;
     const pit = Number(responseMeta.pitch_semitones) || 0.0;
     const clipOff = Number(responseMeta.clip_offset_sec) || 0.0;
@@ -2425,7 +2432,7 @@ function renderIdentifyResult(restoreFocusSelector = null) {
       const chosen = candidates[newIdx];
       announce(`Showing candidate ${newIdx + 1}: ${chosen?.parsed?.title || chosen?.name || "track"}`);
     },
-    onSelectClip: (clipTrackId, focusSel) => loadSpecificClipIntoIdentify(clipTrackId, focusSel),
+    onSelectClip: (clipTrackId, focusSel) => loadSpecificClipIntoIdentify(active, clipTrackId, focusSel),
   });
   els.resultArea.appendChild(card);
   els.resultArea.hidden = false;
@@ -2436,7 +2443,9 @@ function renderIdentifyResult(restoreFocusSelector = null) {
   }
 }
 
-async function loadSpecificClipIntoIdentify(clipTrackId, restoreFocusSelector = null) {
+async function loadSpecificClipIntoIdentify(active, clipTrackId, restoreFocusSelector = null) {
+  const seq = ++state.clipSeq;
+  const matchedId = active.matched_track_id || active.track_id;
   try {
     const res = await fetch(`./api/tracks/${encodeURIComponent(clipTrackId)}`, {
       headers: apiHeaders(),
@@ -2448,13 +2457,14 @@ async function loadSpecificClipIntoIdentify(clipTrackId, restoreFocusSelector = 
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const detail = await res.json();
     const cur = state.activeMatchResponse;
-    if (!cur) return;
-    const cands = Array.isArray(cur.candidates) ? [...cur.candidates] : [];
-    const active = cands[state.selectedCandidateIdx];
-    if (active) {
-      cands[state.selectedCandidateIdx] = {
+    if (!cur || seq !== state.clipSeq) return;
+    const cands = cur.candidates?.length ? [...cur.candidates] : [cur.best];
+    const idx = cands.findIndex((c) => (c?.matched_track_id || c?.track_id) === matchedId);
+    if (idx >= 0) {
+      cands[idx] = {
         ...active,
         ...detail,
+        matched_track_id: matchedId,
         aligned_hits: active.aligned_hits,
         exact_hits: active.exact_hits,
         total_hits: active.total_hits,
@@ -2463,7 +2473,8 @@ async function loadSpecificClipIntoIdentify(clipTrackId, restoreFocusSelector = 
         confidence: active.confidence,
         is_confident: active.is_confident,
       };
-      cur.candidates = cands;
+      // A copy, because the session history holds the original result.
+      state.activeMatchResponse = { ...cur, candidates: cands };
       renderIdentifyResult(restoreFocusSelector);
     }
   } catch {
