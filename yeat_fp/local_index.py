@@ -14,6 +14,7 @@ from rich.console import Console
 from rich.table import Table
 
 from .config import (
+    DEFAULT_SHEET_GID,
     FFMPEG_INDEX_TIMEOUT_SEC,
     RELEASED_SHEET_GID,
     get_db_path,
@@ -22,7 +23,16 @@ from .config import (
 from .db import FingerprintDB
 from .downloader import decode_audio_to_pcm
 from .fingerprint import fingerprint_pcm
-from .sheet import TrackEntry, fetch_all_released_yeat_rows, released_song_key
+from .metadata import extract_direct_download_urls
+from .sheet import (
+    PreparedReleasedIndex,
+    TrackEntry,
+    fetch_all_released_yeat_rows,
+    fetch_unreleased_tracks,
+    is_tracker_entry_unavailable,
+    match_export_to_released,
+    released_song_key,
+)
 from .text_utils import clean_plain_text
 
 AUDIO_EXTS = frozenset({".flac", ".m4a", ".mp3", ".wav", ".alac", ".ogg", ".opus"})
@@ -31,12 +41,33 @@ _DASH_NUM_PREFIX_RE = re.compile(r"^\s*\d{1,2}[-_]\s+")
 _PAREN_TAG_RE = re.compile(
     r"\((?:feat\.?|ft\.?|with|prod\.?)\b[^)]*\)", re.IGNORECASE
 )
+_BRACKET_TAG_RE = re.compile(
+    r"\[(?:feat\.?|ft\.?|with|prod\.?)\b[^\]]*\]", re.IGNORECASE
+)
 _CUSTOM_RE = re.compile(
     r"(?:\bgus\b|\bmstr\b|\bmaster\b|\bdeclipped\b|\bunlooped\b|"
     r"shorter fix|\bremake\b|type beat|non explicit|dolby atmos|e-ac-3)",
     re.IGNORECASE,
 )
-_OFFICIAL_TYPES = frozenset({"EP Track", "Album Track", "Mixtape Track", "Single"})
+_OFFICIAL_TYPES = frozenset(
+    {"EP Track", "Album Track", "Mixtape Track", "Single", "Updated Mix"}
+)
+_VER_BRACKET_RE = re.compile(r"\[v\d+(?:\s*[-–]\s*v?\d+)?\]", re.IGNORECASE)
+_VER_NUM_RE = re.compile(r"\[v(\d+)", re.IGNORECASE)
+_OG_FILENAME_LINE_RE = re.compile(r"^\s*og\s*filename\s*:", re.IGNORECASE)
+_MASTER_WORD_RE = re.compile(r"\bmaster(?:ed|s)?\b", re.IGNORECASE)
+_MP3CUT_ERAS = frozenset({"alivë", "alive", "4l", "trëndi", "trendi"})
+
+
+def _version_num(name: str) -> int:
+    m = _VER_NUM_RE.search(name)
+    return int(m.group(1)) if m else 0
+
+
+def _strip_og_filename_line(notes: str) -> str:
+    return "\n".join(
+        ln for ln in (notes or "").splitlines() if not _OG_FILENAME_LINE_RE.match(ln)
+    )
 
 
 @dataclass(slots=True)
@@ -63,6 +94,7 @@ class LocalIndexSummary:
     failed: int
     total_landmarks_added: int
     items: list[LocalMatchItem]
+    skipped_leaked: int = 0
 
 
 def normalize_title(text: str) -> str:
@@ -70,6 +102,7 @@ def normalize_title(text: str) -> str:
     s = _TRACK_PREFIX_RE.sub("", text)
     s = _DASH_NUM_PREFIX_RE.sub("", s)
     s = _PAREN_TAG_RE.sub("", s)
+    s = _BRACKET_TAG_RE.sub("", s)
     return clean_plain_text(s)
 
 
@@ -122,6 +155,8 @@ def match_to_released_entry(
     released_rows: list[TrackEntry],
     *,
     title_index: dict[str, list[TrackEntry]] | None = None,
+    base_title_index: dict[str, list[TrackEntry]] | None = None,
+    artist_title_index: dict[str, list[TrackEntry]] | None = None,
 ) -> TrackEntry | None:
     """Find the best matching Released sheet row for a local track."""
     norm_t = normalize_title(title)
@@ -129,37 +164,80 @@ def match_to_released_entry(
         return None
     norm_a = normalize_title(album)
 
-    if title_index is not None:
-        exact_title_matches = list(title_index.get(norm_t, ()))
-    else:
-        exact_title_matches = [
-            r for r in released_rows if normalize_title(r.name) == norm_t
-        ]
-    if not exact_title_matches:
+    exact_src = (
+        title_index.get(norm_t, ())
+        if title_index is not None
+        else (r for r in released_rows if normalize_title(r.name) == norm_t)
+    )
+    base_src = (
+        base_title_index.get(norm_t, ())
+        if base_title_index is not None
+        else (
+            r
+            for r in released_rows
+            if normalize_title(_VER_BRACKET_RE.sub("", r.name)) == norm_t
+        )
+    )
+    seen_keys: set[int] = set()
+    candidates: list[TrackEntry] = []
+    for r in (*exact_src, *base_src):
+        key = r.sheet_row if r.sheet_row > 0 else id(r)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append(r)
+
+    if not candidates:
+        if artist_title_index is not None:
+            candidates = list(artist_title_index.get(norm_t, ()))
+        else:
+            for r in released_rows:
+                if " - " in r.name:
+                    _, right = r.name.split(" - ", 1)
+                    if normalize_title(_VER_BRACKET_RE.sub("", right)) == norm_t:
+                        candidates.append(r)
+    if not candidates:
         return None
+
+    def _candidate_rank(r: TrackEntry) -> tuple[int, int, int, int, int, int, int]:
+        norm_era = normalize_title(r.era)
+        exact_era = 1 if (norm_a and norm_era == norm_a) else 0
+        q_low = (r.quality or "").strip().lower()
+        is_streaming = 1 if q_low == "yes" else 0
+        not_physical = 0 if q_low == "physical release" else 1
+        is_official = 1 if r.track_type in _OFFICIAL_TYPES else 0
+        is_updated = 1 if r.track_type == "Updated Mix" else 0
+        ver = _version_num(r.name)
+        return (
+            is_streaming,
+            exact_era,
+            not_physical,
+            is_official,
+            is_updated,
+            ver,
+            -r.sheet_row,
+        )
 
     # 1. Prefer rows whose era/album matches the file's album tag or folder name
     if norm_a:
         era_matches = [
             r
-            for r in exact_title_matches
+            for r in candidates
             if normalize_title(r.era) == norm_a
             or (normalize_title(r.era) and normalize_title(r.era) in norm_a)
             or (norm_a in normalize_title(r.era))
+            or (
+                r.track_type == "Updated Mix"
+                and (r.quality or "").strip().lower() == "yes"
+                and norm_a in normalize_title(r.notes)
+            )
         ]
         if era_matches:
-            era_matches.sort(
-                key=lambda r: (r.track_type in _OFFICIAL_TYPES, -r.sheet_row),
-                reverse=True,
-            )
+            era_matches.sort(key=_candidate_rank, reverse=True)
             return era_matches[0]
 
-    # 2. Fallback to any official album/EP/single row with matching title
-    exact_title_matches.sort(
-        key=lambda r: (r.track_type in _OFFICIAL_TYPES, -r.sheet_row),
-        reverse=True,
-    )
-    return exact_title_matches[0]
+    # 2. Fallback to best-ranked official/streaming row with matching title
+    candidates.sort(key=_candidate_rank, reverse=True)
+    return candidates[0]
 
 
 def _collect_directory_files(directory: Path, recursive: bool) -> list[Path]:
@@ -187,6 +265,7 @@ async def index_local_folders(
     recursive: bool = False,
     dry_run: bool = False,
     force: bool = False,
+    skip_leaked_exports: bool = True,
     rebuild_index: bool = True,
     console: Console | None = None,
 ) -> LocalIndexSummary:
@@ -198,10 +277,60 @@ async def index_local_folders(
     released_rows = await fetch_all_released_yeat_rows(
         sheet_id=resolved_sheet_id, gid=gid
     )
+    leaked_protected_rows: set[int] = set()
+    if skip_leaked_exports:
+        for r in released_rows:
+            if (
+                extract_direct_download_urls(r.primary_url, r.all_urls)
+                and (r.quality or "").strip().lower() in {"physical release", "digital"}
+            ):
+                leaked_protected_rows.add(r.sheet_row)
+        unrel_parsed = await fetch_unreleased_tracks(
+            sheet_id=resolved_sheet_id,
+            gid=DEFAULT_SHEET_GID,
+            exclude_released_exports=True,
+            include_ytdlp=False,
+        )
+        prepared = PreparedReleasedIndex(released_rows)
+        for exp in unrel_parsed.released_exports:
+            if is_tracker_entry_unavailable(
+                exp.available_length, exp.quality, "Unreleased"
+            ):
+                continue
+            avail_low = (exp.available_length or "").strip().lower()
+            if avail_low not in {"og file", "full"}:
+                continue
+            m = match_export_to_released(
+                exp.full_name_cell or exp.name,
+                exp.notes,
+                exp.era,
+                released_rows,
+                entry_track_length=exp.track_length or "",
+                prepared=prepared,
+            )
+            if m is None:
+                continue
+            exp_notes = exp.notes or ""
+            exp_first_line = exp_notes.splitlines()[0].lower() if exp_notes else ""
+            tt_low = (exp.track_type or "").strip().lower()
+            q_low = (exp.quality or "").strip().lower()
+            notes_body = _strip_og_filename_line(exp_notes)
+            is_lossless_export = tt_low in {"master", "og file"} and q_low == "lossless"
+            is_master_note_export = tt_low in {"master", "og file"} and bool(
+                _MASTER_WORD_RE.search(notes_body)
+            )
+            is_mp3cut_export = (
+                (m.era or "").strip().lower() in _MP3CUT_ERAS
+                and "mp3cut.net" in exp_first_line
+                and "pre-mp3cut" not in exp_notes.lower()
+            )
+            if is_lossless_export or is_master_note_export or is_mp3cut_export:
+                leaked_protected_rows.add(m.sheet_row)
 
     items: list[LocalMatchItem] = []
     to_index: list[tuple[Path, TrackEntry]] = []
     skipped_custom = 0
+    skipped_leaked = 0
     matched_to_sheet = 0
     unmatched_local = 0
     already_indexed = 0
@@ -225,10 +354,20 @@ async def index_local_folders(
         by_parent.setdefault(f.parent, []).append(f)
 
     title_index: dict[str, list[TrackEntry]] = {}
+    base_title_index: dict[str, list[TrackEntry]] = {}
+    artist_title_index: dict[str, list[TrackEntry]] = {}
     for r in released_rows:
         nt = normalize_title(r.name)
         if nt:
             title_index.setdefault(nt, []).append(r)
+        bt = normalize_title(_VER_BRACKET_RE.sub("", r.name))
+        if bt:
+            base_title_index.setdefault(bt, []).append(r)
+        if " - " in r.name:
+            _, right = r.name.split(" - ", 1)
+            at = normalize_title(_VER_BRACKET_RE.sub("", right))
+            if at:
+                artist_title_index.setdefault(at, []).append(r)
 
     candidate_pairs: list[tuple[Path, str, str, TrackEntry]] = []
     for parent, files in by_parent.items():
@@ -253,9 +392,26 @@ async def index_local_folders(
                 continue
 
             matched = match_to_released_entry(
-                title, album, released_rows, title_index=title_index
+                title,
+                album,
+                released_rows,
+                title_index=title_index,
+                base_title_index=base_title_index,
+                artist_title_index=artist_title_index,
             )
             if matched is not None:
+                if skip_leaked_exports and matched.sheet_row in leaked_protected_rows:
+                    skipped_leaked += 1
+                    items.append(
+                        LocalMatchItem(
+                            file_path=f,
+                            title=title,
+                            album=album,
+                            entry=None,
+                            skipped_reason="leaked_master_or_mp3cut",
+                        )
+                    )
+                    continue
                 matched_to_sheet += 1
                 stable_gk = released_song_key(
                     matched.era, matched.name, matched.track_type
@@ -278,6 +434,7 @@ async def index_local_folders(
                     primary_url=matched.primary_url,
                     sheet_tab="Released",
                     sheet_gid=gid,
+                    recording_era=matched.recording_era,
                     group_key=stable_gk,
                     link_index=1,
                     link_count=1,
@@ -329,6 +486,7 @@ async def index_local_folders(
             failed=0,
             total_landmarks_added=0,
             items=items,
+            skipped_leaked=skipped_leaked,
         )
 
     db = FingerprintDB(resolved_db)
@@ -390,6 +548,7 @@ async def index_local_folders(
         failed=failed,
         total_landmarks_added=total_landmarks_added,
         items=items,
+        skipped_leaked=skipped_leaked,
     )
 
 
@@ -429,6 +588,7 @@ def print_local_summary(summary: LocalIndexSummary, console: Console, dry_run: b
     console.print(table)
     console.print(
         f"Scanned: {summary.scanned_files} | Skipped custom/dupe: {summary.skipped_custom} | "
+        f"Skipped leaked master/mp3cut: {summary.skipped_leaked} | "
         f"Matched to Released sheet: {summary.matched_to_sheet} | "
         f"Newly indexed: {summary.newly_indexed} | Already indexed: {summary.already_indexed} | "
         f"Landmarks added: {summary.total_landmarks_added:,}"

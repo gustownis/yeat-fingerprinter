@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import random
 import re
 import shutil
@@ -14,7 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlunparse
 
 import httpx
 import numpy as np
@@ -77,6 +78,55 @@ class DownloadResult:
                 pass
 
 
+_DIRECT_CDN_HOSTS = (
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "files.catbox.moe",
+    "litter.catbox.moe",
+)
+_MARKDOWN_URL_RE = re.compile(r"^\[[^\]]*\]\((https?://[^)\s]+)\)$", re.IGNORECASE)
+_GDRIVE_FILE_RE = re.compile(r"^/file/d/([A-Za-z0-9_-]+)", re.IGNORECASE)
+
+
+def normalize_input_url(raw: str) -> str:
+    """Clean wrapped/Markdown URLs and rewrite common cloud share links to direct media."""
+    url = (raw or "").strip()
+    if not url:
+        return ""
+    md = _MARKDOWN_URL_RE.match(url)
+    if md:
+        url = md.group(1).strip()
+    if len(url) >= 2 and (
+        (url[0] == "<" and url[-1] == ">")
+        or (url[0] == '"' and url[-1] == '"')
+        or (url[0] == "'" and url[-1] == "'")
+        or (url[0] == "`" and url[-1] == "`")
+    ):
+        url = url[1:-1].strip()
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if host in {"dropbox.com", "www.dropbox.com"} and parsed.path:
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        qs["dl"] = ["1"]
+        new_query = urlencode(qs, doseq=True)
+        return urlunparse(parsed._replace(query=new_query))
+    if host == "drive.google.com":
+        m_file = _GDRIVE_FILE_RE.match(parsed.path)
+        if m_file:
+            return f"https://drive.google.com/uc?export=download&id={m_file.group(1)}"
+        if parsed.path.rstrip("/") == "/open":
+            qs = parse_qs(parsed.query)
+            file_ids = qs.get("id") or []
+            if file_ids and file_ids[0].strip():
+                return f"https://drive.google.com/uc?export=download&id={file_ids[0].strip()}"
+    return url
+
+
+def _is_direct_cdn_url(url: str) -> bool:
+    host = urlparse(url).netloc.lower()
+    return any(host == dom or host.endswith(f".{dom}") for dom in _DIRECT_CDN_HOSTS)
+
+
 def _guess_extension(content_type: str | None, url: str) -> str:
     ct = (content_type or "").split(";")[0].strip().lower()
     mapping = {
@@ -87,10 +137,21 @@ def _guess_extension(content_type: str | None, url: str) -> str:
         "audio/ogg": ".ogg",
         "audio/opus": ".opus",
         "audio/mp4": ".m4a",
+        "audio/x-m4a": ".m4a",
+        "audio/m4a": ".m4a",
         "audio/aac": ".aac",
         "audio/flac": ".flac",
+        "audio/x-flac": ".flac",
+        "audio/aiff": ".aiff",
+        "audio/x-aiff": ".aiff",
+        "audio/webm": ".webm",
+        "audio/3gpp": ".3gp",
         "video/mp4": ".mp4",
+        "video/quicktime": ".mov",
         "video/webm": ".webm",
+        "video/x-matroska": ".mkv",
+        "video/x-msvideo": ".avi",
+        "video/ogg": ".ogv",
     }
     if ct in mapping:
         return mapping[ct]
@@ -208,6 +269,170 @@ async def resolve_imgur_cdn_url(
     if not match:
         raise DownloadError(f"Could not locate media URL on {page_url}")
     return match.group(0)
+
+
+_PILLOWS_META_CACHE: dict[str, dict[str, Any]] = {}
+_OG_FN_LINE_RE = re.compile(
+    r"^\s*og\s+filename(?:\s*\([^)]*\))?\s*:\s*(.+?)\s*$", re.IGNORECASE
+)
+_CD_FN_STAR_RE = re.compile(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)")
+_CD_FN_PLAIN_RE = re.compile(r'filename\s*=\s*"?([^";]+)"?')
+_CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)\s*$")
+
+
+def _extract_cd_filename(cd_header: str | None) -> str:
+    cd = cd_header or ""
+    m_star = _CD_FN_STAR_RE.search(cd)
+    if m_star:
+        return unquote(m_star.group(1).strip().strip('"'))
+    m_plain = _CD_FN_PLAIN_RE.search(cd)
+    if m_plain:
+        return m_plain.group(1).strip()
+    return ""
+
+
+def _parse_content_length_header(headers: httpx.Headers) -> int:
+    cr = headers.get("content-range") or ""
+    m_cr = _CONTENT_RANGE_TOTAL_RE.search(cr)
+    if m_cr:
+        return int(m_cr.group(1))
+    cl = (headers.get("content-length") or "").strip()
+    return int(cl) if cl.isdigit() else 0
+
+
+async def probe_pillows_file_meta(
+    client: httpx.AsyncClient, pid: str
+) -> dict[str, Any]:
+    """Probe HEAD metadata (content-type, content-length, filename) for a pillows.su ID."""
+    norm_pid = pid.lower()
+    cached = _PILLOWS_META_CACHE.get(norm_pid)
+    if cached is not None:
+        return dict(cached)
+
+    url = f"https://api.pillows.su/api/download/{norm_pid}"
+    try:
+        resp = await client.head(url, headers=BROWSER_HEADERS, timeout=12.0)
+        if resp.status_code in (405, 501):
+            resp = await client.get(
+                url,
+                headers={**BROWSER_HEADERS, "Range": "bytes=0-0"},
+                timeout=12.0,
+            )
+        if resp.status_code in (200, 206):
+            ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            cl = _parse_content_length_header(resp.headers)
+            fn = _extract_cd_filename(resp.headers.get("content-disposition"))
+            meta = {"content_type": ct, "content_length": cl, "filename": fn}
+            _PILLOWS_META_CACHE[norm_pid] = meta
+            return dict(meta)
+    except Exception:
+        pass
+    return {"content_type": "", "content_length": 0, "filename": ""}
+
+
+def _extract_og_filename_stem(notes: str) -> str:
+    for line in (notes or "").splitlines():
+        m = _OG_FN_LINE_RE.match(line)
+        if m:
+            raw = m.group(1).strip()
+            return Path(raw).stem if Path(raw).suffix else raw
+    return ""
+
+
+async def select_best_pillows_urls(
+    urls: list[str],
+    *,
+    notes: str = "",
+    track_length: str = "",
+    quality: str = "",
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Reorder URLs so the best lossless / OG Filename pillows.su mirror comes first."""
+    pillows_order: list[str] = []
+    seen_pids: set[str] = set()
+    non_pillows: list[str] = []
+    for u in urls:
+        if not u:
+            continue
+        pid = extract_pillows_id(u)
+        if pid:
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                pillows_order.append(pid)
+        elif u not in non_pillows:
+            non_pillows.append(u)
+
+    if len(pillows_order) < 2:
+        return list(urls)
+
+    async def _probe_all(c: httpx.AsyncClient) -> list[dict[str, Any]]:
+        return list(
+            await asyncio.gather(*(probe_pillows_file_meta(c, pid) for pid in pillows_order))
+        )
+
+    if client is not None:
+        metas = await _probe_all(client)
+    else:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=12.0, http2=False
+        ) as owned_client:
+            metas = await _probe_all(owned_client)
+
+    if not any(m.get("content_type") or m.get("filename") or m.get("content_length") for m in metas):
+        return list(urls)
+
+    is_physical = "physical" in (quality or "").lower() or any(
+        k in (notes or "").lower()
+        for k in ("physical edition", "physical copies", "physical cd")
+    )
+    og_stem_norm = "" if is_physical else clean_plain_text(_extract_og_filename_stem(notes))
+    dur_sec = parse_track_length_sec(track_length or "")
+
+    scored: list[tuple[tuple[int, int, int, int, int], str]] = []
+    for idx, (pid, meta) in enumerate(zip(pillows_order, metas)):
+        ct = str(meta.get("content_type") or "").lower()
+        cl = int(meta.get("content_length") or 0)
+        fn = str(meta.get("filename") or "")
+        ext = Path(fn).suffix.lower() if fn else ""
+        if not ext and ct:
+            guessed = _guess_extension(ct, "")
+            ext = "" if guessed == ".bin" else guessed
+
+        is_alac_m4a = bool(
+            ext == ".m4a" and dur_sec and dur_sec > 10.0 and (cl / dur_sec) >= 65000.0
+        )
+        is_lossless = 1 if (
+            ext in {".wav", ".flac", ".aiff", ".aif", ".alac"}
+            or ct in {
+                "audio/wav",
+                "audio/x-wav",
+                "audio/flac",
+                "audio/x-flac",
+                "audio/aiff",
+                "audio/x-aiff",
+            }
+            or is_alac_m4a
+        ) else 0
+
+        if ext in {".wav", ".flac"} or ct in {"audio/wav", "audio/x-wav", "audio/flac", "audio/x-flac"}:
+            fmt_rank = 4
+        elif ext in {".aiff", ".aif", ".alac"} or is_alac_m4a or ct in {"audio/aiff", "audio/x-aiff"}:
+            fmt_rank = 3
+        elif ext in {".m4a", ".aac", ".ogg", ".opus"} or ct in {"audio/mp4", "audio/x-m4a", "audio/m4a", "audio/aac", "audio/ogg", "audio/opus"}:
+            fmt_rank = 2
+        elif ext == ".mp3" or ct in {"audio/mpeg", "audio/mp3"}:
+            fmt_rank = 1
+        else:
+            fmt_rank = 0
+
+        fn_stem_norm = clean_plain_text(Path(fn).stem) if fn else ""
+        is_og_fn = 1 if (og_stem_norm and fn_stem_norm and fn_stem_norm == og_stem_norm) else 0
+
+        rank = (is_lossless, is_og_fn, fmt_rank, cl, -idx)
+        scored.append((rank, f"https://pillows.su/f/{pid}"))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [u for _, u in scored] + non_pillows
 
 
 async def download_track_audio(
@@ -714,14 +939,81 @@ def download_youtube_official_fallback(
     )
 
 
+def parse_timestamp_sec(value: str | float | int | None) -> float:
+    """Parse a non-negative start timestamp in seconds or mm:ss / hh:mm:ss format."""
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        if isinstance(value, bool):
+            raise ValueError(
+                f"Invalid timestamp '{value}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+            )
+        num = float(value)
+        if not math.isfinite(num) or num < 0.0:
+            raise ValueError(
+                f"Invalid timestamp '{value}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+            )
+        return num
+
+    raw = str(value).strip()
+    if not raw:
+        return 0.0
+    if ":" not in raw:
+        try:
+            num = float(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid timestamp '{raw}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+            ) from exc
+        if not math.isfinite(num) or num < 0.0:
+            raise ValueError(
+                f"Invalid timestamp '{raw}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+            )
+        return num
+
+    parts = raw.split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(
+            f"Invalid timestamp '{raw}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+        )
+    try:
+        nums = [float(p.strip()) for p in parts]
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid timestamp '{raw}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+        ) from exc
+    if any(not math.isfinite(n) or n < 0.0 for n in nums):
+        raise ValueError(
+            f"Invalid timestamp '{raw}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+        )
+    if len(nums) == 2:
+        mins, secs = nums
+        if not mins.is_integer() or secs >= 60.0:
+            raise ValueError(
+                f"Invalid timestamp '{raw}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+            )
+        return float(mins * 60.0 + secs)
+    hours, mins, secs = nums
+    if not hours.is_integer() or not mins.is_integer() or mins >= 60.0 or secs >= 60.0:
+        raise ValueError(
+            f"Invalid timestamp '{raw}'. Use seconds (e.g. 45) or mm:ss (e.g. 1:30)."
+        )
+    return float(hours * 3600.0 + mins * 60.0 + secs)
+
+
 def decode_audio_to_pcm(
     path: Path,
     max_seconds: float | None = None,
     *,
+    start_sec: float = 0.0,
     timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, float]:
     """Decode any audio/video file via FFmpeg into mono 11,025 Hz float32 PCM."""
-    cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-i", str(path)]
+    offset = parse_timestamp_sec(start_sec)
+    cmd = ["ffmpeg", "-hide_banner", "-v", "error"]
+    if offset > 0.0:
+        cmd.extend(["-ss", f"{offset:.3f}"])
+    cmd.extend(["-i", str(path)])
     if max_seconds is not None and max_seconds > 0:
         cmd.extend(["-t", str(max_seconds)])
     cmd.extend(
@@ -749,6 +1041,10 @@ def decode_audio_to_pcm(
     raw = proc.stdout
     usable = len(raw) - (len(raw) % 2)
     if usable < SAMPLE_RATE:  # < 0.5 seconds of s16le (2 bytes/sample)
+        if offset > 0.0:
+            raise DecodeError(
+                f"No audio found at timestamp {offset:g}s (past end of file or shorter than 0.5 seconds)"
+            )
         raise DecodeError("Decoded audio shorter than 0.5 seconds")
 
     pcm = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
@@ -761,6 +1057,7 @@ def decode_bytes_to_pcm(
     suffix: str = ".bin",
     max_seconds: float | None = 45.0,
     *,
+    start_sec: float = 0.0,
     timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, float]:
     """Write raw audio/video bytes to a temp file, decode via FFmpeg, and clean up."""
@@ -773,7 +1070,9 @@ def decode_bytes_to_pcm(
     tmp_path = Path(raw_tmp)
     try:
         tmp_path.write_bytes(data)
-        return decode_audio_to_pcm(tmp_path, max_seconds=max_seconds, timeout=timeout)
+        return decode_audio_to_pcm(
+            tmp_path, max_seconds=max_seconds, start_sec=start_sec, timeout=timeout
+        )
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -820,10 +1119,12 @@ def _download_with_ytdlp(
     url: str,
     max_seconds: float | None,
     *,
+    start_sec: float = 0.0,
     timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, float]:
     """Use yt-dlp to download audio from social media URLs and decode via FFmpeg."""
     validate_public_http_url(url)
+    offset = parse_timestamp_sec(start_sec)
     ytdlp = shutil.which("yt-dlp")
     if not ytdlp:
         raise DownloadError(
@@ -838,34 +1139,64 @@ def _download_with_ytdlp(
             "--no-warnings",
             "-q",
             "-f",
-            "bestaudio/best",
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
             "--max-filesize",
-            "50M",
+            "150M",
             "-o",
             out_tmpl,
         ]
-        attempts: list[list[str]] = []
-        if max_seconds is not None and max_seconds > 0:
-            clip_end = int(max_seconds) + 5
-            attempts.append([*base_cmd, "--download-sections", f"*0-{clip_end}", url])
-        attempts.append([*base_cmd, url])
+        attempts: list[tuple[list[str], bool, int]] = []
+        clip_start = max(0, int(offset))
+        has_max = max_seconds is not None and max_seconds > 0
+        if offset > 0.0:
+            if has_max:
+                clip_end = clip_start + int(max_seconds) + 5
+                attempts.append(
+                    ([*base_cmd, "--download-sections", f"*{clip_start}-{clip_end}", url], True, 60)
+                )
+            else:
+                attempts.append(
+                    ([*base_cmd, "--download-sections", f"*{clip_start}-inf", url], True, 60)
+                )
+            attempts.append(([*base_cmd, url], False, 90))
+        else:
+            attempts.append(([*base_cmd, url], False, 90))
+            if has_max:
+                clip_end = int(max_seconds) + 5
+                attempts.append(
+                    ([*base_cmd, "--download-sections", f"*0-{clip_end}", url], True, 60)
+                )
 
         last_err = ""
-        for cmd in attempts:
+        for cmd, already_trimmed, cmd_timeout in attempts:
             for stale in tmp_path.iterdir():
                 if stale.is_file():
                     stale.unlink(missing_ok=True)
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=45, check=False
-            )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=cmd_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                last_err = f"timed out after {cmd_timeout}s"
+                continue
             files = [
                 p
                 for p in tmp_path.iterdir()
                 if p.is_file() and not p.name.endswith(".part")
             ]
             if proc.returncode == 0 and files:
+                rem_start = (
+                    max(0.0, offset - float(int(offset))) if already_trimmed else offset
+                )
                 return decode_audio_to_pcm(
-                    files[0], max_seconds=max_seconds, timeout=timeout
+                    files[0],
+                    max_seconds=max_seconds,
+                    start_sec=rem_start,
+                    timeout=timeout,
                 )
             last_err = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
         raise DownloadError(f"yt-dlp failed for {url}: {last_err}")
@@ -880,11 +1211,14 @@ async def download_url_to_pcm(
     url: str,
     *,
     max_seconds: float | None = 45.0,
-    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    start_sec: float = 0.0,
+    max_bytes: int = MAX_INDEX_DOWNLOAD_BYTES,
     timeout: float = 30.0,
     decode_timeout: float | None = FFMPEG_QUERY_TIMEOUT_SEC,
 ) -> tuple[np.ndarray, float]:
     """Download an audio/video URL (pillows.su, imgur.gg, direct, or social via yt-dlp)."""
+    offset = parse_timestamp_sec(start_sec)
+    url = normalize_input_url(url)
     await asyncio.to_thread(validate_public_http_url, url)
 
     async def _guard_request(request: httpx.Request) -> None:
@@ -921,6 +1255,7 @@ async def download_url_to_pcm(
                     decode_audio_to_pcm,
                     dl.audio_path,
                     max_seconds,
+                    start_sec=offset,
                     timeout=decode_timeout,
                 )
             finally:
@@ -938,7 +1273,11 @@ async def download_url_to_pcm(
             )
             try:
                 return await asyncio.to_thread(
-                    decode_audio_to_pcm, path, max_seconds, timeout=decode_timeout
+                    decode_audio_to_pcm,
+                    path,
+                    max_seconds,
+                    start_sec=offset,
+                    timeout=decode_timeout,
                 )
             finally:
                 if is_temp:
@@ -946,7 +1285,11 @@ async def download_url_to_pcm(
 
         if _is_social_url(url):
             return await asyncio.to_thread(
-                _download_with_ytdlp, url, max_seconds, timeout=decode_timeout
+                _download_with_ytdlp,
+                url,
+                max_seconds,
+                start_sec=offset,
+                timeout=decode_timeout,
             )
 
         try:
@@ -954,19 +1297,45 @@ async def download_url_to_pcm(
                 client,
                 url,
                 None,
-                headers={"User-Agent": BROWSER_HEADERS["User-Agent"]},
+                headers={"User-Agent": BROWSER_HEADERS["User-Agent"], "Accept": "*/*"},
                 max_bytes=max_bytes,
             )
             try:
                 return await asyncio.to_thread(
-                    decode_audio_to_pcm, path, max_seconds, timeout=decode_timeout
+                    decode_audio_to_pcm,
+                    path,
+                    max_seconds,
+                    start_sec=offset,
+                    timeout=decode_timeout,
                 )
             finally:
                 if is_temp:
                     path.unlink(missing_ok=True)
-        except Exception:
+        except Exception as direct_exc:
+            direct_msg = str(direct_exc)
+            if (
+                _is_direct_cdn_url(url)
+                and isinstance(direct_exc, DownloadError)
+                and any(code in direct_msg for code in ("HTTP 403", "HTTP 404", "HTTP 410"))
+            ):
+                raise DownloadError(
+                    f"{direct_msg} (attachment link may have expired)"
+                ) from direct_exc
             if shutil.which("yt-dlp"):
-                return await asyncio.to_thread(
-                    _download_with_ytdlp, url, max_seconds, timeout=decode_timeout
-                )
+                try:
+                    return await asyncio.to_thread(
+                        _download_with_ytdlp,
+                        url,
+                        max_seconds,
+                        start_sec=offset,
+                        timeout=decode_timeout,
+                    )
+                except Exception:
+                    if isinstance(direct_exc, DownloadError) and (
+                        "HTTP 404" in direct_msg
+                        or "HTTP 410" in direct_msg
+                        or "exceeds" in direct_msg.lower()
+                    ):
+                        raise direct_exc
+                    raise
             raise

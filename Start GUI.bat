@@ -24,6 +24,13 @@ if not defined PY_CMD (
   exit /b 1
 )
 
+where ffmpeg >nul 2>nul
+if errorlevel 1 (
+  echo Warning: ffmpeg was not found on PATH. The GUI will open, but identifying audio requires ffmpeg.
+  echo Install ffmpeg via winget: winget install Gyan.FFmpeg
+  echo.
+)
+
 %PY_CMD% -m yeat_fp serve --open %*
 if errorlevel 1 (
   echo.

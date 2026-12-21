@@ -428,6 +428,20 @@ def build_download_filename(track: dict[str, Any], ext: str = ".bin") -> str:
     return f"{base}{clean_ext}"
 
 
+_NON_QUALITY_LABELS = frozenset(
+    {
+        "yes",
+        "no",
+        "released",
+        "lost",
+        "soundcloud",
+        "youtube",
+        "digital",
+        "physical release",
+    }
+)
+
+
 def _build_download_label(
     track_dict: dict[str, Any],
     *,
@@ -435,12 +449,25 @@ def _build_download_label(
     leaked_master: dict[str, Any] | None,
 ) -> str:
     if has_own_direct:
+        if leaked_master is not None and leaked_master.get("same_audio"):
+            parts_m: list[str] = []
+            tt = str(leaked_master.get("track_type") or "").strip()
+            qual = str(leaked_master.get("quality") or "").strip()
+            if tt and tt.lower() not in {"unknown"}:
+                parts_m.append(tt)
+            if qual and qual.lower() not in _NON_QUALITY_LABELS:
+                parts_m.append(qual)
+            if parts_m:
+                return " · ".join(parts_m)
+            lbl = str(leaked_master.get("label") or "").strip()
+            if lbl:
+                return lbl
         avail = str(track_dict.get("available_length") or "").strip()
         qual = str(track_dict.get("quality") or "").strip()
         parts: list[str] = []
         if avail and avail.lower() != "released":
             parts.append(avail)
-        if qual and qual.lower() not in {"yes", "no", "released", "lost"}:
+        if qual and qual.lower() not in _NON_QUALITY_LABELS:
             parts.append(qual)
         return " · ".join(parts) if parts else "Original File"
     if leaked_master is not None:
@@ -448,11 +475,64 @@ def _build_download_label(
     return ""
 
 
+_CELL_PROP_LABEL_MAP = {
+    "frequency": "Sample Rate",
+    "sample": "Sample Rate",
+    "sample rate": "Sample Rate",
+    "id3size": "ID3 Size",
+    "id3 size": "ID3 Size",
+    "handlerdescription": "Handler Description",
+    "handler description": "Handler Description",
+    "majorbrand": "Major Brand",
+    "major brand": "Major Brand",
+    "encode settingsr": "Encoder Settings",
+    "encoder settings": "Encoder Settings",
+    "encoder by": "Encoded By",
+    "encoded by": "Encoded By",
+    "datetimeoriginal": "DateTimeOriginal",
+    "createdate": "Create Date",
+    "modifydate": "Modify Date",
+}
+
+
+def parse_cell_properties(raw_note: str, *, default_label: str = "Property") -> list[dict[str, str]]:
+    """Parse Google Sheets cell note text into normalized label/value pairs."""
+    text = (raw_note or "").replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").strip()
+    if not text:
+        return []
+    items: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"^properties\s*:?$", line, re.IGNORECASE):
+            continue
+        if ":" in line:
+            key_raw, val_raw = line.split(":", 1)
+            key = " ".join(key_raw.strip().split())
+            val = val_raw.strip()
+            if not key or not val:
+                continue
+            label = _CELL_PROP_LABEL_MAP.get(key.lower(), key)
+        else:
+            label = default_label
+            val = line
+        sig = (label.lower(), val)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        items.append({"label": label, "value": val})
+    return items
+
+
 def enrich_track_payload(
     track_dict: dict[str, Any],
     *,
     sibling_clips: list[dict[str, Any]] | None = None,
     leaked_master: dict[str, Any] | None = None,
+    linked_release: dict[str, Any] | None = None,
+    related_unreleased: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return a shallow copy of track_dict enriched with a structured 'parsed' block."""
     out = dict(track_dict)
@@ -460,7 +540,13 @@ def enrich_track_payload(
     fallback_name = str(out.get("name") or "")
     name_info = parse_name_cell(full_name_cell, fallback_name)
     notes_info = parse_notes(str(out.get("notes") or ""))
-    cover_url = resolve_era_cover(str(out.get("era") or ""))
+    is_rel = str(out.get("sheet_tab") or "").strip().lower() == "released"
+    era = str(out.get("era") or "").strip()
+    raw_rec_era = str(out.get("recording_era") or "").strip() if is_rel else ""
+    rec_era = "" if raw_rec_era.lower() in {"", "n/a", "unknown", "?"} else raw_rec_era
+    out["recording_era"] = rec_era
+    cover_url = resolve_era_cover(era) or (resolve_era_cover(rec_era) if (is_rel and rec_era) else "")
+    distinct_rec_era = bool(is_rel and rec_era and _norm_era_key(rec_era) != _norm_era_key(era))
 
     primary_url = str(out.get("primary_url") or "")
     all_urls_raw = out.get("all_urls")
@@ -471,29 +557,46 @@ def enrich_track_payload(
 
     active_master: dict[str, Any] | None = None
     extra_links: list[dict[str, str]] = []
-    if not has_own_direct and leaked_master:
+    if leaked_master and (not has_own_direct or leaked_master.get("same_audio")):
         master_urls = extract_direct_download_urls(
             str(leaked_master.get("url") or ""),
             leaked_master.get("all_urls") if isinstance(leaked_master.get("all_urls"), list) else [],
         )
         if master_urls:
+            is_same_audio = bool(has_own_direct and leaked_master.get("same_audio"))
             active_master = {
                 "url": master_urls[0],
                 "all_urls": master_urls,
                 "label": str(leaked_master.get("label") or "Leaked Master"),
                 "quality": str(leaked_master.get("quality") or ""),
                 "available_length": str(leaked_master.get("available_length") or ""),
+                "track_type": str(leaked_master.get("track_type") or ""),
+                "era": str(leaked_master.get("era") or ""),
                 "sheet_url": str(leaked_master.get("sheet_url") or ""),
                 "sheet_row": int(leaked_master.get("sheet_row") or 0),
                 "name": str(leaked_master.get("name") or ""),
+                "same_audio": is_same_audio or bool(leaked_master.get("same_audio")),
+                "quality_note": str(leaked_master.get("quality_note") or ""),
+                "file_date_note": str(leaked_master.get("file_date_note") or ""),
             }
-            extra_links.append(
-                {
-                    "url": master_urls[0],
-                    "label": "Leaked Master",
-                    "platform": "imgur" if extract_imgur_code(master_urls[0]) else "pillows",
-                }
-            )
+            if not has_own_direct:
+                extra_links.append(
+                    {
+                        "url": master_urls[0],
+                        "label": "Leaked Master",
+                        "platform": "imgur" if extract_imgur_code(master_urls[0]) else "pillows",
+                    }
+                )
+
+    raw_q_note = str(out.get("quality_note") or "").strip()
+    raw_fd_note = str(out.get("file_date_note") or "").strip()
+    if is_rel and active_master and active_master.get("same_audio"):
+        if not raw_q_note:
+            raw_q_note = str(active_master.get("quality_note") or "").strip()
+        if not raw_fd_note:
+            raw_fd_note = str(active_master.get("file_date_note") or "").strip()
+    out["quality_note"] = raw_q_note
+    out["file_date_note"] = raw_fd_note
 
     downloadable = has_own_direct or (active_master is not None)
     links = categorize_urls(primary_url, all_urls, extra_download_urls=extra_links)
@@ -521,6 +624,10 @@ def enrich_track_payload(
         **name_info,
         **notes_info,
         "cover_url": cover_url,
+        "recording_era": rec_era if is_rel else "",
+        "has_distinct_recording_era": distinct_rec_era,
+        "file_properties": parse_cell_properties(raw_q_note, default_label="File Property"),
+        "file_date_properties": parse_cell_properties(raw_fd_note, default_label="File Timestamp"),
         "links": links,
         "downloadable": downloadable,
         "streamable": downloadable,
@@ -528,6 +635,8 @@ def enrich_track_payload(
             out, has_own_direct=has_own_direct, leaked_master=active_master
         ),
         "leaked_master": active_master,
+        "linked_release": linked_release,
+        "related_unreleased": list(related_unreleased or []),
         "clips": clips_payload,
     }
     return out

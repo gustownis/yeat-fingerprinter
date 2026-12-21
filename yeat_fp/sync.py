@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import random
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,10 +34,12 @@ from .config import (
 )
 from .db import FingerprintDB, _norm_clean_title
 from .downloader import (
+    _PILLOWS_META_CACHE,
     decode_audio_to_pcm,
     download_track_audio,
     download_youtube_official_fallback,
     parse_track_length_sec,
+    select_best_pillows_urls,
 )
 from .fingerprint import fingerprint_pcm
 from .sheet import (
@@ -43,8 +47,11 @@ from .sheet import (
     SheetParseResult,
     TrackEntry,
     _clean_plain_text,
+    extract_imgur_code,
+    extract_pillows_id,
     fetch_all_released_yeat_rows,
     fetch_released_tracks,
+    fetch_unreleased_cell_notes,
     fetch_unreleased_tracks,
     match_export_to_released,
     released_song_key,
@@ -66,6 +73,7 @@ class SyncSummary:
     pruned_stale: int = 0
     newly_indexed_tracks: list[dict[str, Any]] = field(default_factory=list)
     pruned_stale_tracks: list[dict[str, Any]] = field(default_factory=list)
+    cancelled: bool = False
 
 
 async def _process_one(
@@ -126,14 +134,31 @@ def _merge_parse_results(parts: list[SheetParseResult]) -> SheetParseResult:
     )
 
 
-def _export_quality_rank(exp: TrackEntry, rel: TrackEntry) -> tuple[int, int, float]:
+_OG_FILENAME_LINE_RE = re.compile(
+    r"^\s*og\s+filename(?:\s*\([^)]*\))?\s*:\s*(.+?)\s*$", re.IGNORECASE
+)
+
+
+def _extract_og_filename(notes: str) -> str:
+    for line in (notes or "").splitlines():
+        m = _OG_FILENAME_LINE_RE.match(line)
+        if m:
+            return " ".join(m.group(1).strip().lower().split())
+    return ""
+
+
+def _export_quality_rank(exp: TrackEntry, rel: TrackEntry) -> tuple[int, int, int, int, float]:
     """Rank competing Unreleased OG/Master exports targeting the same Released row."""
     is_master = 2 if (exp.track_type or "").strip().lower() == "master" else 1
     is_full = 1 if (exp.available_length or "").strip().lower() in {"og file", "full"} else 0
+    is_lossless = 1 if (exp.quality or "").strip().lower() == "lossless" else 0
+    exp_og = _extract_og_filename(exp.notes)
+    rel_og = _extract_og_filename(rel.notes)
+    og_match = 1 if (exp_og and rel_og and exp_og == rel_og) else 0
     exp_dur = parse_track_length_sec(exp.track_length or "")
     rel_dur = parse_track_length_sec(rel.track_length or "")
     dur_closeness = -abs(exp_dur - rel_dur) if (exp_dur and rel_dur) else 0.0
-    return (is_full, is_master, dur_closeness)
+    return (is_full, is_master, is_lossless, og_match, dur_closeness)
 
 
 def _promote_export_entry(exp: TrackEntry, rel: TrackEntry, rel_gid: str) -> TrackEntry:
@@ -155,6 +180,7 @@ def _promote_export_entry(exp: TrackEntry, rel: TrackEntry, rel_gid: str) -> Tra
         primary_url=exp.primary_url,
         sheet_tab="Released",
         sheet_gid=rel_gid,
+        recording_era=rel.recording_era,
         group_key=released_song_key(rel.era, rel.name, rel.track_type),
         link_index=1,
         link_count=1,
@@ -163,12 +189,13 @@ def _promote_export_entry(exp: TrackEntry, rel: TrackEntry, rel_gid: str) -> Tra
     )
 
 
-def _collect_best_exports(
+def _collect_best_exports_detailed(
     exports: list[TrackEntry],
     all_rel_rows: list[TrackEntry],
     rel_gid: str,
-) -> tuple[dict[int, TrackEntry], list[TrackEntry]]:
-    best_by_row: dict[int, tuple[tuple[int, int, float], TrackEntry]] = {}
+) -> tuple[dict[int, TrackEntry], list[TrackEntry], set[int]]:
+    best_by_row: dict[int, tuple[tuple[int, int, int, int, float], TrackEntry]] = {}
+    master_rows: set[int] = set()
     unmatched: list[TrackEntry] = []
     prepared = PreparedReleasedIndex(all_rel_rows)
     for exp in exports:
@@ -183,13 +210,31 @@ def _collect_best_exports(
         if m is None:
             unmatched.append(exp)
             continue
-        if (exp.available_length or "").strip().lower() in {"partial", "snippet"}:
+        avail_low = (exp.available_length or "").strip().lower()
+        if avail_low in {"partial", "snippet"}:
             continue
         rank = _export_quality_rank(exp, m)
         prev = best_by_row.get(m.sheet_row)
         if prev is None or rank > prev[0]:
             best_by_row[m.sheet_row] = (rank, _promote_export_entry(exp, m, rel_gid))
-    return {row: entry for row, (_, entry) in best_by_row.items()}, unmatched
+            is_full_master = (
+                (exp.track_type or "").strip().lower() == "master"
+                and avail_low in {"og file", "full"}
+            )
+            if is_full_master:
+                master_rows.add(m.sheet_row)
+            else:
+                master_rows.discard(m.sheet_row)
+    return {row: entry for row, (_, entry) in best_by_row.items()}, unmatched, master_rows
+
+
+def _collect_best_exports(
+    exports: list[TrackEntry],
+    all_rel_rows: list[TrackEntry],
+    rel_gid: str,
+) -> tuple[dict[int, TrackEntry], list[TrackEntry]]:
+    best_by_row, unmatched, _ = _collect_best_exports_detailed(exports, all_rel_rows, rel_gid)
+    return best_by_row, unmatched
 
 
 async def sync_sheet(
@@ -210,6 +255,10 @@ async def sync_sheet(
     rebuild_index: bool = True,
     show_progress: bool = True,
     console: Console | None = None,
+    db: FingerprintDB | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
+    use_cache: bool = True,
 ) -> SyncSummary:
     """Sync Unreleased and/or Released sheet tabs into SQLite + fast mmap index."""
     resolved_db = get_db_path(db_path)
@@ -217,15 +266,24 @@ async def sync_sheet(
     resolved_gid = get_sheet_gid(gid)
     out_console = console or Console()
 
+    def _emit(payload: dict[str, Any]) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(payload)
+            except Exception:
+                pass
+
     norm_tab = tab.strip().lower()
     if norm_tab not in {"unreleased", "released", "all"}:
         raise ValueError("tab must be one of: unreleased, released, all")
 
+    _emit({"phase": "fetching", "processed": 0, "total": 0})
     parse_parts: list[SheetParseResult] = []
     unrel_parsed: SheetParseResult | None = None
     rel_parsed: SheetParseResult | None = None
     all_rel_rows: list[TrackEntry] = []
     best_export_by_row: dict[int, TrackEntry] = {}
+    best_master_rows: set[int] = set()
     rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
 
     if norm_tab == "all":
@@ -235,34 +293,54 @@ async def sync_sheet(
                 resolved_gid,
                 allowed_lengths=categories,
                 exclude_released_exports=True,
+                include_ytdlp=include_ytdlp,
+                use_cache=use_cache,
             ),
             fetch_released_tracks(
-                resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
+                resolved_sheet_id,
+                rel_gid,
+                include_ytdlp=include_ytdlp,
+                use_cache=use_cache,
             ),
         )
-        all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
+        all_rel_rows = await fetch_all_released_yeat_rows(
+            resolved_sheet_id, rel_gid, use_cache=use_cache
+        )
     elif norm_tab == "released":
         rel_parsed, unrel_parsed = await asyncio.gather(
             fetch_released_tracks(
-                resolved_sheet_id, rel_gid, include_ytdlp=include_ytdlp
+                resolved_sheet_id,
+                rel_gid,
+                include_ytdlp=include_ytdlp,
+                use_cache=use_cache,
             ),
             fetch_unreleased_tracks(
-                resolved_sheet_id, resolved_gid, exclude_released_exports=True
+                resolved_sheet_id,
+                resolved_gid,
+                exclude_released_exports=True,
+                include_ytdlp=False,
+                use_cache=use_cache,
             ),
         )
-        all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
+        all_rel_rows = await fetch_all_released_yeat_rows(
+            resolved_sheet_id, rel_gid, use_cache=use_cache
+        )
     else:
         unrel_parsed = await fetch_unreleased_tracks(
             resolved_sheet_id,
             resolved_gid,
             allowed_lengths=categories,
             exclude_released_exports=True,
+            include_ytdlp=include_ytdlp,
+            use_cache=use_cache,
         )
         if unrel_parsed.released_exports:
-            all_rel_rows = await fetch_all_released_yeat_rows(resolved_sheet_id, rel_gid)
+            all_rel_rows = await fetch_all_released_yeat_rows(
+                resolved_sheet_id, rel_gid, use_cache=use_cache
+            )
 
     if unrel_parsed is not None and unrel_parsed.released_exports:
-        best_export_by_row, unmatched_exports = _collect_best_exports(
+        best_export_by_row, unmatched_exports, best_master_rows = _collect_best_exports_detailed(
             unrel_parsed.released_exports, all_rel_rows, rel_gid
         )
         # Keep unmatched exports in Unreleased so they are never lost or falsely pruned.
@@ -277,7 +355,9 @@ async def sync_sheet(
             upgraded_entries: list[TrackEntry] = []
             seen_rel_rows: set[int] = set()
             for e in rel_parsed.entries:
-                if e.source_key.startswith("ytdlp:") and e.sheet_row in best_export_by_row:
+                if e.sheet_row in best_export_by_row and (
+                    e.source_key.startswith("ytdlp:") or e.sheet_row in best_master_rows
+                ):
                     if e.sheet_row not in seen_rel_rows:
                         upgraded_entries.append(best_export_by_row[e.sheet_row])
                         seen_rel_rows.add(e.sheet_row)
@@ -291,6 +371,61 @@ async def sync_sheet(
             rel_parsed.entries = upgraded_entries
         parse_parts.append(rel_parsed)
     parsed = _merge_parse_results(parse_parts)
+
+    # For multi-mirror Released rows (and promoted single-song exports), prefer
+    # the lossless / OG Filename pillows.su mirror before indexing or deduping.
+    preferred_mirror_rows: set[int] = set()
+    multi_mirror_rel: list[TrackEntry] = []
+    if norm_tab in {"released", "all"}:
+        for e in parsed.entries:
+            if e.sheet_tab != "Released":
+                continue
+            pids = list(
+                dict.fromkeys(
+                    pid for u in e.all_urls if (pid := extract_pillows_id(u)) is not None
+                )
+            )
+            if len(pids) >= 2:
+                multi_mirror_rel.append(e)
+    if multi_mirror_rel:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=12.0, http2=False
+        ) as probe_client:
+            reordered_list = await asyncio.gather(
+                *(
+                    select_best_pillows_urls(
+                        e.all_urls,
+                        notes=e.notes,
+                        track_length=e.track_length,
+                        quality=e.quality,
+                        client=probe_client,
+                    )
+                    for e in multi_mirror_rel
+                )
+            )
+        for e, reordered in zip(multi_mirror_rel, reordered_list):
+            rpids = list(
+                dict.fromkeys(
+                    pid for u in reordered if (pid := extract_pillows_id(u)) is not None
+                )
+            )
+            if not rpids:
+                continue
+            best_pid = rpids[0]
+            imgur_urls = [
+                f"https://imgur.gg/f/{code}"
+                for u in reordered
+                if (code := extract_imgur_code(u)) is not None
+            ]
+            e.source_key = f"pillows:{best_pid}"
+            e.primary_url = f"https://pillows.su/f/{best_pid}"
+            e.all_urls = reordered
+            e.fallback_urls = [
+                *[f"https://pillows.su/f/{pid}" for pid in rpids[1:]],
+                *dict.fromkeys(imgur_urls),
+            ]
+            if best_pid in _PILLOWS_META_CACHE:
+                preferred_mirror_rows.add(e.sheet_row)
 
     active_released_rows: set[int] = (
         {r.sheet_row for r in all_rel_rows}
@@ -307,7 +442,10 @@ async def sync_sheet(
         }
     )
 
-    db = FingerprintDB(resolved_db)
+    owns_db = db is None
+    if db is None:
+        db = FingerprintDB(resolved_db)
+    was_cancelled = False
     try:
         # Refresh drifted sheet_row numbers & stable group_keys on existing Released rows
         # using row-independent identity (URLs -> (era, name+ver, type) -> (era, name+ver) -> fallbacks).
@@ -361,11 +499,11 @@ async def sync_sheet(
 
             with db._lock:
                 rel_db_rows = db.conn.execute(
-                    "SELECT id, source_key, sheet_row, era, name, track_type, track_length, "
-                    "group_key, all_urls_json FROM tracks "
-                    "WHERE status = 'indexed' AND sheet_tab = 'Released'"
+                    "SELECT id, source_key, sheet_row, era, COALESCE(recording_era, '') AS recording_era, "
+                    "name, full_name_cell, notes, track_length, track_type, quality, group_key, all_urls_json "
+                    "FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Released'"
                 ).fetchall()
-                drift_updates: list[tuple[int, str, str, str, str, str, str, str, str, str, int]] = []
+                drift_updates: list[tuple[int, str, str, str, str, str, str, str, str, str, str, int]] = []
                 for dr in rel_db_rows:
                     cur_srow = int(dr["sheet_row"] or 0)
                     cur_gk = dr["group_key"] or ""
@@ -384,18 +522,18 @@ async def sync_sheet(
                             _clean_plain_text(dr["track_type"] or ""),
                         )
                         target = unique_t2.get(k2)
-                    if target is None:
-                        k3 = (
-                            _clean_plain_text(dr["era"] or ""),
-                            _clean_plain_text(dr["name"] or ""),
-                        )
-                        target = unique_t3.get(k3)
                     if target is None and db_urls:
                         for u in db_urls:
                             hit = unique_by_url.get(_norm_url(str(u)))
                             if hit is not None:
                                 target = hit
                                 break
+                    if target is None:
+                        k3 = (
+                            _clean_plain_text(dr["era"] or ""),
+                            _clean_plain_text(dr["name"] or ""),
+                        )
+                        target = unique_t3.get(k3)
                     if target is None:
                         tlen = (dr["track_length"] or "").strip()
                         if tlen:
@@ -415,6 +553,12 @@ async def sync_sheet(
                         or new_gk != cur_gk
                         or (dr["name"] or "") != target.name
                         or (dr["era"] or "") != target.era
+                        or (dr["recording_era"] or "") != target.recording_era
+                        or (dr["full_name_cell"] or "") != target.full_name_cell
+                        or (dr["notes"] or "") != target.notes
+                        or (dr["track_length"] or "") != target.track_length
+                        or (dr["track_type"] or "") != target.track_type
+                        or (dr["quality"] or "") != target.quality
                     ):
                         merged_urls = list(dict.fromkeys([*db_urls, *target.all_urls]))
                         drift_updates.append(
@@ -422,6 +566,7 @@ async def sync_sheet(
                                 target.sheet_row,
                                 new_gk,
                                 target.era,
+                                target.recording_era,
                                 target.name,
                                 target.full_name_cell,
                                 target.notes,
@@ -435,7 +580,7 @@ async def sync_sheet(
                 if drift_updates:
                     with db.conn:
                         db.conn.executemany(
-                            "UPDATE tracks SET sheet_row = ?, group_key = ?, era = ?, name = ?, "
+                            "UPDATE tracks SET sheet_row = ?, group_key = ?, era = ?, recording_era = ?, name = ?, "
                             "full_name_cell = ?, notes = ?, track_length = ?, track_type = ?, "
                             "quality = ?, all_urls_json = ? WHERE id = ?",
                             drift_updates,
@@ -448,6 +593,34 @@ async def sync_sheet(
             if norm_tab in {"released", "all"}
             else {}
         )
+        indexed_released_keys = (
+            db.get_indexed_released_source_keys()
+            if norm_tab in {"released", "all"}
+            else {}
+        )
+        all_live_direct_keys: set[str] = set()
+        if norm_tab in {"released", "all"}:
+            def _add_direct_keys_from_urls(urls: list[str]) -> None:
+                for u in urls:
+                    pid = extract_pillows_id(u)
+                    if pid:
+                        all_live_direct_keys.add(f"pillows:{pid}")
+                    code = extract_imgur_code(u)
+                    if code:
+                        all_live_direct_keys.add(f"imgur:{code}")
+
+            for r in all_rel_rows:
+                _add_direct_keys_from_urls(r.all_urls)
+            if unrel_parsed is not None:
+                for e in unrel_parsed.entries:
+                    if e.source_key.startswith(("pillows:", "imgur:")):
+                        all_live_direct_keys.add(e.source_key)
+                    _add_direct_keys_from_urls(e.all_urls)
+                for e in unrel_parsed.released_exports:
+                    if e.source_key.startswith(("pillows:", "imgur:")):
+                        all_live_direct_keys.add(e.source_key)
+                    _add_direct_keys_from_urls(e.all_urls)
+
         to_process: list[TrackEntry] = []
         metadata_to_refresh: list[TrackEntry] = []
         already_indexed = 0
@@ -466,10 +639,32 @@ async def sync_sheet(
                 and not force
             ):
                 cur_src = indexed_released_sources[entry.sheet_row]
-                # Upgrade compressed ytdlp/YT rips when a direct studio OG/Master file appears.
+                # Upgrade compressed ytdlp/YT rips or replaced direct audio links when a new OG/Master file appears.
+                cur_keys = indexed_released_keys.get(entry.sheet_row, set())
+                replaced_direct_link = (
+                    cur_src in {"pillows_get", "pillows_download", "imgur_gg"}
+                    and bool(cur_keys)
+                    and not any(k in all_live_direct_keys for k in cur_keys)
+                )
+                superseded_by_master = (
+                    cur_src in {"pillows_get", "pillows_download", "imgur_gg"}
+                    and entry.sheet_row in best_master_rows
+                    and entry.source_key == best_export_by_row[entry.sheet_row].source_key
+                    and entry.source_key not in cur_keys
+                )
+                upgraded_preferred_mirror = (
+                    cur_src in {"pillows_get", "pillows_download", "imgur_gg"}
+                    and entry.sheet_row in preferred_mirror_rows
+                    and entry.source_key not in cur_keys
+                )
                 can_upgrade_to_direct = (
                     entry.source_key.startswith(("pillows:", "imgur:"))
-                    and cur_src in {"ytdlp", "ytdlp_yt_fallback"}
+                    and (
+                        cur_src in {"ytdlp", "ytdlp_yt_fallback"}
+                        or replaced_direct_link
+                        or superseded_by_master
+                        or upgraded_preferred_mirror
+                    )
                 )
                 if not can_upgrade_to_direct:
                     already_indexed += 1
@@ -494,6 +689,18 @@ async def sync_sheet(
         pruned_stale = 0
         newly_indexed_tracks: list[dict[str, Any]] = []
         pruned_stale_tracks: list[dict[str, Any]] = []
+
+        _emit(
+            {
+                "phase": "indexing",
+                "processed": 0,
+                "total": len(to_process),
+                "already_indexed": already_indexed,
+                "newly_indexed": 0,
+                "failed": 0,
+                "current_name": "",
+            }
+        )
 
         if to_process:
             sem = asyncio.Semaphore(max(1, concurrency))
@@ -523,12 +730,16 @@ async def sync_sheet(
                     console=out_console,
                     disable=not show_progress,
                 )
+                done_count = 0
                 try:
                     with progress:
                         p_task = progress.add_task(
                             f"Indexing ({norm_tab}) tracks", total=len(tasks)
                         )
                         for fut in asyncio.as_completed(tasks):
+                            if cancel_event is not None and cancel_event.is_set():
+                                was_cancelled = True
+                                break
                             entry, src_used, dur_sec, landmarks, err = await fut
                             if (
                                 err is None
@@ -558,7 +769,24 @@ async def sync_sheet(
                                 norm_n = _norm_clean_title(entry.name)
                                 if norm_n:
                                     unready_norm_names.add(norm_n)
+                            done_count += 1
                             progress.advance(p_task)
+                            _emit(
+                                {
+                                    "phase": "indexing",
+                                    "processed": done_count,
+                                    "total": len(to_process),
+                                    "already_indexed": already_indexed,
+                                    "newly_indexed": newly_indexed,
+                                    "failed": failed,
+                                    "current_name": entry.name,
+                                }
+                            )
+                        if was_cancelled:
+                            for t in tasks:
+                                if not t.done():
+                                    t.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     for t in tasks:
                         if not t.done():
@@ -567,11 +795,26 @@ async def sync_sheet(
                     raise
 
         # Deduplicate Released rows if multiple mirrors ever shared one sheet_row
-        if norm_tab in {"released", "all"}:
-            pruned_stale += db.dedupe_released_rows()
+        if not was_cancelled and norm_tab in {"released", "all"}:
+            active_rel_keys = {
+                e.source_key for e in parsed.entries if e.sheet_tab == "Released"
+            }
+            pruned_stale += db.dedupe_released_rows(active_source_keys=active_rel_keys)
+
+        # Persist Unreleased Col K/E cell notes (audio properties & file timestamps)
+        if not was_cancelled and norm_tab in {"unreleased", "all"}:
+            try:
+                cell_notes = await fetch_unreleased_cell_notes(
+                    resolved_sheet_id, resolved_gid, use_cache=use_cache
+                )
+                db.set_unreleased_cell_notes(cell_notes)
+            except Exception as exc:
+                out_console.print(
+                    f"[yellow]Warning:[/yellow] Could not refresh Unreleased cell notes: {exc}"
+                )
 
         # Auto-prune stale/replaced clips (e.g. old snippets once full CDQ is indexed)
-        if prune_stale and limit is None and categories is None:
+        if not was_cancelled and prune_stale and limit is None and categories is None:
             synced_tabs: list[str] = []
             if norm_tab in {"unreleased", "all"}:
                 synced_tabs.append("Unreleased")
@@ -635,9 +878,35 @@ async def sync_sheet(
         if rebuild_index and (
             newly_indexed > 0 or pruned_stale > 0 or not db.has_fast_index()
         ):
+            _emit(
+                {
+                    "phase": "rebuilding",
+                    "processed": len(to_process) if not was_cancelled else newly_indexed + failed,
+                    "total": len(to_process),
+                    "already_indexed": already_indexed,
+                    "newly_indexed": newly_indexed,
+                    "failed": failed,
+                    "pruned_stale": pruned_stale,
+                    "current_name": "",
+                }
+            )
             db.build_fast_index()
     finally:
-        db.close()
+        if owns_db:
+            db.close()
+
+    _emit(
+        {
+            "phase": "cancelled" if was_cancelled else "done",
+            "processed": len(to_process) if not was_cancelled else newly_indexed + failed,
+            "total": len(to_process),
+            "already_indexed": already_indexed,
+            "newly_indexed": newly_indexed,
+            "failed": failed,
+            "pruned_stale": pruned_stale,
+            "current_name": "",
+        }
+    )
 
     return SyncSummary(
         total_matching_length=parsed.total_matching_length,
@@ -651,6 +920,7 @@ async def sync_sheet(
         pruned_stale=pruned_stale,
         newly_indexed_tracks=newly_indexed_tracks,
         pruned_stale_tracks=pruned_stale_tracks,
+        cancelled=was_cancelled,
     )
 
 
@@ -684,7 +954,10 @@ async def upgrade_released_previews(
     resolved_db = get_db_path(db_path)
     out_console = console or Console()
 
-    db = FingerprintDB(resolved_db)
+    owns_db = db is None
+    if db is None:
+        db = FingerprintDB(resolved_db)
+    was_cancelled = False
     try:
         with db._lock:
             sql = (
@@ -882,6 +1155,7 @@ async def upgrade_released_previews(
                     primary_url=yt_url or rel.primary_url,
                     sheet_tab="Released",
                     sheet_gid=rel.sheet_gid or RELEASED_SHEET_GID,
+                    recording_era=rel.recording_era,
                     group_key=c["group_key"],
                     all_urls=merged_urls,
                 )

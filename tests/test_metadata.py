@@ -8,6 +8,7 @@ from yeat_fp.metadata import (
     build_download_filename,
     categorize_urls,
     enrich_track_payload,
+    parse_cell_properties,
     parse_name_cell,
     parse_notes,
     resolve_era_cover,
@@ -79,6 +80,18 @@ class TestMetadata(unittest.TestCase):
         self.assertEqual(resolve_era_cover("LYFESTYLE"), resolve_era_cover("LYFESTYLE [V2]"))
         self.assertEqual(resolve_era_cover("ADL (Deluxe)"), resolve_era_cover("ADL [V3]"))
         self.assertEqual(resolve_era_cover("2 Alivë (Geëk Pack)"), resolve_era_cover("2 Alivë (Geek Pack)"))
+        self.assertEqual(
+            resolve_era_cover("Slime In Da City"),
+            "https://i1.sndcdn.com/artworks-000442852935-a0twto-original.jpg",
+        )
+        self.assertEqual(
+            resolve_era_cover("Collaboration with 2kthagoon"),
+            "https://i1.sndcdn.com/artworks-000442852935-a0twto-original.jpg",
+        )
+        self.assertEqual(
+            resolve_era_cover("Lyfëstyle [V1]"),
+            "https://i.ibb.co/sJVTZx8x/Lyfe-style-V1-jpg-filename-UTF-8-Lyfe-style-V1.jpg",
+        )
         self.assertEqual(resolve_era_cover("Ongoing"), "")
         self.assertEqual(resolve_era_cover("Nonexistent Era 9999"), "")
 
@@ -133,6 +146,55 @@ class TestMetadata(unittest.TestCase):
             any(ln["label"] == "Leaked Master" for ln in enriched_master["parsed"]["links"])
         )
 
+        # Released SoundCloud row with direct pillows.su link should not badge download as "SoundCloud"
+        rel_sc_direct = {
+            "track_id": 10,
+            "name": "Flawless",
+            "full_name_cell": "Flawless",
+            "era": "Hold Ön",
+            "sheet_tab": "Released",
+            "available_length": "Released",
+            "quality": "SoundCloud",
+            "primary_url": "https://pillows.su/f/33333333333333333333333333333333",
+            "all_urls": [
+                "https://pillows.su/f/33333333333333333333333333333333",
+                "https://soundcloud.com/lilyeat/flawless",
+            ],
+            "notes": "",
+        }
+        enriched_sc = enrich_track_payload(rel_sc_direct)
+        self.assertTrue(enriched_sc["parsed"]["downloadable"])
+        self.assertEqual(enriched_sc["parsed"]["download_label"], "Original File")
+
+    def test_recording_era_cover_priority_and_distinct_flag(self) -> None:
+        glisten = {
+            "track_id": 1825,
+            "name": "Glisten - Backends",
+            "full_name_cell": "Glisten - Backends\n(feat. Yeat)",
+            "era": "2093",
+            "recording_era": "I'm So Me",
+            "sheet_tab": "Released",
+            "available_length": "Released",
+            "quality": "No",
+            "primary_url": "https://soundcloud.com/senseicay/glisten-x-yeat-backends",
+            "all_urls": ["https://soundcloud.com/senseicay/glisten-x-yeat-backends"],
+            "notes": "",
+        }
+        enriched = enrich_track_payload(glisten)
+        self.assertEqual(enriched["recording_era"], "I'm So Me")
+        self.assertTrue(enriched["parsed"]["has_distinct_recording_era"])
+        self.assertEqual(enriched["parsed"]["cover_url"], resolve_era_cover("2093"))
+
+        # Falls back to Recording Era cover when Release Era has no cover art
+        fallback = dict(glisten, era="Ongoing", recording_era="I'm So Me")
+        enriched_fb = enrich_track_payload(fallback)
+        self.assertEqual(enriched_fb["parsed"]["cover_url"], resolve_era_cover("I'm So Me"))
+
+        # Same recording and release era -> has_distinct_recording_era is False
+        same = dict(glisten, recording_era="2093")
+        enriched_same = enrich_track_payload(same)
+        self.assertFalse(enriched_same["parsed"]["has_distinct_recording_era"])
+
     def test_build_download_filename_sanitizes_and_dedupes_ext(self) -> None:
         t1 = {
             "name": "Grind",
@@ -148,6 +210,90 @@ class TestMetadata(unittest.TestCase):
             "notes": "OG Filename (Partial): king god me prod synth...\nRecorded for ADL.",
         }
         self.assertEqual(build_download_filename(t2, ".mp3"), "Yeat - king god me [V1].mp3")
+
+    def test_parse_cell_properties_and_enrich_inheritance(self) -> None:
+        raw_q = (
+            "Properties\n"
+            "Codec: MPEG-1 Audio Layer III\n"
+            "Bitrate: 160 kbps\n"
+            "Frequency: 44100 Hz\n"
+            "ID3Size: 4096\n"
+            "Encode\xa0Settingsr: Logic Pro X 10.5.1\n"
+            "Sample Rate: 44100 Hz\n"
+            "Custom Flag"
+        )
+        props = parse_cell_properties(raw_q, default_label="File Property")
+        self.assertEqual(
+            props,
+            [
+                {"label": "Codec", "value": "MPEG-1 Audio Layer III"},
+                {"label": "Bitrate", "value": "160 kbps"},
+                {"label": "Sample Rate", "value": "44100 Hz"},
+                {"label": "ID3 Size", "value": "4096"},
+                {"label": "Encoder Settings", "value": "Logic Pro X 10.5.1"},
+                {"label": "File Property", "value": "Custom Flag"},
+            ],
+        )
+
+        # Direct Unreleased track
+        unrel = {
+            "track_id": 1,
+            "name": "Demo",
+            "full_name_cell": "Demo",
+            "era": "Up 2 Më [V1]",
+            "sheet_tab": "Unreleased",
+            "available_length": "OG File",
+            "quality": "CD Quality",
+            "quality_note": raw_q,
+            "file_date_note": "DateTimeOriginal: 2025:04:08 22:13:46",
+            "primary_url": "https://pillows.su/f/" + "1" * 32,
+            "all_urls": ["https://pillows.su/f/" + "1" * 32],
+            "notes": "",
+        }
+        enr_u = enrich_track_payload(unrel)
+        self.assertEqual(len(enr_u["parsed"]["file_properties"]), 6)
+        self.assertEqual(
+            enr_u["parsed"]["file_date_properties"],
+            [{"label": "DateTimeOriginal", "value": "2025:04:08 22:13:46"}],
+        )
+
+        # Released track inherits file properties from same_audio leaked master
+        rel = {
+            "track_id": 2,
+            "name": "MISS MY DAWG",
+            "full_name_cell": "MISS MY DAWG",
+            "era": "COCOON",
+            "sheet_tab": "Released",
+            "available_length": "Released",
+            "quality": "Yes",
+            "primary_url": "https://pillows.su/f/" + "2" * 32,
+            "all_urls": ["https://pillows.su/f/" + "2" * 32],
+            "notes": "",
+        }
+        enr_r = enrich_track_payload(
+            rel,
+            leaked_master={
+                "url": "https://pillows.su/f/" + "2" * 32,
+                "all_urls": ["https://pillows.su/f/" + "2" * 32],
+                "label": "Leaked Master",
+                "quality": "Lossless",
+                "track_type": "Master",
+                "same_audio": True,
+                "quality_note": "Properties\nCodec: PCM\nSample Rate: 48000 Hz",
+                "file_date_note": "CreateDate: 2026:01:01 12:00:00",
+            },
+        )
+        self.assertEqual(
+            enr_r["parsed"]["file_properties"],
+            [
+                {"label": "Codec", "value": "PCM"},
+                {"label": "Sample Rate", "value": "48000 Hz"},
+            ],
+        )
+        self.assertEqual(
+            enr_r["parsed"]["file_date_properties"],
+            [{"label": "Create Date", "value": "2026:01:01 12:00:00"}],
+        )
 
 
 if __name__ == "__main__":

@@ -11,4 +11,8 @@ else
   exit 1
 fi
 
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "Warning: ffmpeg was not found on PATH. The GUI will open, but identifying audio requires ffmpeg." >&2
+fi
+
 exec "$PY_CMD" -m yeat_fp serve --open "$@"

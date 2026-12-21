@@ -11,6 +11,7 @@
   </head>
   <body>
     <div class="ambient-bg" aria-hidden="true"></div>
+    <div id="sr-status" class="sr-only" role="status" aria-live="polite"></div>
 
     <div id="drag-overlay" class="drag-overlay" hidden aria-hidden="true">
       <div class="drag-overlay-box">
@@ -25,18 +26,17 @@
     </div>
 
     <div class="app-wrap">
-      <main class="shell">
+      <div class="shell">
         <header class="topbar">
           <div class="brand">
             <img class="brand-mark" src="./assets/favicon.svg" alt="" width="40" height="40" />
             <div class="brand-copy">
-              <p class="eyebrow">ACOUSTIC FINGERPRINTER</p>
               <h1>Yeat Fingerprinter</h1>
             </div>
           </div>
 
           <div class="top-status">
-            <div id="health-pill" class="health-pill" title="Database &amp; index status">
+            <div id="health-pill" class="health-pill" title="Database and index status">
               <span class="status-dot" id="health-dot"></span>
               <span id="health-text">Connecting...</span>
             </div>
@@ -44,126 +44,389 @@
           </div>
         </header>
 
-        <section id="auth-banner" class="auth-banner" hidden aria-label="API Key Authentication">
-          <div class="auth-banner-copy">
-            <strong>API key required</strong>
-            <span class="muted">This server enforces <code>X-API-Key</code>. Key stays in sessionStorage for this tab.</span>
-          </div>
-          <form id="api-key-form" class="auth-form">
-            <input id="api-key-input" type="password" placeholder="Enter X-API-Key" autocomplete="off" />
-            <button class="btn solid small" type="submit">Unlock</button>
-            <button id="api-key-clear" class="btn small" type="button">Clear</button>
-          </form>
-        </section>
-
-        <div class="modebar">
-          <nav class="tabs" role="tablist" aria-label="Workspace view">
-            <button id="tab-identify" class="tab on" type="button" role="tab" aria-selected="true" aria-controls="view-identify">Identify</button>
-            <button id="tab-search" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-search">Search Tracker</button>
-          </nav>
-          <span id="sync-meta" class="sync-meta"></span>
-        </div>
-
-        <section id="view-identify" role="tabpanel" aria-labelledby="tab-identify">
-          <div class="panel input-panel">
-            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop an audio or video file here, or click to choose a file">
-              <input id="file-input" type="file" accept="audio/*,video/*,.opus,.flac,.wav,.mp3,.m4a,.ogg,.aac,.alac,.webm,.mp4,.mov,.mkv" hidden />
-              <div class="dropzone-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M9 18V5l12-2v13" />
-                  <circle cx="6" cy="18" r="3" />
-                  <circle cx="18" cy="16" r="3" />
-                </svg>
-              </div>
-              <div class="dropzone-text">
-                <p class="dropzone-title">Drop audio or video file here</p>
-                <p class="dropzone-sub">Click to browse, drag anywhere onto this window, or press Ctrl+V to paste a file or link</p>
-              </div>
+        <main class="workspace">
+          <section id="auth-banner" class="auth-banner" hidden aria-label="API Key Authentication">
+            <div class="auth-banner-copy">
+              <strong>API key required</strong>
+              <span class="muted">This server enforces <code>X-API-Key</code>. Key stays in sessionStorage for this tab.</span>
             </div>
-
-            <form id="url-form" class="url-row">
-              <input
-                id="url-input"
-                type="url"
-                placeholder="or paste pillows.su, imgur.gg, TikTok, X, YouTube, Instagram, or SoundCloud link"
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <button id="url-submit" class="btn solid" type="submit">Identify</button>
+            <form id="api-key-form" class="auth-form" novalidate>
+              <label class="sr-only" for="api-key-input">Server API key</label>
+              <input id="api-key-input" type="password" placeholder="Enter X-API-Key" autocomplete="off" />
+              <button class="btn solid small" type="submit">Unlock</button>
+              <button id="api-key-clear" class="btn small" type="button">Clear</button>
             </form>
+            <p id="auth-hint" class="field-hint" role="alert" hidden></p>
+          </section>
 
-            <div class="options-row">
-              <label class="check">
-                <input id="opt-timeline" type="checkbox" />
-                <span>Timeline mode</span>
-              </label>
-              <label class="check">
-                <input id="opt-speed" type="checkbox" checked />
-                <span>Speed search</span>
-              </label>
-              <label class="check">
-                <input id="opt-pitch" type="checkbox" checked />
-                <span>Pitch search</span>
-              </label>
-              <button id="rescan-btn" class="chip rescan-btn" type="button" hidden>Re-scan</button>
+          <div class="modebar">
+            <nav class="tabs" role="tablist" aria-label="Workspace view">
+              <button id="tab-identify" class="tab on" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="view-identify">Identify</button>
+              <button id="tab-search" class="tab" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="view-search">Search Tracker</button>
+              <button id="tab-database" class="tab" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="view-database">Database</button>
+            </nav>
+            <div class="modebar-meta">
+              <span id="sync-meta" class="sync-meta"></span>
+              <button id="refresh-tracker-btn" class="chip small-chip" type="button" title="Refresh live metadata (eras, notes, links) from Yeat Tracker">Refresh tracker</button>
             </div>
           </div>
 
-          <section id="clip-bar" class="panel clip-bar" hidden aria-label="Loaded query clip">
-            <div class="clip-bar-head">
-              <div class="clip-info">
-                <strong id="clip-name" class="clip-name"></strong>
-                <span id="clip-meta" class="muted"></span>
+          <section id="view-identify" role="tabpanel" aria-labelledby="tab-identify">
+            <div id="empty-db-banner" class="notice warn empty-db-banner" hidden>
+              <div class="empty-db-copy">
+                <p class="notice-title">No fingerprint database loaded yet</p>
+                <p class="notice-body">Download the pre-built snapshot from GitHub Releases and import it in the Database tab before identifying clips.</p>
               </div>
-              <button id="clip-clear" class="btn small" type="button">Clear</button>
+              <button id="empty-db-open-btn" class="btn small" type="button">Open Database tab</button>
             </div>
-            <audio id="local-audio" class="local-audio" controls preload="metadata" hidden></audio>
-            <div id="scan-progress" class="scan-progress" hidden>
-              <div class="progress-bar busy"><i></i></div>
-              <p id="scan-status" class="muted" role="status" aria-live="polite">Decoding and fingerprinting audio...</p>
+            <div class="input-section">
+              <div class="input-hero-grid">
+                <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop an audio or video file here, or click to choose a file">
+                  <input id="file-input" type="file" accept="audio/*,video/*,.opus,.flac,.wav,.mp3,.m4a,.ogg,.aac,.alac,.webm,.mp4,.mov,.mkv" hidden />
+                  <div class="dropzone-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M9 18V5l12-2v13" />
+                      <circle cx="6" cy="18" r="3" />
+                      <circle cx="18" cy="16" r="3" />
+                    </svg>
+                  </div>
+                  <div class="dropzone-text">
+                    <p class="dropzone-title">Drop audio or video file here</p>
+                    <p class="dropzone-sub">Click to browse or drag anywhere onto this window<span class="paste-hint"> · Press <kbd id="paste-kbd">Ctrl+V</kbd> to paste a file or link</span></p>
+                    <p class="dropzone-note">No file size limit locally — larger or longer files just take a bit longer to process.</p>
+                  </div>
+                </div>
+
+                <div id="mic-card" class="mic-card">
+                  <button id="mic-btn" class="mic-trigger" type="button" aria-pressed="false" aria-label="Listen with microphone like Shazam">
+                    <span class="mic-orb" aria-hidden="true">
+                      <span class="mic-ring mic-ring-1"></span>
+                      <span class="mic-ring mic-ring-2"></span>
+                      <span class="mic-orb-core">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                          <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                          <line x1="12" y1="19" x2="12" y2="22" />
+                        </svg>
+                      </span>
+                    </span>
+                    <span class="mic-copy">
+                      <span id="mic-title" class="mic-title">Listen with Mic</span>
+                      <span id="mic-sub" class="mic-sub">Identify playing audio like Shazam</span>
+                    </span>
+                  </button>
+                  <div id="mic-live-controls" class="mic-live-controls" hidden>
+                    <div class="mic-meter" aria-hidden="true"><i id="mic-meter-fill"></i></div>
+                    <div class="mic-live-row">
+                      <span id="mic-timer" class="mic-timer">0:00 / 0:15</span>
+                      <button id="mic-cancel" class="chip small-chip mic-cancel-btn" type="button">Cancel</button>
+                    </div>
+                    <p id="mic-hint" class="mic-hint" role="status" aria-live="polite" hidden></p>
+                  </div>
+                  <select id="mic-device-select" class="mic-device-select" aria-label="Microphone input device" hidden></select>
+                </div>
+              </div>
+
+              <form id="url-form" class="url-row" novalidate>
+                <label class="sr-only" for="url-input">Audio or video URL to identify</label>
+                <input
+                  id="url-input"
+                  type="url"
+                  placeholder="or paste any audio/video link (Discord, pillows.su, YouTube, TikTok, X, IG...)"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-describedby="url-hint"
+                />
+                <button id="url-submit" class="btn solid" type="submit">Identify</button>
+              </form>
+              <p id="url-hint" class="field-hint" role="alert" hidden></p>
+
+              <div class="options-row">
+                <label class="check" title="Scan an entire multi-song recording, IG Live, or compilation and map every song segment.">
+                  <input id="opt-timeline" type="checkbox" />
+                  <span>Timeline mode</span>
+                </label>
+                <label class="check" title="Check sped-up and slowed edits (0.74x–1.32x) if no normal-speed match is found.">
+                  <input id="opt-speed" type="checkbox" checked />
+                  <span>Speed search</span>
+                </label>
+                <label class="check" title="Check pitch-shifted edits (-3 to +3 semitones) if no standard match is found.">
+                  <input id="opt-pitch" type="checkbox" checked />
+                  <span>Pitch search</span>
+                </label>
+                <label class="timestamp-field" title="Start identifying from this offset (seconds like 45, or mm:ss like 1:30).">
+                  <span>Start at</span>
+                  <input
+                    id="opt-timestamp"
+                    type="text"
+                    inputmode="decimal"
+                    placeholder="0:00"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Start timestamp (seconds or mm:ss)"
+                  />
+                </label>
+                <details class="options-help">
+                  <summary>What do these do?</summary>
+                  <p><strong>Timeline mode</strong> scans a full recording to list every song with timestamps. <strong>Speed search</strong> catches sped-up or slowed clips, <strong>Pitch search</strong> catches pitch-shifted uploads without tempo change, and <strong>Start at</strong> jumps into a specific second or mm:ss in a multi-snippet file or link.</p>
+                </details>
+                <button id="rescan-btn" class="chip rescan-btn" type="button" hidden>Re-scan</button>
+              </div>
             </div>
+
+            <section id="clip-bar" class="panel clip-bar" hidden aria-label="Loaded query clip">
+              <div class="clip-bar-head">
+                <div class="clip-info">
+                  <strong id="clip-name" class="clip-name"></strong>
+                  <span id="clip-meta" class="muted"></span>
+                </div>
+                <div class="clip-actions">
+                  <button id="clip-scan-here" class="chip" type="button" hidden>Identify from 0:00</button>
+                  <button id="clip-clear" class="btn small" type="button">Clear</button>
+                </div>
+              </div>
+              <audio id="local-audio" class="local-audio" controls preload="metadata" hidden></audio>
+              <div id="scan-progress" class="scan-progress" hidden>
+                <div class="progress-bar busy"><i></i></div>
+                <div class="scan-progress-row">
+                  <p id="scan-status" class="muted" role="status" aria-live="polite">Decoding and fingerprinting audio...</p>
+                  <button id="scan-cancel" class="btn small" type="button">Cancel</button>
+                </div>
+              </div>
+            </section>
+
+            <div id="identify-error" class="notice error" role="alert" hidden></div>
+
+            <section id="result-area" hidden></section>
+
+            <section id="history-wrap" class="history-wrap" hidden>
+              <details id="history-details" class="history-details">
+                <summary>Session history (<span id="history-count">0</span>)</summary>
+                <div class="history-head">
+                  <span class="muted">Click any item to restore its result.</span>
+                  <button id="history-clear" class="btn small" type="button">Clear history</button>
+                </div>
+                <ul id="history-list" class="history-list"></ul>
+              </details>
+            </section>
           </section>
 
-          <p id="identify-error" class="notice error" role="alert" hidden></p>
+          <section id="view-search" role="tabpanel" aria-labelledby="tab-search" hidden>
+            <div class="panel search-panel">
+              <div class="search-controls">
+                <label class="sr-only" for="search-input">Search Yeat Tracker songs</label>
+                <input
+                  id="search-input"
+                  type="search"
+                  placeholder="Search title, alt name, era, producer, notes, or row #..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <div class="filter-chips" role="group" aria-label="Filter by tracker tab">
+                  <button class="chip filter-chip on" type="button" data-tab="all" aria-pressed="true">All</button>
+                  <button class="chip filter-chip" type="button" data-tab="unreleased" aria-pressed="false">Unreleased</button>
+                  <button class="chip filter-chip" type="button" data-tab="released" aria-pressed="false">Released</button>
+                </div>
+                <div class="filter-chips" role="group" aria-label="Filter by database status">
+                  <button class="chip db-status-chip on" type="button" data-db-status="all" aria-pressed="true">All status</button>
+                  <button class="chip db-status-chip" type="button" data-db-status="in_db" aria-pressed="false">In DB</button>
+                  <button class="chip db-status-chip" type="button" data-db-status="not_in_db" aria-pressed="false">Not in DB</button>
+                  <button class="chip db-status-chip" type="button" data-db-status="unavailable" aria-pressed="false">Unavailable</button>
+                </div>
+              </div>
+              <p id="search-status" class="muted" role="status" aria-live="polite">Type to search Unreleased and Released tracker entries (including tracks not yet in your DB).</p>
+              <ul id="search-results" class="search-results"></ul>
+            </div>
 
-          <section id="result-area" hidden aria-live="polite"></section>
-
-          <section id="history-wrap" class="history-wrap" hidden>
-            <details id="history-details" class="history-details">
-              <summary>Session history (<span id="history-count">0</span>)</summary>
-              <ul id="history-list" class="history-list"></ul>
-            </details>
+            <section id="search-detail" hidden></section>
           </section>
-        </section>
 
-        <section id="view-search" role="tabpanel" aria-labelledby="tab-search" hidden>
-          <div class="panel search-panel">
-            <div class="search-controls">
-              <input
-                id="search-input"
-                type="search"
-                placeholder="Search title, alt name, era, producer, notes, or URL..."
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <div class="filter-chips" role="group" aria-label="Filter by tracker tab">
-                <button class="chip filter-chip on" type="button" data-tab="all">All</button>
-                <button class="chip filter-chip" type="button" data-tab="unreleased">Unreleased</button>
-                <button class="chip filter-chip" type="button" data-tab="released">Released</button>
+          <section id="view-database" role="tabpanel" aria-labelledby="tab-database" hidden>
+            <div class="db-stack">
+              <div class="panel db-card">
+                <div class="db-card-head">
+                  <div>
+                    <div class="db-card-title-row">
+                      <h2>Import Database Snapshot</h2>
+                      <span class="badge-pill accent">Recommended</span>
+                    </div>
+                    <p id="db-status-summary" class="muted">Checking local database status...</p>
+                  </div>
+                  <a class="btn small" href="https://github.com/gustownis/yeat-fingerprinter/releases" target="_blank" rel="noopener noreferrer">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                      <polyline points="15 3 21 3 21 9" />
+                      <line x1="10" y1="14" x2="21" y2="3" />
+                    </svg>
+                    <span>GitHub Releases</span>
+                  </a>
+                </div>
+                <p class="db-copy">Downloading a ready-made snapshot (<code>.db.xz</code> for smallest size, or <code>.zip</code> for universal unzip) is strongly preferred over indexing files yourself. RAR files are not supported directly — extract them first or use <code>.zip</code> / <code>.db.xz</code>.</p>
+
+                <div id="db-dropzone" class="db-file-drop" tabindex="0" role="button" aria-label="Choose a database snapshot file (.db.xz, .zip, or .db)">
+                  <input id="db-file-input" type="file" accept=".xz,.zip,.db,.sqlite,.sqlite3" hidden />
+                  <strong id="db-file-label">Choose or drop a .db.xz, .zip, or .db snapshot</strong>
+                  <span id="db-file-sub" class="muted">Validated before replacing your active database.</span>
+                </div>
+
+                <form id="db-import-form" class="url-row" novalidate>
+                  <label class="sr-only" for="db-url-input">Direct URL to a database snapshot</label>
+                  <input
+                    id="db-url-input"
+                    type="url"
+                    placeholder="or paste a direct .db.xz, .zip, or .db release URL"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button id="db-import-btn" class="btn solid" type="submit" disabled>Import Database</button>
+                </form>
+
+                <label id="db-replace-confirm-wrap" class="check db-confirm-check" hidden>
+                  <input id="db-replace-confirm" type="checkbox" />
+                  <span>I understand importing a snapshot replaces my current local database.</span>
+                </label>
+
+                <div id="db-import-progress" class="scan-progress" hidden>
+                  <div class="progress-bar busy"><i></i></div>
+                  <p id="db-import-status" class="muted" role="status" aria-live="polite">Extracting, validating, and rebuilding index...</p>
+                </div>
+
+                <div id="db-import-notice" class="notice" role="status" hidden></div>
+              </div>
+
+              <div class="panel db-card">
+                <div class="db-card-head">
+                  <div>
+                    <div class="db-card-title-row">
+                      <h2>Auto-Sync from Yeat Tracker</h2>
+                      <span class="badge-pill subtle">Tracker Links Only</span>
+                    </div>
+                    <p class="muted">Indexes every Yeat entry with a <code>pillows.su</code> / <code>imgur.gg</code> link (plus YouTube or SoundCloud links only when no pillowcase link is beside them), refreshes changed eras and notes, and skips tracks already in your DB. Pre-built snapshots above are much faster if you're starting from scratch.</p>
+                  </div>
+                </div>
+
+                <div class="sync-options">
+                  <label class="check">
+                    <input id="sync-auto-toggle" type="checkbox" checked />
+                    <span>Automatically check &amp; sync new Yeat tracker entries in the background</span>
+                  </label>
+                  <label class="check">
+                    <input id="sync-retry-failed" type="checkbox" />
+                    <span>Retry previously failed downloads</span>
+                  </label>
+                </div>
+
+                <div class="sync-actions">
+                  <button id="sync-start-btn" class="btn solid" type="button">Sync from Tracker Now</button>
+                  <button id="sync-cancel-btn" class="btn" type="button" hidden>Cancel Sync</button>
+                </div>
+
+                <div id="sync-progress" class="scan-progress" hidden>
+                  <div class="progress-bar busy"><i></i></div>
+                  <p id="sync-status-text" class="muted" role="status" aria-live="polite">Checking Yeat Tracker...</p>
+                </div>
+
+                <div id="sync-notice" class="notice" role="status" hidden></div>
+              </div>
+
+              <div class="panel db-card">
+                <div class="db-card-head">
+                  <div>
+                    <div class="db-card-title-row">
+                      <h2>Add Your Own File to a Tracker Entry</h2>
+                      <span class="badge-pill subtle">Optional</span>
+                    </div>
+                    <p class="muted">Only leaked or released entries not yet in your database can be attached. Unavailable, rumored, lost, and already-indexed rows are blocked.</p>
+                  </div>
+                </div>
+
+                <div class="db-step">
+                  <span class="db-step-label">1. Pick a tracker entry</span>
+                  <div class="search-controls">
+                    <label class="sr-only" for="add-tracker-search">Search live Yeat Tracker entries</label>
+                    <input
+                      id="add-tracker-search"
+                      type="search"
+                      placeholder="Search song title, era, producer, or row # (e.g. Messy or #59)..."
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <div class="filter-chips" role="group" aria-label="Filter tracker entries by tab">
+                      <button class="chip db-filter-chip on" type="button" data-tab="all" aria-pressed="true">All</button>
+                      <button class="chip db-filter-chip" type="button" data-tab="unreleased" aria-pressed="false">Unreleased</button>
+                      <button class="chip db-filter-chip" type="button" data-tab="released" aria-pressed="false">Released</button>
+                    </div>
+                  </div>
+                  <p id="add-tracker-status" class="muted" role="status" aria-live="polite">Search the live Yeat Tracker (Unreleased and Released, including unlinked rows).</p>
+                  <ul id="add-tracker-results" class="search-results"></ul>
+                  <div id="add-selected-entry" class="selected-entry-card" hidden></div>
+                </div>
+
+                <div class="db-step">
+                  <span class="db-step-label">2. Choose your local audio file</span>
+                  <div id="add-audio-drop" class="db-file-drop" tabindex="0" role="button" aria-label="Choose a local audio file to add to the selected tracker entry">
+                    <input id="add-audio-input" type="file" accept="audio/*,video/*,.opus,.flac,.wav,.mp3,.m4a,.ogg,.aac,.alac,.webm,.mp4,.mov,.mkv" hidden />
+                    <strong id="add-audio-label">Choose or drop an audio/video file</strong>
+                    <span id="add-audio-sub" class="muted">No file size limit locally — larger or longer files take a bit longer to fingerprint.</span>
+                  </div>
+                </div>
+
+                <div class="db-action-row">
+                  <span class="muted">Pick a missing tracker row above and drop your local file to add it.</span>
+                  <button id="add-track-submit" class="btn solid" type="button" disabled>Fingerprint &amp; Add to Database</button>
+                </div>
+
+                <div id="add-track-progress" class="scan-progress" hidden>
+                  <div class="progress-bar busy"><i></i></div>
+                  <p id="add-track-status" class="muted" role="status" aria-live="polite">Decoding, fingerprinting, and rebuilding fast index...</p>
+                </div>
+
+                <div id="add-track-notice" class="notice" role="status" hidden></div>
               </div>
             </div>
-            <p id="search-status" class="muted">Type to search indexed Unreleased and Released tracker entries.</p>
-            <ul id="search-results" class="search-results"></ul>
-          </div>
-
-          <section id="search-detail" hidden aria-live="polite"></section>
-        </section>
+          </section>
+        </main>
 
         <footer class="foot">
-          <span>Yeat Fingerprinter · Local CSR v2 Index</span>
+          <div class="foot-left">
+            <span title="Local memory-mapped CSR v2 fingerprint index">Yeat Fingerprinter · Local Audio Index</span>
+            <button id="credits-btn" class="link-btn" type="button">About &amp; Credits</button>
+          </div>
           <span id="foot-stats"></span>
         </footer>
-      </main>
+      </div>
+    </div>
+
+    <div id="ack-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ack-title" hidden>
+      <div class="modal-card" tabindex="-1">
+        <h2 id="ack-title" class="modal-title">Before you start</h2>
+        <p class="modal-body">This website and tool were entirely <strong>vibecoded with AI</strong> (yes, so-called &ldquo;AI-slop&rdquo;). Audio matches are best-effort acoustic fingerprints, so double-check anything important directly on the tracker.</p>
+        <p class="modal-body">Huge thank you to the <strong>Yeat Tracker editors</strong> for maintaining the eras, notes, dates, OG filenames, and archive links that make this index possible.</p>
+        <div class="modal-links">
+          <a class="btn small" href="https://docs.google.com/spreadsheets/d/1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI/edit" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+              <polyline points="15 3 21 3 21 9" />
+              <line x1="10" y1="14" x2="21" y2="3" />
+            </svg>
+            <span>Open Yeat Tracker</span>
+          </a>
+          <a class="btn small" href="https://discord.gg/twizz" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <span>Join Yeat Hub Discord</span>
+          </a>
+        </div>
+        <label id="ack-check-wrap" class="check modal-check">
+          <input id="ack-checkbox" type="checkbox" />
+          <span>I understand this website is vibecoded (&ldquo;AI-slop&rdquo;) and want to continue.</span>
+        </label>
+        <div class="modal-actions">
+          <button id="ack-close" class="btn" type="button" hidden>Close</button>
+          <button id="ack-continue" class="btn solid" type="button" disabled>Continue</button>
+        </div>
+      </div>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

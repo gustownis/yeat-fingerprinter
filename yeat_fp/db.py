@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -52,7 +53,7 @@ from .text_utils import (
     shares_song_identity_text,
 )
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 4
 
 
 def build_sheet_row_url(
@@ -72,6 +73,7 @@ def build_sheet_row_url(
 
 
 _KEEP_UNRELEASED_TYPES = frozenset({"og", "demo", "remix", "ref track"})
+_TIEBREAK_UNRELEASED_TYPES = frozenset({"demo", "remix", "ref track"})
 
 
 def _norm_clean_title(text: str) -> str:
@@ -124,6 +126,16 @@ def _is_cross_tab_duplicate(
     utype = (unrel_meta["track_type"] or "").strip().lower()
     if utype in _KEEP_UNRELEASED_TYPES:
         return False
+    unrel_notes = str(unrel_meta["notes"] or "") if "notes" in unrel_meta.keys() else ""
+    if "pre-mp3cut.net export" in unrel_notes.lower():
+        return False
+    if utype == "master" and not is_released_file_export(utype, unrel_notes):
+        return False
+    if (
+        not is_released_file_export(utype, unrel_notes)
+        and _extract_version_num(unrel_meta["name"] or "") is not None
+    ):
+        return False
 
     if _shares_song_identity(rel_meta, unrel_meta):
         # Require acoustic agreement so different-era songs with identical titles never merge.
@@ -164,7 +176,10 @@ class MatchResult:
     matched_links: int = 1
     all_urls: list[str] = field(default_factory=list)
     sheet_tab: str = "Unreleased"
+    recording_era: str = ""
     raw_offset_sec: float = 0.0
+    quality_note: str = ""
+    file_date_note: str = ""
     full_name_cell: str = ""
     file_date: str = ""
     first_preview: str = ""
@@ -185,8 +200,11 @@ class MatchResult:
             "name": self.name,
             "full_name_cell": self.full_name_cell,
             "era": self.era,
+            "recording_era": self.recording_era,
             "available_length": self.available_length,
             "quality": self.quality,
+            "quality_note": self.quality_note,
+            "file_date_note": self.file_date_note,
             "track_type": self.track_type,
             "track_length": self.track_length,
             "file_date": self.file_date,
@@ -267,6 +285,7 @@ class FingerprintDB:
                 source_key TEXT UNIQUE NOT NULL,
                 sheet_row INTEGER,
                 era TEXT,
+                recording_era TEXT DEFAULT '',
                 name TEXT NOT NULL,
                 full_name_cell TEXT,
                 notes TEXT,
@@ -278,6 +297,8 @@ class FingerprintDB:
                 track_type TEXT,
                 available_length TEXT,
                 quality TEXT,
+                quality_note TEXT DEFAULT '',
+                file_date_note TEXT DEFAULT '',
                 primary_url TEXT,
                 all_urls_json TEXT,
                 group_key TEXT,
@@ -332,6 +353,19 @@ class FingerprintDB:
         if "sheet_gid" not in existing_cols:
             self.conn.execute("ALTER TABLE tracks ADD COLUMN sheet_gid TEXT")
             added_col = True
+        if "recording_era" not in existing_cols:
+            self.conn.execute(
+                "ALTER TABLE tracks ADD COLUMN recording_era TEXT DEFAULT ''"
+            )
+            added_col = True
+        if "quality_note" not in existing_cols:
+            self.conn.execute(
+                "ALTER TABLE tracks ADD COLUMN quality_note TEXT DEFAULT ''"
+            )
+        if "file_date_note" not in existing_cols:
+            self.conn.execute(
+                "ALTER TABLE tracks ADD COLUMN file_date_note TEXT DEFAULT ''"
+            )
         if added_col or uv == 0:
             self.conn.execute(
                 "UPDATE tracks SET group_key = source_key "
@@ -575,6 +609,69 @@ class FingerprintDB:
                 out[srow] = src
         return out
 
+    def get_indexed_released_source_keys(self) -> dict[int, set[str]]:
+        """Return indexed Released source_key values grouped by sheet_row."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT sheet_row, source_key FROM tracks "
+                "WHERE status = 'indexed' AND sheet_tab = 'Released' AND sheet_row > 0"
+            ).fetchall()
+        out: dict[int, set[str]] = {}
+        for r in rows:
+            srow = int(r["sheet_row"])
+            skey = str(r["source_key"] or "")
+            if skey:
+                out.setdefault(srow, set()).add(skey)
+        return out
+
+    def list_indexed_row_keys(self) -> set[tuple[str, int]]:
+        """Return (sheet_tab, sheet_row) tuples for all indexed rows."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT COALESCE(NULLIF(sheet_tab, ''), 'Unreleased') AS tab, sheet_row "
+                "FROM tracks WHERE status = 'indexed' AND sheet_row > 0"
+            ).fetchall()
+        return {(str(r["tab"]), int(r["sheet_row"])) for r in rows}
+
+    def list_indexed_lookup(
+        self,
+    ) -> tuple[dict[tuple[str, int], dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Return in-memory indexed track lookups keyed by (sheet_tab, sheet_row) and source_key."""
+        by_row: dict[tuple[str, int], dict[str, Any]] = {}
+        by_source_key: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            tracks_map, _, _, _, _ = self._get_meta_cache_locked()
+            for d in tracks_map.values():
+                if str(d.get("status") or "").lower() != "indexed":
+                    continue
+                tid = int(d["id"])
+                tab = str(d.get("sheet_tab") or "Unreleased")
+                srow = int(d.get("sheet_row") or 0)
+                skey = str(d.get("source_key") or "")
+                link_idx = int(d.get("link_index") or 1)
+                info = {
+                    "track_id": tid,
+                    "source_key": skey,
+                    "sheet_tab": tab,
+                    "sheet_row": srow,
+                    "name": str(d.get("name") or ""),
+                    "era": str(d.get("era") or ""),
+                    "download_source": str(d.get("download_source") or ""),
+                    "primary_url": str(d.get("primary_url") or ""),
+                    "link_index": link_idx,
+                }
+                if skey:
+                    by_source_key[skey] = info
+                if srow > 0:
+                    rk = (tab, srow)
+                    prev = by_row.get(rk)
+                    if prev is None or (link_idx, tid) < (
+                        int(prev["link_index"]),
+                        int(prev["track_id"]),
+                    ):
+                        by_row[rk] = info
+        return by_row, by_source_key
+
     def set_sync_meta(self, key: str, value: str) -> None:
         with self._lock, self.conn:
             self.conn.execute(
@@ -606,18 +703,20 @@ class FingerprintDB:
                 cur = self.conn.execute(
                     """
                     INSERT INTO tracks (
-                        source_key, sheet_row, era, name, full_name_cell, notes,
+                        source_key, sheet_row, era, recording_era, name, full_name_cell, notes,
                         track_length, file_date, first_preview, leak_date,
                         og_file_leak_date, track_type, available_length, quality,
+                        quality_note, file_date_note,
                         primary_url, all_urls_json, group_key, link_index, link_count,
                         sheet_tab, sheet_gid, download_source, duration_sec,
                         fingerprint_count, status, error_message, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'indexed', NULL, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'indexed', NULL, ?)
                     """,
                     (
                         entry.source_key,
                         entry.sheet_row,
                         entry.era,
+                        entry.recording_era,
                         entry.name,
                         entry.full_name_cell,
                         entry.notes,
@@ -629,6 +728,8 @@ class FingerprintDB:
                         entry.track_type,
                         entry.available_length,
                         entry.quality,
+                        entry.quality_note,
+                        entry.file_date_note,
                         entry.primary_url,
                         all_urls_json,
                         group_key,
@@ -663,9 +764,11 @@ class FingerprintDB:
                 self.conn.execute(
                     """
                     UPDATE tracks SET
-                        sheet_row = ?, era = ?, name = ?, full_name_cell = ?, notes = ?,
+                        sheet_row = ?, era = ?, recording_era = ?, name = ?, full_name_cell = ?, notes = ?,
                         track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
                         og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
+                        quality_note = CASE WHEN ? != '' THEN ? ELSE quality_note END,
+                        file_date_note = CASE WHEN ? != '' THEN ? ELSE file_date_note END,
                         primary_url = ?, all_urls_json = ?, group_key = ?, link_index = ?,
                         link_count = ?, sheet_tab = ?, sheet_gid = ?, download_source = ?,
                         duration_sec = ?, status = 'indexed', error_message = NULL, indexed_at = ?
@@ -674,6 +777,7 @@ class FingerprintDB:
                     (
                         entry.sheet_row,
                         entry.era,
+                        entry.recording_era,
                         entry.name,
                         entry.full_name_cell,
                         entry.notes,
@@ -685,6 +789,10 @@ class FingerprintDB:
                         entry.track_type,
                         entry.available_length,
                         entry.quality,
+                        entry.quality_note,
+                        entry.quality_note,
+                        entry.file_date_note,
+                        entry.file_date_note,
                         entry.primary_url,
                         all_urls_json,
                         group_key,
@@ -729,6 +837,7 @@ class FingerprintDB:
             (
                 entry.sheet_row,
                 entry.era,
+                entry.recording_era,
                 entry.name,
                 entry.full_name_cell,
                 entry.notes,
@@ -740,6 +849,10 @@ class FingerprintDB:
                 entry.track_type,
                 entry.available_length,
                 entry.quality,
+                entry.quality_note,
+                entry.quality_note,
+                entry.file_date_note,
+                entry.file_date_note,
                 entry.primary_url,
                 json.dumps(entry.all_urls, ensure_ascii=False),
                 entry.group_key or entry.source_key,
@@ -755,9 +868,11 @@ class FingerprintDB:
             self.conn.executemany(
                 """
                 UPDATE tracks SET
-                    sheet_row = ?, era = ?, name = ?, full_name_cell = ?, notes = ?,
+                    sheet_row = ?, era = ?, recording_era = ?, name = ?, full_name_cell = ?, notes = ?,
                     track_length = ?, file_date = ?, first_preview = ?, leak_date = ?,
                     og_file_leak_date = ?, track_type = ?, available_length = ?, quality = ?,
+                    quality_note = CASE WHEN ? != '' THEN ? ELSE quality_note END,
+                    file_date_note = CASE WHEN ? != '' THEN ? ELSE file_date_note END,
                     primary_url = ?, all_urls_json = ?, group_key = ?, link_index = ?,
                     link_count = ?, sheet_tab = ?, sheet_gid = ?
                 WHERE source_key = ?
@@ -766,6 +881,73 @@ class FingerprintDB:
             )
             self._write_gen += 1
         return len(params)
+
+    def set_unreleased_cell_notes(self, notes_by_col: dict[str, dict[int, str]]) -> int:
+        """Persist Unreleased Col K/E cell notes in sync_meta and apply them to Unreleased tracks."""
+        k_map = {
+            int(r): str(v).strip()
+            for r, v in (notes_by_col.get("K") or {}).items()
+            if str(v).strip()
+        }
+        e_map = {
+            int(r): str(v).strip()
+            for r, v in (notes_by_col.get("E") or {}).items()
+            if str(v).strip()
+        }
+        blob = json.dumps(
+            {
+                "K": {str(r): v for r, v in sorted(k_map.items())},
+                "E": {str(r): v for r, v in sorted(e_map.items())},
+            },
+            ensure_ascii=False,
+        )
+        updated = 0
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
+                ("unreleased_cell_notes_json", blob),
+            )
+            rows = self.conn.execute(
+                "SELECT id, sheet_row, quality_note, file_date_note FROM tracks WHERE sheet_tab = 'Unreleased'"
+            ).fetchall()
+            updates: list[tuple[str, str, int]] = []
+            for r in rows:
+                srow = int(r["sheet_row"] or 0)
+                new_q = k_map.get(srow, "") if srow > 0 else ""
+                new_fd = e_map.get(srow, "") if srow > 0 else ""
+                if new_q != str(r["quality_note"] or "") or new_fd != str(r["file_date_note"] or ""):
+                    updates.append((new_q, new_fd, int(r["id"])))
+            if updates:
+                self.conn.executemany(
+                    "UPDATE tracks SET quality_note = ?, file_date_note = ? WHERE id = ?",
+                    updates,
+                )
+                updated = len(updates)
+            self._write_gen += 1
+        return updated
+
+    def get_unreleased_cell_notes(self) -> dict[str, dict[int, str]]:
+        """Return cached Unreleased Col K/E cell notes from sync_meta."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM sync_meta WHERE key = 'unreleased_cell_notes_json'"
+            ).fetchone()
+        if row is None or not row[0]:
+            return {"K": {}, "E": {}}
+        try:
+            raw = json.loads(str(row[0]))
+            if not isinstance(raw, dict):
+                return {"K": {}, "E": {}}
+            out: dict[str, dict[int, str]] = {"K": {}, "E": {}}
+            for col in ("K", "E"):
+                col_map = raw.get(col)
+                if isinstance(col_map, dict):
+                    for rk, val in col_map.items():
+                        if str(rk).isdigit() and isinstance(val, str) and val.strip():
+                            out[col][int(rk)] = val.strip()
+            return out
+        except json.JSONDecodeError:
+            return {"K": {}, "E": {}}
 
     def mark_track_failed(self, entry: TrackEntry, error_message: str) -> None:
         """Record a failed track download/decode so sync can skip or retry it later."""
@@ -1005,14 +1187,15 @@ class FingerprintDB:
                 (aligned_hits, exact_hits, total_hits, best_dt, track_id, meta, gkey, cand_urls)
             )
 
-        # Prefer Released over a sibling Unreleased OG/Demo/Remix/Ref Track when
-        # the Released track is also a strong match (>=75% confidence or >=70% of top1 hits).
+        # Prefer Released over a sibling Unreleased Demo/Remix/Ref Track only when
+        # raw aligned hits are genuinely close (never jumping OG-type or verbatim matches).
         if len(grouped_reps) >= 2:
             top_meta = grouped_reps[0][5]
             top_tab = (top_meta["sheet_tab"] or "Unreleased").strip()
             top_type = (top_meta["track_type"] or "").strip().lower()
-            if top_tab == "Unreleased" and top_type in _KEEP_UNRELEASED_TYPES:
+            if top_tab == "Unreleased" and top_type in _TIEBREAK_UNRELEASED_TYPES:
                 top_hits = grouped_reps[0][0]
+                top_exact = grouped_reps[0][1]
                 for j in range(1, len(grouped_reps)):
                     c_hits = grouped_reps[j][0]
                     c_exact = grouped_reps[j][1]
@@ -1021,9 +1204,10 @@ class FingerprintDB:
                         (c_meta["sheet_tab"] or "Unreleased").strip() == "Released"
                         and _shares_song_identity(top_meta, c_meta)
                         and c_hits > noise_floor * 2.5
+                        and c_hits >= max(15, int(0.70 * top_hits))
                         and (
-                            _calc_accuracy_pct(c_hits, c_exact) >= 75.0
-                            or c_hits >= max(15, int(0.70 * top_hits))
+                            top_exact / float(q) < 0.90
+                            or c_exact >= int(0.85 * top_exact)
                         )
                     ):
                         grouped_reps.insert(0, grouped_reps.pop(j))
@@ -1125,7 +1309,10 @@ class FingerprintDB:
                     matched_links=matched_links,
                     all_urls=parsed_urls if isinstance(parsed_urls, list) else [],
                     sheet_tab=row_tab,
+                    recording_era=str(meta.get("recording_era") or ""),
                     raw_offset_sec=raw_offset_sec,
+                    quality_note=str(meta.get("quality_note") or ""),
+                    file_date_note=str(meta.get("file_date_note") or ""),
                     full_name_cell=meta.get("full_name_cell") or meta["name"],
                     file_date=meta.get("file_date") or "",
                     first_preview=meta.get("first_preview") or "",
@@ -1159,8 +1346,11 @@ class FingerprintDB:
             "name": str(d.get("name") or ""),
             "full_name_cell": str(d.get("full_name_cell") or d.get("name") or ""),
             "era": str(d.get("era") or ""),
+            "recording_era": str(d.get("recording_era") or ""),
             "available_length": str(d.get("available_length") or ""),
             "quality": str(d.get("quality") or ""),
+            "quality_note": str(d.get("quality_note") or ""),
+            "file_date_note": str(d.get("file_date_note") or ""),
             "track_type": str(d.get("track_type") or ""),
             "track_length": str(d.get("track_length") or ""),
             "file_date": str(d.get("file_date") or ""),
@@ -1211,8 +1401,10 @@ class FingerprintDB:
         matched.sort(key=lambda item: (int(item["link_index"]), int(item["track_id"])))
         return matched
 
-    def list_indexed_released_entries(self) -> list[tuple[int, TrackEntry]]:
-        """Return (track_id, TrackEntry) for indexed Released rows lacking pillows/imgur links."""
+    def list_indexed_released_entries(
+        self, *, include_with_direct_links: bool = False
+    ) -> list[tuple[int, TrackEntry]]:
+        """Return (track_id, TrackEntry) for indexed Released rows (optionally including direct-linked rows)."""
         out: list[tuple[int, TrackEntry]] = []
         with self._lock:
             tracks_map, _, urls_map, _, default_gid = self._get_meta_cache_locked()
@@ -1224,7 +1416,7 @@ class FingerprintDB:
                 primary_url = str(d.get("primary_url") or "")
                 all_urls = list(urls_map.get(tid, []))
                 combined = [u for u in (primary_url, *all_urls) if u]
-                if any(
+                if not include_with_direct_links and any(
                     extract_pillows_id(u) is not None or extract_imgur_code(u) is not None
                     for u in combined
                 ):
@@ -1247,6 +1439,7 @@ class FingerprintDB:
                     primary_url=primary_url,
                     sheet_tab="Released",
                     sheet_gid=str(d.get("sheet_gid") or default_gid),
+                    recording_era=str(d.get("recording_era") or ""),
                     group_key=str(d.get("group_key") or ""),
                     link_index=int(d.get("link_index") or 1),
                     link_count=int(d.get("link_count") or 1),
@@ -1286,6 +1479,7 @@ class FingerprintDB:
                 name = str(d.get("name") or "")
                 full_name = str(d.get("full_name_cell") or "")
                 era = str(d.get("era") or "")
+                recording_era = str(d.get("recording_era") or "")
                 notes = str(d.get("notes") or "")
                 name_norm = clean_plain_text(name)
                 prio: int | None = None
@@ -1299,7 +1493,11 @@ class FingerprintDB:
                         prio = 2
                     elif q_norm in clean_plain_text(full_name):
                         prio = 3
-                    elif q_norm in clean_plain_text(era) or q_norm in clean_plain_text(notes):
+                    elif (
+                        q_norm in clean_plain_text(era)
+                        or q_norm in clean_plain_text(recording_era)
+                        or q_norm in clean_plain_text(notes)
+                    ):
                         prio = 4
 
                 if prio is None and q_raw:
@@ -1331,8 +1529,11 @@ class FingerprintDB:
                     "name": name,
                     "full_name_cell": full_name or name,
                     "era": era,
+                    "recording_era": recording_era,
                     "available_length": str(d.get("available_length") or ""),
                     "quality": str(d.get("quality") or ""),
+                    "quality_note": str(d.get("quality_note") or ""),
+                    "file_date_note": str(d.get("file_date_note") or ""),
                     "track_type": str(d.get("track_type") or ""),
                     "track_length": str(d.get("track_length") or ""),
                     "file_date": str(d.get("file_date") or ""),
@@ -1466,7 +1667,7 @@ class FingerprintDB:
             self.conn.execute("DROP TABLE IF EXISTS _del_track_ids")
             self._write_gen += 1
 
-    def dedupe_released_rows(self) -> int:
+    def dedupe_released_rows(self, active_source_keys: set[str] | None = None) -> int:
         """Keep only the single best indexed track per Released song (identity-safe)."""
         src_rank = {
             "local_rip": 6,
@@ -1478,7 +1679,7 @@ class FingerprintDB:
         }
         with self._lock:
             rows = self.conn.execute(
-                "SELECT id, sheet_row, era, name, full_name_cell, track_type, group_key, "
+                "SELECT id, source_key, sheet_row, era, name, full_name_cell, track_type, group_key, "
                 "download_source, duration_sec, fingerprint_count, all_urls_json "
                 "FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Released'"
             ).fetchall()
@@ -1541,6 +1742,21 @@ class FingerprintDB:
                         key=lambda r: (
                             1 if (r["download_source"] or "") == "local_rip" else 0,
                             1 if float(r["duration_sec"] or 0.0) > 45.0 else 0,
+                            2
+                            if (r["download_source"] or "")
+                            in {"pillows_download", "pillows_get", "imgur_gg"}
+                            else (
+                                1
+                                if (r["download_source"] or "")
+                                in {"ytdlp_yt_fallback", "ytdlp"}
+                                else 0
+                            ),
+                            1
+                            if (
+                                active_source_keys is not None
+                                and (r["source_key"] or "") in active_source_keys
+                            )
+                            else 0,
                             src_rank.get(r["download_source"] or "", 0),
                             float(r["duration_sec"] or 0.0),
                             int(r["fingerprint_count"] or 0),
@@ -1549,12 +1765,30 @@ class FingerprintDB:
                         reverse=True,
                     )
                     winner = ranked[0]
+                    winner_is_active = (
+                        active_source_keys is not None
+                        and (winner["source_key"] or "") in active_source_keys
+                    )
                     merged_urls: list[str] = []
                     for item in ranked:
+                        item_key = str(item["source_key"] or "")
+                        skip_dead_direct = (
+                            item is not winner
+                            and winner_is_active
+                            and item_key.startswith(("pillows:", "imgur:"))
+                            and active_source_keys is not None
+                            and item_key not in active_source_keys
+                        )
                         try:
                             u = json.loads(item["all_urls_json"] or "[]")
                             if isinstance(u, list):
-                                merged_urls.extend(u)
+                                for url in u:
+                                    if skip_dead_direct and isinstance(url, str) and (
+                                        extract_pillows_id(url) is not None
+                                        or extract_imgur_code(url) is not None
+                                    ):
+                                        continue
+                                    merged_urls.append(url)
                         except json.JSONDecodeError:
                             pass
                     merged_urls = list(dict.fromkeys(merged_urls))
@@ -1891,8 +2125,10 @@ class FingerprintDB:
             "sync_meta": meta,
         }
 
-    def export_snapshot(self, out_path: Path | str) -> dict[str, Any]:
-        """Export a vacuumed SQLite snapshot (compressed .db.xz or raw .db)."""
+    def export_snapshot(
+        self, out_path: Path | str, *, zip_compression: str = "deflated"
+    ) -> dict[str, Any]:
+        """Export a vacuumed SQLite snapshot (.db.xz, .zip, or raw .db)."""
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_raw = tempfile.mkstemp(prefix="yeatfp_snap_", suffix=".db")
@@ -1906,11 +2142,23 @@ class FingerprintDB:
                 self.conn.commit()
                 escaped = str(tmp_db).replace("'", "''")
                 self.conn.execute(f"VACUUM INTO '{escaped}'")
-            if out.suffix.lower() == ".xz":
+            suffix = out.suffix.lower()
+            if suffix == ".xz":
                 with tmp_db.open("rb") as src, lzma.open(
                     out, "wb", preset=6
                 ) as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
+            elif suffix == ".zip":
+                comp = (
+                    zipfile.ZIP_LZMA
+                    if zip_compression.strip().lower() == "lzma"
+                    else zipfile.ZIP_DEFLATED
+                )
+                kwargs: dict[str, Any] = {"compression": comp}
+                if comp == zipfile.ZIP_DEFLATED:
+                    kwargs["compresslevel"] = 6
+                with zipfile.ZipFile(out, "w", **kwargs) as zf:
+                    zf.write(tmp_db, arcname="fingerprints.db")
             else:
                 shutil.copy2(tmp_db, out)
             return {
@@ -1921,24 +2169,163 @@ class FingerprintDB:
             tmp_db.unlink(missing_ok=True)
 
 
+def _validate_sqlite_snapshot(db_file: Path) -> None:
+    """Verify db_file is a valid SQLite database containing tracks and fingerprints."""
+    if not db_file.is_file() or db_file.stat().st_size < 100:
+        raise ValueError("Invalid yeat_fp database snapshot (file is empty or corrupted).")
+    with db_file.open("rb") as fh:
+        header = fh.read(16)
+    if header != b"SQLite format 3\x00":
+        raise ValueError("Invalid yeat_fp database snapshot (not a SQLite 3 database).")
+    conn = sqlite3.connect(f"file:{db_file.resolve()}?mode=ro", uri=True)
+    try:
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    except sqlite3.Error as exc:
+        raise ValueError(f"Invalid yeat_fp database snapshot ({exc}).") from exc
+    finally:
+        conn.close()
+    if not {"tracks", "fingerprints"}.issubset(tables):
+        raise ValueError(
+            "Invalid yeat_fp database snapshot (missing tracks/fingerprints tables)."
+        )
+
+
+def _is_safe_zip_member(name: str) -> bool:
+    norm = name.replace("\\", "/")
+    if not norm or norm.startswith("/"):
+        return False
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+        return False
+    parts = norm.split("/")
+    return ".." not in parts
+
+
+def extract_snapshot_to_path(
+    source_path: Path,
+    dest_tmp_path: Path,
+    *,
+    original_name: str = "",
+) -> None:
+    """Extract and validate a .db.xz, .zip, or .db snapshot into dest_tmp_path."""
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Snapshot not found: {source_path}")
+    label = (original_name or source_path.name).lower()
+    with source_path.open("rb") as fh:
+        magic = fh.read(16)
+
+    dest_tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if magic.startswith(b"Rar!\x1a\x07") or label.endswith(".rar"):
+            raise ValueError(
+                "RAR archives are not supported directly. Extract the .db file or use a .zip or .db.xz snapshot instead."
+            )
+        if magic.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")) or label.endswith(".zip"):
+            try:
+                with zipfile.ZipFile(source_path, "r") as zf:
+                    infos = zf.infolist()
+                    for info in infos:
+                        if not _is_safe_zip_member(info.filename):
+                            raise ValueError(
+                                f"ZIP archive contains an unsafe path: {info.filename}"
+                            )
+                    db_members = [
+                        i
+                        for i in infos
+                        if not i.is_dir()
+                        and i.filename.lower().endswith((".db", ".sqlite", ".sqlite3"))
+                    ]
+                    xz_members = [
+                        i
+                        for i in infos
+                        if not i.is_dir() and i.filename.lower().endswith(".db.xz")
+                    ]
+                    if db_members:
+                        chosen = max(db_members, key=lambda i: i.file_size)
+                        with zf.open(chosen, "r") as src, dest_tmp_path.open("wb") as dst:
+                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    elif xz_members:
+                        chosen = max(xz_members, key=lambda i: i.file_size)
+                        with zf.open(chosen, "r") as zsrc, lzma.open(
+                            zsrc, "rb"
+                        ) as src, dest_tmp_path.open("wb") as dst:
+                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    else:
+                        raise ValueError(
+                            "ZIP archive does not contain a .db or .db.xz database file."
+                        )
+            except zipfile.BadZipFile as exc:
+                raise ValueError(f"Corrupted or invalid ZIP archive: {exc}") from exc
+        elif magic.startswith(b"\xfd7zXZ\x00") or label.endswith(".xz"):
+            try:
+                with lzma.open(source_path, "rb") as src, dest_tmp_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+            except lzma.LZMAError as exc:
+                raise ValueError(f"Corrupted or invalid .xz snapshot: {exc}") from exc
+        elif magic == b"SQLite format 3\x00":
+            shutil.copy2(source_path, dest_tmp_path)
+        else:
+            raise ValueError(
+                "Unsupported snapshot format. Provide a .db.xz, .zip, or .db file."
+            )
+
+        _validate_sqlite_snapshot(dest_tmp_path)
+    except Exception:
+        dest_tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def import_snapshot(
-    source: str | Path, dest_db_path: Path | str
+    source: str | Path,
+    dest_db_path: Path | str,
+    *,
+    validate_public_url: bool = False,
 ) -> dict[str, Any]:
-    """Import a .db or .db.xz snapshot (local path or URL) and build mmap index."""
+    """Import a .db, .db.xz, or .zip snapshot (local path or URL) and build mmap index."""
     dest = Path(dest_db_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     src_str = str(source)
     downloaded_tmp: Path | None = None
+    tmp_dest = dest.with_suffix(".import.tmp")
+    original_name = ""
     try:
         if src_str.lower().startswith(("http://", "https://")):
-            suffix = ".db.xz" if ".xz" in src_str.lower() else ".db"
+            event_hooks: dict[str, Any] = {}
+            if validate_public_url:
+                from .downloader import validate_public_http_url
+
+                validate_public_http_url(src_str)
+
+                def _guard_req(req: httpx.Request) -> None:
+                    validate_public_http_url(str(req.url))
+
+                event_hooks["request"] = [_guard_req]
+
+            low_url = src_str.lower().split("?", 1)[0]
+            if low_url.endswith(".zip"):
+                suffix = ".zip"
+            elif low_url.endswith(".xz"):
+                suffix = ".db.xz"
+            elif low_url.endswith(".rar"):
+                suffix = ".rar"
+            else:
+                suffix = ".db"
+            original_name = Path(low_url).name or f"snapshot{suffix}"
             fd, raw = tempfile.mkstemp(prefix="yeatfp_imp_", suffix=suffix)
             import os
 
             os.close(fd)
             downloaded_tmp = Path(raw)
-            with httpx.Client(follow_redirects=True, timeout=120.0) as client:
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=120.0,
+                event_hooks=event_hooks,
+            ) as client:
                 with client.stream("GET", src_str) as resp:
                     resp.raise_for_status()
                     with downloaded_tmp.open("wb") as f:
@@ -1948,15 +2335,11 @@ def import_snapshot(
             src_path = downloaded_tmp
         else:
             src_path = Path(source)
+            original_name = src_path.name
             if not src_path.is_file():
                 raise FileNotFoundError(f"Snapshot not found: {src_path}")
 
-        tmp_dest = dest.with_suffix(".import.tmp")
-        if src_path.suffix.lower() == ".xz" or src_str.lower().endswith(".xz"):
-            with lzma.open(src_path, "rb") as src, tmp_dest.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-        else:
-            shutil.copy2(src_path, tmp_dest)
+        extract_snapshot_to_path(src_path, tmp_dest, original_name=original_name)
 
         for suf in ("-wal", "-shm"):
             Path(f"{dest}{suf}").unlink(missing_ok=True)
@@ -1976,3 +2359,4 @@ def import_snapshot(
     finally:
         if downloaded_tmp is not None:
             downloaded_tmp.unlink(missing_ok=True)
+        tmp_dest.unlink(missing_ok=True)

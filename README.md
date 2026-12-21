@@ -1,82 +1,134 @@
 # Yeat Unreleased & Released Audio Fingerprinter (`yeat_fp`)
 
-Shazam-style acoustic fingerprinting, CLI, HTTP API, Python library, and Discord bot for the **Unreleased** and **Released** tabs of the Yeat Tracker Google Sheet.
+Self-hosted Shazam-style acoustic fingerprinter, Web GUI, CLI, HTTP API, Python library, and Discord bot for the **Unreleased** and **Released** tabs of the [Yeat Tracker](https://docs.google.com/spreadsheets/d/1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI/edit).
 
-## Features
+> **Note:** This website and tool were entirely vibecoded with AI (so-called "AI-slop"). Matches are best-effort acoustic fingerprints — double-check anything important directly on the Yeat Tracker. Huge thank you to the **Yeat Tracker editors** for maintaining the eras, notes, dates, OG filenames, and archive links.
 
-- **Tracker filtering & snippet grouping**: fetches `Unreleased` (`gid=1241081326`: `Full`, `OG File`, `Edited`, `Partial`, `Snippet`, `Tagged`) and `Released` (`gid=1617341558`), excludes non-Yeat tracks (other artists' solo demos, reference tracks, and tracks only produced by Yeat), automatically promotes `Unreleased` `OG File`/master exports onto matching `Released` rows, formats untitled `???` rows with alt names (`??? (Eyes Closed)`), groups multiple links per row under one song, and prunes old snippets automatically during `sync` once a full leak replaces them on the sheet.
-- **Direct API downloads & preview rescue**: resolves `pillows.su/f/<id>` via `https://api.pillows.su/api/get/<id>` (~1.0–1.7 MB Opus stream), with automatic fallback to `https://api.pillows.su/api/download/<id>` and `imgur.gg` mirrors (or `--raw` to prefer `/api/download/<id>` first), plus `yt-dlp` for SoundCloud/YouTube `Released` entries and `upgrade-previews` for replacing 30-second SoundCloud Go+ previews via guarded YouTube Official Audio lookup.
-- **CSR v2 Memory-mapped NumPy index**: compact sidecar `.uniq_hashes.npy` / `.offsets.npy` / `.track_t.npy` index (`build-index` / `optimize`) with `uint32` key sorting & sparse smoothing delivers sub-40 ms vectorized warm lookups with hot-reload across concurrent API/bot queries.
-- **Robust matching**: single-pass landmarking with multi-window offset consensus, `Released` vs sibling `OG`/`Demo` tie-breaking, query-only half-hop + bass pre-emphasis recovery, peak-space speed-gated `--timeline` multi-song scanning with gap merging, sped-up/slowed (`0.82x–1.24x`) fallback, and pitch-only (`±1..3` semitones) fallback.
-- **Social link queries**: `identify` handles local audio/video files, `pillows.su`, `imgur.gg`, direct URLs, and social links (TikTok, X, YouTube, Instagram, SoundCloud) when `yt-dlp` is on `PATH`.
-- **Snapshot export/import**: share a compressed `.db.xz` snapshot (`export-db` / `import-db`) instead of re-downloading thousands of files.
+## Quick Start (Recommended: Pre-Built Database)
 
-## Requirements
+Downloading the ready-made fingerprint database from [GitHub Releases](https://github.com/gustownis/yeat-fingerprinter/releases) is strongly recommended over indexing tracks from scratch.
 
-- Python 3.10+
-- `ffmpeg` on `PATH`
-- Optional: `yt-dlp` on `PATH` for social links and SoundCloud/YouTube `Released` rows
+### 1. Install requirements
 
-```powershell
+- Python **3.10+**
+- **`ffmpeg`** on `PATH`
+  - Windows: `winget install Gyan.FFmpeg`
+  - macOS: `brew install ffmpeg`
+  - Linux (Debian/Ubuntu): `sudo apt-get install ffmpeg`
+- Optional: `yt-dlp` on `PATH` for social links (TikTok, X, YouTube, Instagram, SoundCloud)
+
+### 2. Clone and install
+
+```bash
+git clone https://github.com/gustownis/yeat-fingerprinter.git
+cd yeat-fingerprinter
 pip install -e ".[server]"
 ```
 
-## CLI Usage
+*(Add `.[all]` instead if you also want `mutagen` for bulk local album tagging via `index-local`.)*
 
-```powershell
-# 1. Sync Unreleased (default), Released, or both
-python -m yeat_fp sync
-python -m yeat_fp sync --tab released
-python -m yeat_fp sync --tab all
+### 3. Launch the Web GUI
 
-# Index clean local official rips (excluding custom masters) matched to Released sheet
-python -m yeat_fp index-local "D:\music\Yeat - Lyfë (FLAC) [24-Bit 44.1-kHz]"
-
-# Build/rebuild fast CSR v2 mmap index manually, vacuum DB, promote OG files, or upgrade 30s previews
-python -m yeat_fp build-index
-python -m yeat_fp optimize
-python -m yeat_fp promote-og-files
-python -m yeat_fp upgrade-previews --dry-run
-python -m yeat_fp upgrade-previews --include-unlinked
-
-# 2. Identify a clip, multiple files/folder (batch), URL, or full IG Live timeline
-python -m yeat_fp identify path\to\snippet.mp3
-python -m yeat_fp identify path\to\snippets\ -r
-python -m yeat_fp identify path\to\ig_live.mp4 --timeline
-python -m yeat_fp identify https://pillows.su/f/<file_id> --json
-
-# 3. Diagnostics, search, failed tracks, stats & compressed snapshot sharing
-python -m yeat_fp doctor
-python -m yeat_fp search "flawless"
-python -m yeat_fp failed
-python -m yeat_fp stats
-python -m yeat_fp export-db yeat_snapshot.db.xz
-python -m yeat_fp import-db yeat_snapshot.db.xz
-```
-
-## Self-Hosted Web GUI & HTTP API Server
-
-Double-click a launcher in the repo root (or run `serve --open`):
+Double-click a launcher in the repo root:
 
 - **Windows**: `Start GUI.bat`
 - **macOS**: `Start GUI.command`
 - **Linux / macOS shell**: `./start-gui.sh`
 
-Or launch manually from the terminal:
+Or launch manually:
 
-```powershell
+```bash
 python -m yeat_fp serve --host 127.0.0.1 --port 8787 --open
 ```
 
-The Web GUI (`http://127.0.0.1:8787`) provides:
+### 4. Import the database snapshot
 
-- **Drag-and-drop / paste / URL identification**: drop audio or video anywhere in the window, paste a file or link (`Ctrl+V`), or scan multi-song recordings with Timeline mode.
-- **Multiple-match switcher**: pill tabs (with mini era artwork, `REL`/`UNREL` badges, and accuracy) plus a dropdown for lower-confidence candidates so you can inspect every version side by side.
-- **Full tracker metadata & era artwork**: artist, features, producers, alternate names, era cover, dates, OG filename (with copy button), full tracker notes, direct row jump link, and categorized platform links.
-- **Direct preview & download**: inline audio preview with match timestamp scrubbing and one-click proxied downloads when the matched track has a `pillows.su` / `imgur.gg` link or a 1:1 leaked master / OG File export from the Unreleased sheet.
-- **Tracker search**: instant search across indexed `Unreleased` and `Released` rows.
+1. Download the latest **`.db.xz`** (smallest download) or **`.zip`** (universal OS unzip) from [Releases](https://github.com/gustownis/yeat-fingerprinter/releases).
+2. Open the **Database** tab in the Web GUI (`http://127.0.0.1:8787`), drop or select the snapshot file (or paste a direct release URL), and click **Import Database**.
+3. The server validates the archive before touching your active database, extracts it, and builds the fast memory-mapped CSR v2 index automatically.
 
-Set `YEAT_FP_API_KEY` (or pass `--api-key`) to require an `X-API-Key` header on `/identify`, `/stats`, and `/api/*`. The GUI will prompt for the key when auth is enabled.
+Or import from the CLI:
+
+```bash
+python -m yeat_fp import-db yeat_snapshot.db.xz
+# Also accepts .zip, raw .db, or a direct HTTP(S) URL
+python -m yeat_fp import-db yeat_snapshot.zip
+```
+
+### `.db.xz` vs `.zip` (and why not `.rar`)
+
+- **`.db.xz` (recommended for releases)**: LZMA2 compression — smallest download size and supported natively by Python's standard library (`lzma`).
+- **`.zip` (alternative)**: supported natively on Windows, macOS, and Linux and by Python's standard library (`zipfile`). Use `--lzma` with `export-db` for smaller `.zip` files (7-Zip/modern tools) or keep default `--deflate` for universal built-in unzip.
+- **`.rar`**: proprietary format without Python stdlib support; extract the `.db` file manually or use `.db.xz` / `.zip` instead.
+
+### Exporting a snapshot for GitHub Releases (maintainers)
+
+```bash
+# Smallest release asset (recommended)
+python -m yeat_fp export-db yeat_snapshot.db.xz
+
+# Universal zip archive (DEFLATE)
+python -m yeat_fp export-db yeat_snapshot.zip
+
+# Smaller zip archive (LZMA inside zip)
+python -m yeat_fp export-db yeat_snapshot.zip --lzma
+```
+
+## Features
+
+- **Drag-and-drop / paste / URL identification**: drop audio or video anywhere in the window (no local file size limit — larger or longer files just take a bit longer to decode), paste a file or link (`Ctrl+V` / `Cmd+V`), jump to a start offset (`Start at` seconds/`mm:ss`, or `Identify from mm:ss`), or scan multi-song recordings with **Timeline mode**.
+- **Multiple-match switcher**: pill tabs with mini era artwork, `REL`/`UNREL` badges, and accuracy plus an overflow dropdown for additional candidates.
+- **Full tracker metadata & era artwork**: artist, features, producers, alternate names, era cover, dates, OG filename (with copy button), full tracker notes, direct sheet row link, and categorized platform links.
+- **Direct preview & download**: inline audio preview with match-timestamp scrubbing and one-click proxied downloads when a track has a `pillows.su` / `imgur.gg` link or a 1:1 leaked master / OG File export from the Unreleased sheet.
+- **Database management & custom files**: import `.db.xz` / `.zip` / `.db` snapshots in the **Database** tab, or optionally attach your own local audio file (WAV, FLAC, MP3, etc.) to any live Yeat Tracker entry (including unlinked/missing rows).
+- **CSR v2 Memory-mapped NumPy index**: compact `.uniq_hashes.npy` / `.offsets.npy` / `.track_t.npy` sidecar index delivers sub-40 ms warm lookups with hot-reload across concurrent API/bot requests.
+- **Robust matching**: single-pass landmarking with multi-window offset consensus, `Released` vs sibling `OG`/`Demo` tie-breaking, query-only half-hop + bass pre-emphasis recovery, sped-up/slowed (`0.74x–1.32x`) fallback, and pitch-only (`±1..3` semitones) fallback.
+- **Tracker filtering & sync**: fetches `Unreleased` (`gid=1241081326`) and `Released` (`gid=1617341558`), excludes non-Yeat tracks, promotes Unreleased `OG File`/master exports onto matching `Released` rows, upgrades replaced direct links cleanly, and prunes stale snippets.
+
+## Adding Your Own Audio Files or Syncing from Scratch
+
+Prefer importing a pre-built snapshot first. If you want to add a missing, unlinked, or updated file yourself:
+
+- **In the Web GUI**: go to **Database → Add Your Own File to a Tracker Entry**, search the live Yeat Tracker (Unreleased or Released), select the row, choose your local file, and click **Fingerprint & Add to Database**.
+- **From the CLI**:
+
+```bash
+# Sync Unreleased (default), Released, or both directly from Google Sheets
+python -m yeat_fp sync
+python -m yeat_fp sync --tab released
+python -m yeat_fp sync --tab all
+
+# Index clean official local album rips matched to the Released sheet
+python -m yeat_fp index-local "D:\music\Yeat - Lyfë (FLAC) [24-Bit 44.1-kHz]"
+```
+
+## CLI Reference
+
+```bash
+# Identify a clip, start at a timestamp (seconds or mm:ss), batch, URL, or full IG Live timeline
+python -m yeat_fp identify path/to/snippet.mp3
+python -m yeat_fp identify path/to/multi_snippets.mp4 --timestamp 1:30
+python -m yeat_fp identify path/to/snippets/ -r
+python -m yeat_fp identify path/to/ig_live.mp4 --timeline
+python -m yeat_fp identify https://pillows.su/f/<file_id> --json
+
+# Maintenance, diagnostics & search
+python -m yeat_fp build-index
+python -m yeat_fp optimize
+python -m yeat_fp promote-og-files
+python -m yeat_fp upgrade-previews --dry-run
+python -m yeat_fp doctor
+python -m yeat_fp search "flawless"
+python -m yeat_fp failed
+python -m yeat_fp stats
+```
+
+## HTTP API Server
+
+Copy `.env.example` to `.env` if you want to customize defaults:
+
+- `YEAT_FP_API_KEY`: require an `X-API-Key` header on `/identify`, `/stats`, and `/api/*`. The Web GUI prompts for it automatically when enabled.
+- `YEAT_FP_MAX_UPLOAD_MB`: optional upload size limit in MB for `/identify` (blank = unlimited locally).
 
 Example request from JavaScript (`node` / `discord.js`):
 
@@ -92,8 +144,8 @@ if (data.matched) {
 
 ## Discord Bot Setup & Python Integration
 
-1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN` (and optional `DISCORD_LOG_CHANNEL_ID` to log newly added/pruned tracks to an admin log channel after sync).
-2. Run `python -m yeat_fp bot --auto-sync-hours 12` (exposes `/identify`, `/timeline`, `Identify Song` context menu, `/stats`, and `/sync`).
+1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN` (and optional `DISCORD_LOG_CHANNEL_ID`).
+2. Run `python -m yeat_fp bot --auto-sync-hours 12` (exposes `/identify`, `/timeline`, `Identify Song`, `/stats`, and `/sync`).
 
 Drop-in Cog for an existing `discord.py` bot:
 
@@ -114,3 +166,17 @@ result = await asyncio.to_thread(fp.identify_bytes, await attachment.read(), suf
 if result.matched and result.best:
     print(result.best.name, f"{result.best.accuracy_pct}%", result.best.primary_url, result.best.sheet_url)
 ```
+
+## Troubleshooting
+
+- **`ffmpeg` not found**: install `ffmpeg` and make sure it's on your `PATH`, then restart your terminal or launcher. Check with `python -m yeat_fp doctor`.
+- **FastAPI / Uvicorn missing**: run `pip install -e ".[server]"` inside the repo folder.
+- **Port already in use**: start on another port with `python -m yeat_fp serve --port 8790 --open` (or pass `--port 8790` to `Start GUI.bat` / `start-gui.sh`).
+- **Large WAV / long recording feels slow**: local uploads have no file-size cap; FFmpeg decodes the full file straight to mono 11,025 Hz PCM, so large lossless files or Timeline mode simply take longer to finish.
+- **RAR snapshot rejected**: extract the `.db` file from the `.rar` archive first, then import the `.db` file (or download the `.db.xz` / `.zip` release asset).
+
+## Credits & License
+
+- Tracker data, eras, metadata, and archive links maintained by the **Yeat Tracker editors** ([Google Sheet](https://docs.google.com/spreadsheets/d/1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI/edit)).
+- Built with AI assistance ("vibecoded") — see the first-visit notice and footer **About & Credits** link in the Web GUI.
+- Code released under the [MIT License](LICENSE).

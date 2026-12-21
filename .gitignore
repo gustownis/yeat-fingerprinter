@@ -2,12 +2,16 @@
 .env.*
 !.env.example
 
+.impeccable/
 data/
 audio_cache/
 *.db
 *.db-wal
 *.db-shm
 *.db.xz
+*.zip
+*.rar
+*.7z
 *.npy
 *.index.json
 *.sqlite

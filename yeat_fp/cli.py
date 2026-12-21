@@ -21,7 +21,7 @@ from .config import (
     get_db_path,
 )
 from .db import FingerprintDB, import_snapshot
-from .downloader import DecodeError, DownloadError
+from .downloader import DecodeError, DownloadError, parse_timestamp_sec
 from .sync import sync_sheet
 
 _MEDIA_EXTS = frozenset(
@@ -121,6 +121,7 @@ def _run_one_identify(
     *,
     top: int,
     max_seconds: float,
+    start_sec: float = 0.0,
     speed_search: bool,
     pitch_search: bool,
     timeline: bool,
@@ -129,14 +130,20 @@ def _run_one_identify(
         if _is_url(src):
             return asyncio.run(
                 fp.identify_timeline_url(
-                    src, speed_search=speed_search, pitch_search=pitch_search
+                    src,
+                    start_sec=start_sec,
+                    speed_search=speed_search,
+                    pitch_search=pitch_search,
                 )
             )
         p = Path(src)
         if not p.is_file():
             raise FileNotFoundError(f"File not found: {p}")
         return fp.identify_timeline_file(
-            p, speed_search=speed_search, pitch_search=pitch_search
+            p,
+            start_sec=start_sec,
+            speed_search=speed_search,
+            pitch_search=pitch_search,
         )
 
     if _is_url(src):
@@ -145,6 +152,7 @@ def _run_one_identify(
                 src,
                 top_k=top,
                 max_seconds=max_seconds,
+                start_sec=start_sec,
                 speed_search=speed_search,
                 pitch_search=pitch_search,
             )
@@ -156,6 +164,7 @@ def _run_one_identify(
         p,
         top_k=top,
         max_seconds=max_seconds,
+        start_sec=start_sec,
         speed_search=speed_search,
         pitch_search=pitch_search,
     )
@@ -277,6 +286,12 @@ def identify(
         min=1.0,
         help="Max seconds of query clip to analyze (ignored in --timeline mode, max 600s).",
     ),
+    timestamp: Optional[str] = typer.Option(
+        None,
+        "--timestamp",
+        "-t",
+        help="Start identifying from this offset in seconds or mm:ss (e.g. 45 or 1:30).",
+    ),
     speed_search: bool = typer.Option(
         True,
         "--speed-search/--no-speed-search",
@@ -311,6 +326,12 @@ def identify(
         console.print(f"[red]Database not found:[/red] {resolved_db}")
         raise typer.Exit(code=1)
 
+    try:
+        start_sec = parse_timestamp_sec(timestamp)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1)
+
     expanded = _expand_identify_sources(sources, recursive=recursive)
 
     with YeatFingerprinter(resolved_db) as fp:
@@ -322,6 +343,7 @@ def identify(
                     src,
                     top=top,
                     max_seconds=max_seconds,
+                    start_sec=start_sec,
                     speed_search=speed_search,
                     pitch_search=pitch_search,
                     timeline=timeline,
@@ -335,15 +357,16 @@ def identify(
                     typer.echo(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))  # type: ignore[attr-defined]
                     return
 
+                from_note = f" from {_fmt_mmss(res.start_sec)}" if res.start_sec > 0 else ""  # type: ignore[attr-defined]
                 if not res.segments:  # type: ignore[attr-defined]
                     console.print(
-                        f"[yellow]No confident matches found across {res.duration_sec:.1f}s ({res.elapsed_ms:.0f} ms).[/yellow]"  # type: ignore[attr-defined]
+                        f"[yellow]No confident matches found across {res.duration_sec:.1f}s{from_note} ({res.elapsed_ms:.0f} ms).[/yellow]"  # type: ignore[attr-defined]
                     )
                     return
 
                 console.print(
                     f"[bold green]TIMELINE:[/bold green] {len(res.segments)} song(s) found across "  # type: ignore[attr-defined]
-                    f"{_fmt_mmss(res.duration_sec)} ({res.elapsed_ms:.0f} ms)"  # type: ignore[attr-defined]
+                    f"{_fmt_mmss(res.duration_sec)}{from_note} ({res.elapsed_ms:.0f} ms)"  # type: ignore[attr-defined]
                 )
                 table = Table(show_header=True)
                 table.add_column("Window")
@@ -378,6 +401,7 @@ def identify(
                     src,
                     top=top,
                     max_seconds=max_seconds,
+                    start_sec=start_sec,
                     speed_search=speed_search,
                     pitch_search=pitch_search,
                     timeline=timeline,
@@ -678,30 +702,39 @@ def serve(
 
 @app.command("export-db")
 def export_db(
-    out: Path = typer.Argument(..., help="Output path (.db.xz compressed or .db)."),
+    out: Path = typer.Argument(
+        ..., help="Output path (.db.xz smallest, .zip universal, or raw .db)."
+    ),
     db: Optional[Path] = typer.Option(
         None, "--db", help="Source SQLite fingerprint database."
     ),
+    lzma_zip: bool = typer.Option(
+        False,
+        "--lzma/--deflate",
+        help="For .zip exports, use LZMA compression (smaller) instead of DEFLATE (universal OS unzip).",
+    ),
 ) -> None:
-    """Export a clean compressed snapshot (.db.xz) to share with another bot host."""
+    """Export a clean compressed snapshot (.db.xz, .zip, or .db) for sharing or GitHub Releases."""
     resolved_db = get_db_path(db)
     if not resolved_db.exists():
         console.print(f"[red]Database not found:[/red] {resolved_db}")
         raise typer.Exit(code=1)
     with console.status(f"Exporting snapshot to {out}..."):
         with FingerprintDB(resolved_db) as fp_db:
-            info = fp_db.export_snapshot(out)
+            info = fp_db.export_snapshot(
+                out, zip_compression="lzma" if lzma_zip else "deflated"
+            )
     console.print(f"[green]Exported snapshot:[/green] {info['out_path']} ({info['size_mb']} MB)")
 
 
 @app.command("import-db")
 def import_db(
-    source: str = typer.Argument(..., help="Local .db/.db.xz file or HTTP(S) URL."),
+    source: str = typer.Argument(..., help="Local .db.xz/.zip/.db file or HTTP(S) URL."),
     db: Optional[Path] = typer.Option(
         None, "--db", help="Destination SQLite fingerprint database."
     ),
 ) -> None:
-    """Import a pre-built snapshot (.db or .db.xz) and build its fast mmap index."""
+    """Import a pre-built snapshot (.db.xz, .zip, or .db) and build its fast mmap index."""
     resolved_db = get_db_path(db)
     with console.status(f"Importing snapshot into {resolved_db}..."):
         info = import_snapshot(source, resolved_db)
@@ -763,6 +796,11 @@ def index_local(
     force: bool = typer.Option(
         False, "--force", help="Re-fingerprint tracks already in DB."
     ),
+    skip_leaked_exports: bool = typer.Option(
+        True,
+        "--skip-leaked-exports/--no-skip-leaked-exports",
+        help="Skip Released tracks that already have a leaked Master (or leaked mp3cut.net file for Alivë/4L/Trëndi).",
+    ),
     no_index: bool = typer.Option(
         False, "--no-index", help="Skip rebuilding the fast memory-mapped NumPy index."
     ),
@@ -778,6 +816,7 @@ def index_local(
             recursive=recursive,
             dry_run=dry_run,
             force=force,
+            skip_leaked_exports=skip_leaked_exports,
             rebuild_index=not no_index,
             console=console,
         )

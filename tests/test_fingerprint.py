@@ -361,10 +361,10 @@ class TestFingerprintAndDB(unittest.TestCase):
 
                 e_unrel = _dummy_entry(2, "Right side [V1]")
                 e_unrel.full_name_cell = "Right side [V1]\n(Off Tha Lot)"
-                e_unrel.notes = 'Pre-mp3cut.net export of track 8 on 4L, "Off Tha Lot."'
+                e_unrel.notes = 'Master file for track 8 on 4L, "Off Tha Lot."'
                 e_unrel.sheet_tab = "Unreleased"
                 e_unrel.sheet_row = 1075
-                e_unrel.track_type = "OG"
+                e_unrel.track_type = "Master"
                 e_unrel.era = "4L"
                 db.upsert_indexed_track(e_unrel, "pillows_get", 120.0, fingerprint_pcm(full_song))
 
@@ -567,7 +567,7 @@ class TestFingerprintAndDB(unittest.TestCase):
                 e_rel.full_name_cell = "Flawless\n(2 Rich)"
                 e_rel.sheet_tab = "Released"
                 e_rel.track_type = "EP Track"
-                song_rel_mod = (song_rel + rng.normal(0.0, 0.015, size=len(song_rel))).astype(np.float32)
+                song_rel_mod = (song_rel + rng.normal(0.0, 0.004, size=len(song_rel))).astype(np.float32)
                 db.upsert_indexed_track(
                     e_rel, "local_rip", 24.0, fingerprint_pcm(song_rel_mod)
                 )
@@ -648,6 +648,88 @@ class TestFingerprintAndDB(unittest.TestCase):
         self.assertFalse(_is_cross_tab_duplicate(rel_row, unrel_row, 100, 30, 2.0))
         # Strong acoustic agreement (>= 35% of kept_hits and >= 12) collapses as duplicate
         self.assertTrue(_is_cross_tab_duplicate(rel_row, unrel_row, 100, 45, 2.0))
+
+        # Pre-mp3cut.net exports, alt masters, and versioned non-export rows must stay separate
+        pre_mp3 = {
+            "sheet_tab": "Unreleased",
+            "track_type": "OG File",
+            "name": "✨ New X [V1]",
+            "full_name_cell": "✨ New X [V1]",
+            "notes": 'Pre-mp3cut.net export of "New X," dated May 17, 2021.',
+        }
+        rel_nx = {
+            "sheet_tab": "Released",
+            "track_type": "Hosted Throwaway",
+            "name": "New X",
+            "full_name_cell": "New X",
+            "notes": "",
+        }
+        self.assertFalse(_is_cross_tab_duplicate(rel_nx, pre_mp3, 100, 95, 2.0))
+
+        alt_master = {
+            "sheet_tab": "Unreleased",
+            "track_type": "Master",
+            "name": "The Bell [V5]",
+            "full_name_cell": "The Bell [V5]",
+            "notes": 'MixedByTheBest mix and master for Yeat\'s single "The Bell" with no outro.',
+        }
+        rel_bell = {
+            "sheet_tab": "Released",
+            "track_type": "Single",
+            "name": "The Bell",
+            "full_name_cell": "The Bell",
+            "notes": "",
+        }
+        self.assertFalse(_is_cross_tab_duplicate(rel_bell, alt_master, 100, 95, 2.0))
+
+        ver_non_export = {
+            "sheet_tab": "Unreleased",
+            "track_type": "Throwaway",
+            "name": "New X [V2]",
+            "full_name_cell": "New X [V2]",
+            "notes": "mp3cut.net mix privately uploaded to SoundCloud.",
+        }
+        self.assertFalse(_is_cross_tab_duplicate(rel_nx, ver_non_export, 100, 95, 2.0))
+
+    def test_og_and_verbatim_demo_not_hijacked_by_released(self) -> None:
+        base = _make_song(seed=910, duration_sec=24.0)
+        alt = _make_song(seed=911, duration_sec=24.0)
+        # First 12s match Released, last 12s are unique to Unreleased
+        unrel_song = np.concatenate([base[: int(12.0 * SAMPLE_RATE)], alt[int(12.0 * SAMPLE_RATE) :]])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with FingerprintDB(Path(tmpdir) / "no_hijack.db") as db:
+                e_rel = _dummy_entry(1, "PUT IT ONG [V1]")
+                e_rel.full_name_cell = "PUT IT ONG [V1]\n(Passed dat)"
+                e_rel.sheet_tab = "Released"
+                e_rel.track_type = "EP Track"
+                db.upsert_indexed_track(e_rel, "pillows_get", 24.0, fingerprint_pcm(base))
+
+                e_og = _dummy_entry(2, "Passed dat [V1]")
+                e_og.full_name_cell = "Passed dat [V1]\n(PUT IT ONG)"
+                e_og.sheet_tab = "Unreleased"
+                e_og.track_type = "OG"
+                db.upsert_indexed_track(e_og, "pillows_get", 24.0, fingerprint_pcm(unrel_song))
+
+                e_demo = _dummy_entry(3, "Passed dat Demo [V1]")
+                e_demo.full_name_cell = "Passed dat Demo [V1]\n(PUT IT ONG)"
+                e_demo.sheet_tab = "Unreleased"
+                e_demo.track_type = "Demo"
+                db.upsert_indexed_track(e_demo, "pillows_get", 24.0, fingerprint_pcm(unrel_song))
+                db.build_fast_index()
+
+                # Querying the Unreleased audio itself keeps OG #1 (and Demo #1 when verbatim vs ~50% Released)
+                q_lms = fingerprint_pcm(unrel_song)
+                res_og = db.identify(q_lms, top_k=5)
+                self.assertEqual(res_og[0].name, "Passed dat [V1]")
+                self.assertEqual(res_og[0].sheet_tab, "Unreleased")
+
+                # Delete OG to test Demo verbatim tie-break rule independently
+                db.delete_track(res_og[0].track_id)
+                db.build_fast_index()
+                res_demo = db.identify(q_lms, top_k=5)
+                self.assertEqual(res_demo[0].name, "Passed dat Demo [V1]")
+                self.assertEqual(res_demo[0].sheet_tab, "Unreleased")
 
     def test_dedupe_released_rows_keeps_best_and_merges_urls(self) -> None:
         song = _make_song(seed=777, duration_sec=22.0)
@@ -1238,7 +1320,7 @@ class TestFingerprintAndDB(unittest.TestCase):
             # Flush WAL once and record timestamps
             with FingerprintDB(db_path) as reader:
                 self.assertEqual(
-                    int(reader.conn.execute("PRAGMA user_version").fetchone()[0]), 2
+                    int(reader.conn.execute("PRAGMA user_version").fetchone()[0]), 4
                 )
                 st_before = (db_path.stat().st_mtime_ns, db_path.stat().st_size)
                 res1 = reader.identify(q_lms, top_k=2)

@@ -4,10 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yeat-fp"
-version = "0.1.0"
-description = "Shazam-style acoustic fingerprinter, CLI, library API, and Discord bot for Yeat's unreleased tracker"
+version = "1.0.0"
+description = "Self-hosted Shazam-style acoustic fingerprinter, Web GUI, CLI, HTTP API, and Discord bot for Yeat's unreleased and released tracker"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+keywords = ["audio-fingerprinting", "shazam", "yeat", "fastapi", "sqlite", "discord-bot"]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
@@ -26,6 +28,18 @@ server = [
 local = [
     "mutagen>=1.47",
 ]
+all = [
+    "fastapi>=0.100",
+    "uvicorn>=0.23",
+    "python-multipart>=0.0.6",
+    "mutagen>=1.47",
+]
+
+[project.urls]
+Homepage = "https://github.com/gustownis/yeat-fingerprinter"
+Repository = "https://github.com/gustownis/yeat-fingerprinter"
+Releases = "https://github.com/gustownis/yeat-fingerprinter/releases"
+Issues = "https://github.com/gustownis/yeat-fingerprinter/issues"
 
 [project.scripts]
 yeat-fp = "yeat_fp.cli:app"
