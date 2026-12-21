@@ -671,6 +671,11 @@ def serve(
     api_key: Optional[str] = typer.Option(
         None, "--api-key", help="Optional X-API-Key header required on /identify, /stats, and /api/*."
     ),
+    allowed_origins: Optional[str] = typer.Option(
+        None,
+        "--allowed-origins",
+        help="Comma-separated public addresses of reverse proxies in front of the server, e.g. http://yeat.lan.",
+    ),
     open_browser: bool = typer.Option(
         False, "--open", "-o", help="Open the Web GUI in your default browser on startup."
     ),
@@ -701,7 +706,11 @@ def serve(
         timer.daemon = True
         timer.start()
 
-    fastapi_app = create_app(db_path=resolved_db, api_key=api_key)
+    fastapi_app = create_app(
+        db_path=resolved_db,
+        api_key=api_key,
+        allowed_origins=allowed_origins.split(",") if allowed_origins is not None else None,
+    )
     uvicorn.run(fastapi_app, host=host, port=port)
 
 

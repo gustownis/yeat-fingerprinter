@@ -146,6 +146,7 @@ Copy `.env.example` to `.env` if you want to customize defaults:
 
 - `YEAT_FP_API_KEY`: require an `X-API-Key` header on `/identify`, `/stats`, and `/api/*`. The Web GUI prompts for it automatically when enabled.
 - `YEAT_FP_MAX_UPLOAD_MB`: optional upload size limit in MB for `/identify` (blank = unlimited locally).
+- `YEAT_FP_ALLOWED_ORIGINS`: comma-separated addresses, such as `http://yeat.lan`, that people open in the browser when a reverse proxy in front of the server changes the `Host` header. Without it the page's own requests are refused as cross-site.
 
 Example request from JavaScript (`node` / `discord.js`):
 

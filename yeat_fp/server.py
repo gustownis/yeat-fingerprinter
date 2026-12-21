@@ -12,13 +12,13 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace as dc_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
@@ -98,6 +98,18 @@ _EXPORT_TYPE_RANK = {"master": 3, "og file": 2, "og": 1, "demo": 0}
 _BAD_KEY_DETAIL = "Invalid or missing X-API-Key"
 # Content-Length also counts the form around the file, which the size limit doesn't.
 _FORM_OVERHEAD_BYTES = 64 * 1024
+
+
+def _parse_origin(value: str) -> tuple[str, str, int] | None:
+    """Split 'http(s)://host[:port]' into comparable parts, or None if it is anything else."""
+    try:
+        parts = urlsplit(value.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    return parts.scheme, parts.hostname, port or (443 if parts.scheme == "https" else 80)
 
 
 def _requires_key(path: str) -> bool:
@@ -248,8 +260,13 @@ def create_app(
     max_concurrent_identifies: int = 4,
     enable_live_export_lookup: bool = True,
     max_upload_bytes: int | None = None,
+    allowed_origins: Iterable[str] | None = None,
 ) -> FastAPI:
-    """Build a FastAPI app exposing the Web GUI, /health, /stats, /identify, and /api/*."""
+    """Build a FastAPI app exposing the Web GUI, /health, /stats, /identify, and /api/*.
+
+    allowed_origins (or YEAT_FP_ALLOWED_ORIGINS, comma-separated) lists the public addresses of
+    reverse proxies that change the Host header.
+    """
     load_env()
     resolved_db = get_db_path(db_path)
     expected_key = (
@@ -270,6 +287,15 @@ def create_app(
                 resolved_max_upload_bytes = None
         else:
             resolved_max_upload_bytes = None
+    if allowed_origins is None:
+        allowed_origins = os.environ.get("YEAT_FP_ALLOWED_ORIGINS", "").split(",")
+    trusted_origins: set[tuple[str, str, int]] = set()
+    for entry in filter(None, map(str.strip, allowed_origins)):
+        origin = _parse_origin(entry)
+        if origin is None:
+            logger.warning("Ignoring allowed origin %r: use the form https://example.com", entry)
+        else:
+            trusted_origins.add(origin)
     auto_sync_default = bool(
         enable_live_export_lookup
         and os.environ.get("YEAT_FP_AUTO_SYNC", "1").strip().lower() not in {"0", "false", "no", "off"}
@@ -844,13 +870,30 @@ def create_app(
 
     @app.middleware("http")
     async def _block_cross_site_writes(request: Request, call_next: Any) -> Any:
-        # Browsers set this header themselves; scripts, bots and curl don't send it.
-        if (
-            request.method not in {"GET", "HEAD", "OPTIONS"}
-            and request.headers.get("sec-fetch-site") == "cross-site"
-        ):
-            return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
+        # Browsers set these headers themselves; scripts, bots and curl don't send them.
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            fetch_site = request.headers.get("sec-fetch-site")
+            origin = request.headers.get("origin")
+            if fetch_site == "cross-site":
+                return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
+            # Over plain HTTP, except on localhost, browsers only send Origin.
+            if fetch_site is None and origin is not None:
+                if not _is_own_origin(origin, request.headers.get("host") or ""):
+                    return JSONResponse(
+                        {
+                            "detail": "Cross-site request blocked. If this server is behind a "
+                            "proxy, add the proxy's address to YEAT_FP_ALLOWED_ORIGINS."
+                        },
+                        status_code=403,
+                    )
         return await call_next(request)
+
+    def _is_own_origin(origin: str, host: str) -> bool:
+        parsed = _parse_origin(origin)
+        if parsed is None:
+            return False
+        # A proxy may handle HTTPS, so take the scheme from the browser's side.
+        return parsed in trusted_origins or parsed == _parse_origin(f"{parsed[0]}://{host}")
 
     if _ASSETS_DIR.is_dir():
         app.mount("/assets", StaticFiles(directory=str(_ASSETS_DIR)), name="assets")
