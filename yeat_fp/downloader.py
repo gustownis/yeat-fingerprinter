@@ -57,6 +57,10 @@ class DownloadError(RuntimeError):
     """Raised when an audio source cannot be downloaded or resolved."""
 
 
+class BlockedURLError(DownloadError):
+    """Raised when a URL or redirect points at a private or local address."""
+
+
 class DecodeError(RuntimeError):
     """Raised when FFmpeg fails to decode audio or produces too little audio."""
 
@@ -246,7 +250,7 @@ async def _stream_to_file(
             if attempt < retries - 1:
                 delay = (0.7 * (2**attempt)) + random.uniform(0.0, 0.35)
                 await asyncio.sleep(delay)
-        except Exception:
+        except BaseException:  # includes CancelledError
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
             raise
@@ -595,7 +599,12 @@ def _download_ytdlp_to_file(
         out_tmpl,
         url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    except BaseException:
+        if is_temp:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
     if is_temp:
         files = [
             p for p in tmpdir.iterdir() if p.is_file() and not p.name.endswith(".part")
@@ -1089,14 +1098,14 @@ def validate_public_http_url(url: str) -> None:
     if host in {"localhost", "localhost.localdomain"} or host.endswith(
         (".local", ".internal", ".localhost")
     ):
-        raise DownloadError(f"Blocked non-public URL host: {host}")
+        raise BlockedURLError(f"Blocked non-public URL host: {host}")
 
     def _check_ip(raw_ip: str) -> None:
         addr = ipaddress.ip_address(raw_ip.split("%", 1)[0])
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
             addr = addr.ipv4_mapped
         if not addr.is_global:
-            raise DownloadError(f"Blocked non-public IP address for host: {host}")
+            raise BlockedURLError(f"Blocked non-public IP address for host: {host}")
 
     try:
         _check_ip(host)
@@ -1311,6 +1320,8 @@ async def download_url_to_pcm(
             finally:
                 if is_temp:
                     path.unlink(missing_ok=True)
+        except BlockedURLError:
+            raise  # yt-dlp follows redirects unchecked, so it must not retry this one
         except Exception as direct_exc:
             direct_msg = str(direct_exc)
             if (
