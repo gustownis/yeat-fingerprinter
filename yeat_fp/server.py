@@ -790,6 +790,11 @@ def create_app(
                 state["tracker_catalog_source"] = "live"
                 return combined, "live"
             except Exception as exc:
+                if cached and state.get("tracker_catalog_source") == "live":
+                    logger.warning("Could not refresh tracker catalog (%s); keeping the loaded one", exc)
+                    await asyncio.to_thread(_rebuild_tracker_links, cached, by_skey)
+                    state["tracker_catalog_refreshed_at"] = time.monotonic() - 240.0  # retry in 60 s
+                    return cached, "stale"
                 logger.warning("Could not fetch live tracker catalog (%s); falling back to local DB", exc)
                 local_rows = await asyncio.to_thread(_local_catalog_fallback, fp)
                 await asyncio.to_thread(_rebuild_tracker_links, local_rows, by_skey)
