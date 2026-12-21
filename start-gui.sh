@@ -15,4 +15,8 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "Warning: ffmpeg was not found on PATH. The GUI will open, but identifying audio requires ffmpeg." >&2
 fi
 
+if [ "${YEAT_FP_AUTO_UPDATE:-1}" != "0" ]; then
+  "$PY_CMD" -m yeat_fp update --startup || true
+fi
+
 exec "$PY_CMD" -m yeat_fp serve --open "$@"

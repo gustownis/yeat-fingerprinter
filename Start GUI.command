@@ -27,6 +27,10 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   echo
 fi
 
+if [ "${YEAT_FP_AUTO_UPDATE:-1}" != "0" ]; then
+  "$PY_CMD" -m yeat_fp update --startup || true
+fi
+
 "$PY_CMD" -m yeat_fp serve --open "$@"
 status=$?
 echo

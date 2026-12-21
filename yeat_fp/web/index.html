@@ -67,6 +67,7 @@
             </nav>
             <div class="modebar-meta">
               <span id="sync-meta" class="sync-meta"></span>
+              <button id="app-update-btn" class="chip small-chip update-chip" type="button" hidden>Update available</button>
               <button id="refresh-tracker-btn" class="chip small-chip" type="button" title="Refresh live metadata (eras, notes, links) from Yeat Tracker">Refresh tracker</button>
             </div>
           </div>
@@ -75,7 +76,7 @@
             <div id="empty-db-banner" class="notice warn empty-db-banner" hidden>
               <div class="empty-db-copy">
                 <p class="notice-title">No fingerprint database loaded yet</p>
-                <p class="notice-body">Download the pre-built snapshot from GitHub Releases and import it in the Database tab before identifying clips.</p>
+                <p class="notice-body">Import a database snapshot or run Sync from Tracker Now in the Database tab before identifying clips.</p>
               </div>
               <button id="empty-db-open-btn" class="btn small" type="button">Open Database tab</button>
             </div>
@@ -252,16 +253,8 @@
                     </div>
                     <p id="db-status-summary" class="muted">Checking local database status...</p>
                   </div>
-                  <a class="btn small" href="https://github.com/gustownis/yeat-fingerprinter/releases" target="_blank" rel="noopener noreferrer">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                      <polyline points="15 3 21 3 21 9" />
-                      <line x1="10" y1="14" x2="21" y2="3" />
-                    </svg>
-                    <span>GitHub Releases</span>
-                  </a>
                 </div>
-                <p class="db-copy">Downloading a ready-made snapshot (<code>.db.xz</code> for smallest size, or <code>.zip</code> for universal unzip) is strongly preferred over indexing files yourself. RAR files are not supported directly — extract them first or use <code>.zip</code> / <code>.db.xz</code>.</p>
+                <p class="db-copy">Import a snapshot file (<code>.db.xz</code> for smallest size, <code>.zip</code>, or raw <code>.db</code>), or sync tracks directly from the tracker below. RAR files are not supported directly — extract them first or use <code>.zip</code> / <code>.db.xz</code>.</p>
 
                 <div id="db-dropzone" class="db-file-drop" tabindex="0" role="button" aria-label="Choose a database snapshot file (.db.xz, .zip, or .db)">
                   <input id="db-file-input" type="file" accept=".xz,.zip,.db,.sqlite,.sqlite3" hidden />
@@ -274,7 +267,7 @@
                   <input
                     id="db-url-input"
                     type="url"
-                    placeholder="or paste a direct .db.xz, .zip, or .db release URL"
+                    placeholder="or paste a direct .db.xz, .zip, or .db file URL"
                     autocomplete="off"
                     spellcheck="false"
                   />

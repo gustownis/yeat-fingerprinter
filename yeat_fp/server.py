@@ -76,6 +76,7 @@ from .sheet import (
 )
 from .sync import sync_sheet
 from .text_utils import clean_plain_text
+from .updater import apply_update, check_for_updates
 
 logger = logging.getLogger(__name__)
 
@@ -291,11 +292,14 @@ def create_app(
         "sync_task": None,
         "sync_cancel": None,
         "auto_sync_task": None,
+        "update_status": None,
+        "update_checked_at": 0.0,
     }
     fp_lock = threading.Lock()
     export_lock = asyncio.Lock()
     catalog_lock = asyncio.Lock()
     db_mut_lock = asyncio.Lock()
+    update_lock = asyncio.Lock()
     identify_sem = asyncio.Semaphore(max(1, max_concurrent_identifies))
 
     def _get_fp() -> YeatFingerprinter:
@@ -2187,6 +2191,46 @@ def create_app(
         return StreamingResponse(
             _body(), status_code=resp.status_code, media_type=ct, headers=out_headers
         )
+
+    @app.get("/api/app/update-status")
+    async def api_app_update_status(
+        force: bool = Query(default=False),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(x_api_key)
+        now = time.monotonic()
+        cached = state.get("update_status")
+        if (
+            not force
+            and isinstance(cached, dict)
+            and (now - float(state.get("update_checked_at") or 0.0)) < 1800.0
+        ):
+            return cached
+        async with update_lock:
+            now = time.monotonic()
+            cached = state.get("update_status")
+            if (
+                not force
+                and isinstance(cached, dict)
+                and (now - float(state.get("update_checked_at") or 0.0)) < 1800.0
+            ):
+                return cached
+            status = await asyncio.to_thread(check_for_updates)
+            payload = status.to_dict()
+            state["update_status"] = payload
+            state["update_checked_at"] = time.monotonic()
+            return payload
+
+    @app.post("/api/app/update")
+    async def api_app_update(
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(x_api_key)
+        async with update_lock:
+            result = await asyncio.to_thread(apply_update)
+            state["update_status"] = None
+            state["update_checked_at"] = 0.0
+            return result.to_dict()
 
     @app.post("/identify")
     async def identify(

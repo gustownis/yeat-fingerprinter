@@ -189,6 +189,9 @@ class TestHTTPServer(unittest.TestCase):
                         self.assertIn("text/html", r_idx.headers["content-type"])
                         self.assertIn("Yeat Fingerprinter", r_idx.text)
                         self.assertIn('id="mic-btn"', r_idx.text)
+                        self.assertIn('id="app-update-btn"', r_idx.text)
+                        self.assertNotIn("github.com/gustownis/yeat-fingerprinter/releases", r_idx.text)
+                        self.assertNotIn("GitHub Releases", r_idx.text)
 
                         for asset in ("/assets/styles.css", "/assets/app.js", "/assets/favicon.svg"):
                             ra = await client.get(asset)
@@ -1761,6 +1764,88 @@ class TestHTTPServer(unittest.TestCase):
                                 r_rel.json()["parsed"]["file_date_properties"],
                                 [{"label": "DateTimeOriginal", "value": "2026:07:01 10:00:00"}],
                             )
+
+            asyncio.run(_run())
+
+    def test_app_update_endpoints_and_auth(self) -> None:
+        from unittest import mock
+        from yeat_fp.updater import UpdateResult, UpdateStatus
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "upd.db"
+            with FingerprintDB(db_path):
+                pass
+            app = create_app(
+                db_path=db_path, api_key="upd-key", enable_live_export_lookup=False
+            )
+            fake_status = UpdateStatus(
+                is_git_repo=True,
+                git_available=True,
+                branch="main",
+                upstream="origin/main",
+                current_commit="aaa1111",
+                remote_commit="bbb2222",
+                commits_behind=2,
+                behind_subjects=["feat: one", "fix: two"],
+                update_available=True,
+                can_auto_update=True,
+            )
+            fake_result = UpdateResult(
+                updated=True,
+                old_commit="aaa1111",
+                new_commit="bbb2222",
+                changed_files=["yeat_fp/server.py"],
+                restart_required=True,
+                message="Updated repo: aaa1111 -> bbb2222 (2 commits)",
+            )
+
+            async def _run() -> None:
+                async with app.router.lifespan_context(app):
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="http://test"
+                    ) as client:
+                        self.assertEqual(
+                            (await client.get("/api/app/update-status")).status_code,
+                            401,
+                        )
+                        self.assertEqual(
+                            (await client.post("/api/app/update")).status_code,
+                            401,
+                        )
+                        with (
+                            mock.patch(
+                                "yeat_fp.server.check_for_updates",
+                                return_value=fake_status,
+                            ) as m_check,
+                            mock.patch(
+                                "yeat_fp.server.apply_update",
+                                return_value=fake_result,
+                            ) as m_apply,
+                        ):
+                            rs = await client.get(
+                                "/api/app/update-status",
+                                headers={"X-API-Key": "upd-key"},
+                            )
+                            self.assertEqual(rs.status_code, 200)
+                            sdata = rs.json()
+                            self.assertTrue(sdata["update_available"])
+                            self.assertEqual(sdata["commits_behind"], 2)
+                            rs2 = await client.get(
+                                "/api/app/update-status",
+                                headers={"X-API-Key": "upd-key"},
+                            )
+                            self.assertEqual(rs2.status_code, 200)
+                            self.assertEqual(m_check.call_count, 1)
+
+                            ru = await client.post(
+                                "/api/app/update",
+                                headers={"X-API-Key": "upd-key"},
+                            )
+                            self.assertEqual(ru.status_code, 200)
+                            self.assertTrue(ru.json()["updated"])
+                            self.assertTrue(ru.json()["restart_required"])
+                            self.assertEqual(m_apply.call_count, 1)
 
             asyncio.run(_run())
 

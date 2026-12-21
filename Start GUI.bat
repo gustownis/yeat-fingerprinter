@@ -31,6 +31,10 @@ if errorlevel 1 (
   echo.
 )
 
+if /I not "%YEAT_FP_AUTO_UPDATE%"=="0" (
+  %PY_CMD% -m yeat_fp update --startup
+)
+
 %PY_CMD% -m yeat_fp serve --open %*
 if errorlevel 1 (
   echo.

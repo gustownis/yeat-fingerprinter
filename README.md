@@ -4,9 +4,9 @@ Self-hosted Shazam-style acoustic fingerprinter, Web GUI, CLI, HTTP API, Python 
 
 > **Note:** This website and tool were entirely vibecoded with AI (so-called "AI-slop"). Matches are best-effort acoustic fingerprints — double-check anything important directly on the Yeat Tracker. Huge thank you to the **Yeat Tracker editors** for maintaining the eras, notes, dates, OG filenames, and archive links.
 
-## Quick Start (Recommended: Pre-Built Database)
+## Quick Start
 
-Downloading the ready-made fingerprint database from [GitHub Releases](https://github.com/gustownis/yeat-fingerprinter/releases) is strongly recommended over indexing tracks from scratch.
+Clone directly from [GitHub](https://github.com/gustownis/yeat-fingerprinter) — launchers automatically check for and pull updates from `origin/main` on startup.
 
 ### 1. Install requirements
 
@@ -41,11 +41,11 @@ Or launch manually:
 python -m yeat_fp serve --host 127.0.0.1 --port 8787 --open
 ```
 
-### 4. Import the database snapshot
+### 4. Set up the fingerprint database
 
-1. Download the latest **`.db.xz`** (smallest download) or **`.zip`** (universal OS unzip) from [Releases](https://github.com/gustownis/yeat-fingerprinter/releases).
-2. Open the **Database** tab in the Web GUI (`http://127.0.0.1:8787`), drop or select the snapshot file (or paste a direct release URL), and click **Import Database**.
-3. The server validates the archive before touching your active database, extracts it, and builds the fast memory-mapped CSR v2 index automatically.
+1. Open the **Database** tab in the Web GUI (`http://127.0.0.1:8787`).
+2. Either import a **`.db.xz`**, **`.zip`**, or raw **`.db`** snapshot file (drag-and-drop or paste a direct file URL), **or** click **Sync from Tracker Now** to index directly from the Yeat Tracker.
+3. The server validates any imported archive before touching your active database, extracts it, and builds the fast memory-mapped CSR v2 index automatically.
 
 Or import from the CLI:
 
@@ -55,16 +55,27 @@ python -m yeat_fp import-db yeat_snapshot.db.xz
 python -m yeat_fp import-db yeat_snapshot.zip
 ```
 
-### `.db.xz` vs `.zip` (and why not `.rar`)
+### Automatic updates
 
-- **`.db.xz` (recommended for releases)**: LZMA2 compression — smallest download size and supported natively by Python's standard library (`lzma`).
-- **`.zip` (alternative)**: supported natively on Windows, macOS, and Linux and by Python's standard library (`zipfile`). Use `--lzma` with `export-db` for smaller `.zip` files (7-Zip/modern tools) or keep default `--deflate` for universal built-in unzip.
-- **`.rar`**: proprietary format without Python stdlib support; extract the `.db` file manually or use `.db.xz` / `.zip` instead.
-
-### Exporting a snapshot for GitHub Releases (maintainers)
+When cloned with `git clone`, `Start GUI.bat`, `Start GUI.command`, and `./start-gui.sh` automatically run `python -m yeat_fp update --startup` before starting the server (skipping safely if you are offline or have local uncommitted edits). You can also update from the **Update** chip in the Web GUI header when new commits land, or manually via:
 
 ```bash
-# Smallest release asset (recommended)
+python -m yeat_fp update --check-only
+python -m yeat_fp update
+```
+
+Set `YEAT_FP_AUTO_UPDATE=0` in your environment or `.env` to disable automatic startup pulls. If you downloaded a ZIP instead of cloning with `git`, clone the repo once with `git clone` to get automatic updates.
+
+### `.db.xz` vs `.zip` (and why not `.rar`)
+
+- **`.db.xz` (smallest)**: LZMA2 compression — smallest snapshot size and supported natively by Python's standard library (`lzma`).
+- **`.zip` (universal)**: supported natively on Windows, macOS, and Linux and by Python's standard library (`zipfile`). Use `--lzma` with `export-db` for smaller `.zip` files (7-Zip/modern tools) or keep default `--deflate` for universal built-in unzip.
+- **`.rar`**: proprietary format without Python stdlib support; extract the `.db` file manually or use `.db.xz` / `.zip` instead.
+
+### Exporting a snapshot for sharing (maintainers)
+
+```bash
+# Smallest snapshot archive (recommended)
 python -m yeat_fp export-db yeat_snapshot.db.xz
 
 # Universal zip archive (DEFLATE)
@@ -76,6 +87,7 @@ python -m yeat_fp export-db yeat_snapshot.zip --lzma
 
 ## Features
 
+- **Listen with Mic (Shazam-style)**: capture live speaker audio straight from the browser (raw mono PCM with voice DSP disabled), probe progressively every few seconds, and snap to the match the instant it locks on.
 - **Drag-and-drop / paste / URL identification**: drop audio or video anywhere in the window (no local file size limit — larger or longer files just take a bit longer to decode), paste a file or link (`Ctrl+V` / `Cmd+V`), jump to a start offset (`Start at` seconds/`mm:ss`, or `Identify from mm:ss`), or scan multi-song recordings with **Timeline mode**.
 - **Multiple-match switcher**: pill tabs with mini era artwork, `REL`/`UNREL` badges, and accuracy plus an overflow dropdown for additional candidates.
 - **Full tracker metadata & era artwork**: artist, features, producers, alternate names, era cover, dates, OG filename (with copy button), full tracker notes, direct sheet row link, and categorized platform links.
@@ -173,7 +185,7 @@ if result.matched and result.best:
 - **FastAPI / Uvicorn missing**: run `pip install -e ".[server]"` inside the repo folder.
 - **Port already in use**: start on another port with `python -m yeat_fp serve --port 8790 --open` (or pass `--port 8790` to `Start GUI.bat` / `start-gui.sh`).
 - **Large WAV / long recording feels slow**: local uploads have no file-size cap; FFmpeg decodes the full file straight to mono 11,025 Hz PCM, so large lossless files or Timeline mode simply take longer to finish.
-- **RAR snapshot rejected**: extract the `.db` file from the `.rar` archive first, then import the `.db` file (or download the `.db.xz` / `.zip` release asset).
+- **RAR snapshot rejected**: extract the `.db` file from the `.rar` archive first, then import the `.db` file (or use a `.db.xz` / `.zip` snapshot).
 
 ## Credits & License
 

@@ -46,6 +46,7 @@ const state = {
   syncPollTimer: null,
   syncRunning: false,
   trackerRefreshing: false,
+  appUpdating: false,
   addTabFilter: "all",
   addSearchTimer: null,
   addSearchSeq: 0,
@@ -89,6 +90,7 @@ const els = {
   healthDot: document.getElementById("health-dot"),
   healthText: document.getElementById("health-text"),
   syncMeta: document.getElementById("sync-meta"),
+  appUpdateBtn: document.getElementById("app-update-btn"),
   refreshTrackerBtn: document.getElementById("refresh-tracker-btn"),
   footStats: document.getElementById("foot-stats"),
   apiKeyBtn: document.getElementById("api-key-btn"),
@@ -3831,6 +3833,7 @@ els.apiKeyForm.addEventListener("submit", (e) => {
   sessionStorage.setItem(SESSION_KEY_STORAGE, state.apiKey);
   els.authBanner.hidden = true;
   showToast("API key saved for this session", "ok");
+  checkAppUpdateStatus();
 });
 
 els.apiKeyClear.addEventListener("click", () => {
@@ -4106,6 +4109,81 @@ document.querySelectorAll("#view-search .db-status-chip").forEach((chip) => {
   });
 });
 
+async function checkAppUpdateStatus() {
+  if (!els.appUpdateBtn) return;
+  try {
+    const res = await fetch("./api/app/update-status", { headers: apiHeaders() });
+    if (!res.ok) {
+      els.appUpdateBtn.hidden = true;
+      return;
+    }
+    const data = await res.json();
+    const behind = Number(data?.commits_behind || 0);
+    if (data?.update_available && data?.can_auto_update && behind > 0) {
+      els.appUpdateBtn.textContent = `Update (${behind})`;
+      const subjects = Array.isArray(data.behind_subjects) ? data.behind_subjects.slice(0, 3) : [];
+      els.appUpdateBtn.title = subjects.length
+        ? `New commit(s) available:\n${subjects.map((s) => `• ${s}`).join("\n")}`
+        : `${behind} new commit(s) available from origin`;
+      els.appUpdateBtn.disabled = false;
+      els.appUpdateBtn.hidden = false;
+    } else {
+      els.appUpdateBtn.hidden = true;
+    }
+  } catch {
+    els.appUpdateBtn.hidden = true;
+  }
+}
+
+async function runAppUpdate() {
+  if (!els.appUpdateBtn || state.appUpdating) return;
+  state.appUpdating = true;
+  els.appUpdateBtn.disabled = true;
+  els.appUpdateBtn.textContent = "Updating...";
+  try {
+    const res = await fetch("./api/app/update", {
+      method: "POST",
+      headers: apiHeaders(),
+    });
+    if (res.status === 401) {
+      handleUnauthorized();
+      showToast("Enter API key first to update.", "err");
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    if (data?.updated) {
+      els.appUpdateBtn.hidden = true;
+      if (data.restart_required) {
+        showToast(
+          `Updated to ${data.new_commit} — restart Start GUI to apply Python changes`,
+          "ok"
+        );
+        announce(`Updated to ${data.new_commit}. Restart Start GUI to apply Python changes.`);
+      } else {
+        showToast(`Updated to ${data.new_commit} — reloading...`, "ok");
+        announce(`Updated to ${data.new_commit}. Reloading page.`);
+        setTimeout(() => window.location.reload(), 1200);
+      }
+    } else {
+      showToast(data?.message || data?.error || "Could not update automatically.", "err");
+      checkAppUpdateStatus();
+    }
+  } catch (err) {
+    showToast(err?.message || "Update request failed.", "err");
+    els.appUpdateBtn.disabled = false;
+    checkAppUpdateStatus();
+  } finally {
+    state.appUpdating = false;
+  }
+}
+
+if (els.appUpdateBtn) {
+  els.appUpdateBtn.addEventListener("click", runAppUpdate);
+}
+
 // Init
 syncTimestampInputWidth();
 if (els.pasteKbd && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)) {
@@ -4120,4 +4198,5 @@ try {
 }
 if (state.apiKey) els.apiKeyInput.value = state.apiKey;
 fetchHealth();
+checkAppUpdateStatus();
 pollSyncStatus({ scheduleNext: true });

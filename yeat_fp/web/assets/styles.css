@@ -269,6 +269,16 @@ button, input, select { font: inherit; color: inherit; }
   padding: 4px 10px;
   font-size: 0.76rem;
 }
+.chip.update-chip {
+  border-color: rgba(181, 101, 224, 0.55);
+  background: rgba(137, 1, 185, 0.18);
+  color: var(--accent-soft);
+}
+.chip.update-chip:hover:not(:disabled) {
+  border-color: var(--accent-soft);
+  background: rgba(137, 1, 185, 0.32);
+  color: #fff;
+}
 
 /* Panels & Controls */
 .panel {

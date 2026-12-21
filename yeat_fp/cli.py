@@ -714,7 +714,7 @@ def export_db(
         help="For .zip exports, use LZMA compression (smaller) instead of DEFLATE (universal OS unzip).",
     ),
 ) -> None:
-    """Export a clean compressed snapshot (.db.xz, .zip, or .db) for sharing or GitHub Releases."""
+    """Export a clean compressed snapshot (.db.xz, .zip, or .db) for sharing."""
     resolved_db = get_db_path(db)
     if not resolved_db.exists():
         console.print(f"[red]Database not found:[/red] {resolved_db}")
@@ -743,6 +743,77 @@ def import_db(
         f"{info['indexed_tracks']} clips, {info['total_fingerprints']:,} landmarks "
         f"(DB {info['db_size_mb']} MB + mmap {info['fast_index_size_mb']} MB)"
     )
+
+
+@app.command("update")
+def update_repo(
+    check_only: bool = typer.Option(
+        False, "--check-only", help="Only check for updates without pulling."
+    ),
+    no_deps: bool = typer.Option(
+        False, "--no-deps", help="Skip reinstalling Python dependencies if pyproject.toml changed."
+    ),
+    quiet: bool = typer.Option(
+        False, "--quiet", help="Suppress informational output when already up to date."
+    ),
+    startup: bool = typer.Option(
+        False,
+        "--startup",
+        help="Launcher startup mode: honors YEAT_FP_AUTO_UPDATE and always exits 0.",
+    ),
+) -> None:
+    """Check for or safely fast-forward pull updates from the git repository."""
+    from .updater import apply_update, check_for_updates, is_auto_update_enabled
+
+    if startup:
+        if not is_auto_update_enabled():
+            return
+        result = apply_update(install_deps=not no_deps)
+        if result.updated:
+            console.print(f"[green]{result.message}[/green]")
+        elif result.skipped_reason == "dirty_worktree":
+            console.print(f"[yellow]{result.message}[/yellow]")
+        elif result.skipped_reason == "not_git_repo" and not quiet:
+            console.print(f"[dim]{result.message}[/dim]")
+        return
+
+    if check_only:
+        status = check_for_updates()
+        if not status.is_git_repo:
+            console.print("[yellow]Not a git clone — clone with git for automatic updates.[/yellow]")
+            return
+        if not status.git_available:
+            console.print(f"[red]Error:[/red] {status.error}")
+            raise typer.Exit(code=1)
+        if status.error and status.commits_behind == 0:
+            console.print(f"[red]Update check failed:[/red] {status.error}")
+            raise typer.Exit(code=1)
+        if status.update_available:
+            console.print(
+                f"[cyan]Update available:[/cyan] {status.commits_behind} commit(s) behind {status.upstream} "
+                f"({status.current_commit} -> {status.remote_commit})"
+            )
+            for subj in status.behind_subjects:
+                console.print(f"  - {subj}")
+        elif not quiet:
+            console.print(
+                f"[green]Up to date[/green] ({status.branch} @ {status.current_commit})"
+            )
+        return
+
+    result = apply_update(install_deps=not no_deps)
+    if result.error and result.skipped_reason not in {"not_git_repo", "up_to_date"}:
+        console.print(f"[red]Update failed:[/red] {result.error}")
+        raise typer.Exit(code=1)
+    if result.updated:
+        console.print(f"[green]{result.message}[/green]")
+        if result.restart_required:
+            console.print("[yellow]Restart the server/launcher to load updated Python code.[/yellow]")
+    elif result.skipped_reason == "up_to_date":
+        if not quiet:
+            console.print("[green]Already up to date.[/green]")
+    elif result.message:
+        console.print(f"[yellow]{result.message}[/yellow]")
 
 
 @app.command()
