@@ -119,3 +119,27 @@ def test_html_error_page_is_not_cached_as_empty_cell_notes(monkeypatch):
     with pytest.raises(zipfile.BadZipFile):
         asyncio.run(sheet_mod.fetch_unreleased_cell_notes(use_cache=False, retries=0))
     assert sheet_mod._CELL_NOTES_CACHE == {}
+
+
+def test_songs_sharing_a_link_do_not_overwrite_each_other(tmp_path):
+    db = tmp_path / "t.db"
+    shared = "https://soundcloud.com/x/sets/song-ep"
+    v1, v2 = released("Song [V1]", link(1) + "\n" + shared), released("Song [V2]", shared)
+    with FingerprintDB(db) as d:
+        rip = released_entry("Song [V2]", "local:v2", 3, urls=[shared])
+        d.upsert_indexed_track(rip, "local_rip", 150.0, [(1, 1)])
+    run_sync(db, [], [v1, v2])
+    run_sync(db, [], [v1])
+    assert tracks(db)["Song [V1]"]["download_source"] == "pillows_get"
+
+
+def test_song_listed_twice_keeps_its_row_and_is_not_downloaded_again(tmp_path):
+    db = tmp_path / "t.db"
+    rows = [released("Alpha", link(1)), released("Bravo", link(7)), released("Bravo", link(7))]
+    with FingerprintDB(db) as d:
+        d.upsert_indexed_track(released_entry("Bravo", "local:b", 3), "local_rip", 150.0, [(1, 1)])
+    run_sync(db, [], rows)
+    run_sync(db, [], rows)
+    summary, downloads = run_sync(db, [], rows)
+    assert (downloads, summary.pruned_stale) == ([], 0)
+    assert tracks(db)["Bravo"]["sheet_row"] in (3, 4)

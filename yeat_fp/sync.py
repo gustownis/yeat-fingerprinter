@@ -510,6 +510,7 @@ async def sync_sheet(
                     "FROM tracks WHERE status = 'indexed' AND sheet_tab = 'Released'"
                 ).fetchall()
                 drift_updates: list[tuple[int, str, str, str, str, str, str, str, str, str, str, int]] = []
+                db_group_keys = {dr["group_key"] for dr in rel_db_rows}
                 for dr in rel_db_rows:
                     cur_srow = int(dr["sheet_row"] or 0)
                     cur_gk = dr["group_key"] or ""
@@ -531,7 +532,11 @@ async def sync_sheet(
                     if target is None and db_urls:
                         for u in db_urls:
                             hit = unique_by_url.get(_norm_url(str(u)))
-                            if hit is not None:
+                            if hit is None:
+                                continue
+                            # Songs can share a link, so don't take over one with its own audio.
+                            hit_gk = released_song_key(hit.era, hit.name, hit.track_type)
+                            if hit_gk == cur_gk or hit_gk not in db_group_keys:
                                 target = hit
                                 break
                     if target is None:
@@ -556,6 +561,16 @@ async def sync_sheet(
                             if old_ver and new_ver and old_ver != new_ver:
                                 target = None
 
+                    if target is None:
+                        # The song may be listed twice, which makes every lookup above ambiguous.
+                        target = next(
+                            (
+                                r
+                                for r in all_rel_rows
+                                if released_song_key(r.era, r.name, r.track_type) == cur_gk
+                            ),
+                            None,
+                        )
                     if target is None:
                         # Its row number now belongs to another song: free it, or that song
                         # is treated as already indexed forever.
