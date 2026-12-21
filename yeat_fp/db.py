@@ -263,6 +263,33 @@ class DatabaseInUseError(RuntimeError):
         )
 
 
+class DspVersionMismatchError(RuntimeError):
+    """The database holds fingerprints that this version of the fingerprinter can't match."""
+
+    def __init__(self, db_file: Path, stored: str) -> None:
+        super().__init__(
+            f"{db_file} was built with an incompatible DSP version ({stored}, this app uses "
+            f"{DSP_VERSION}) and needs to be re-indexed. Rename the file and run "
+            "'python -m yeat_fp sync --tab all', or import a newer snapshot with "
+            "'python -m yeat_fp import-db'."
+        )
+
+
+def _other_dsp_version(conn: sqlite3.Connection) -> str | None:
+    """Return the DSP version the stored fingerprints were made with, if it isn't DSP_VERSION."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "fingerprints" not in tables:
+        return None
+    if conn.execute("SELECT 1 FROM fingerprints LIMIT 1").fetchone() is None:
+        return None
+    row = None
+    if "sync_meta" in tables:
+        row = conn.execute("SELECT value FROM sync_meta WHERE key = 'dsp_version'").fetchone()
+    # Only version 1 ever existed without being recorded.
+    stored = str(row[0]) if row is not None else "1"
+    return stored if stored != str(DSP_VERSION) else None
+
+
 class FingerprintDB:
     """SQLite fingerprint database supporting incremental sync and fast lookup."""
 
@@ -306,6 +333,9 @@ class FingerprintDB:
             pass
 
     def _init_schema(self) -> None:
+        other_version = _other_dsp_version(self.conn)
+        if other_version is not None:
+            raise DspVersionMismatchError(self.db_path, other_version)
         uv_row = self.conn.execute("PRAGMA user_version").fetchone()
         uv = int(uv_row[0]) if uv_row else 0
         if uv >= _SCHEMA_VERSION:
@@ -428,10 +458,8 @@ class FingerprintDB:
             "CREATE INDEX IF NOT EXISTS idx_tracks_tab_status_row "
             "ON tracks(sheet_tab, status, sheet_row)"
         )
-        dsp_row = self.conn.execute(
-            "SELECT value FROM sync_meta WHERE key = 'dsp_version'"
-        ).fetchone()
-        if dsp_row is None or str(dsp_row[0]) != str(DSP_VERSION):
+        # Never relabel existing fingerprints: the stored version says how they were made.
+        if self.conn.execute("SELECT 1 FROM fingerprints LIMIT 1").fetchone() is None:
             self.conn.execute(
                 "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)",
                 ("dsp_version", str(DSP_VERSION)),
@@ -2376,6 +2404,12 @@ def _validate_sqlite_snapshot(db_file: Path) -> None:
             raise ValueError(f"Damaged yeat_fp database snapshot ({damage}).")
         if not conn.execute("SELECT 1 FROM tracks WHERE status = 'indexed' LIMIT 1").fetchone():
             raise ValueError("This yeat_fp database snapshot has no indexed songs.")
+        other_version = _other_dsp_version(conn)
+        if other_version is not None:
+            raise ValueError(
+                f"This snapshot was built with an incompatible DSP version ({other_version}, "
+                f"this app uses {DSP_VERSION}). Use a snapshot made with the same app version."
+            )
     except sqlite3.Error as exc:
         raise ValueError(f"Invalid yeat_fp database snapshot ({exc}).") from exc
     finally:

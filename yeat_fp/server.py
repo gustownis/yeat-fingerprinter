@@ -37,6 +37,7 @@ from .config import (
 )
 from .db import (
     DatabaseInUseError,
+    DspVersionMismatchError,
     build_sheet_row_url,
     extract_snapshot_to_path,
     replace_database,
@@ -689,7 +690,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        state["fp"] = YeatFingerprinter(resolved_db)
+        try:
+            state["fp"] = YeatFingerprinter(resolved_db)
+        except DspVersionMismatchError as exc:
+            logger.critical("Server not started: %s", exc)
+            raise
         if enable_live_export_lookup:
             state["exports_task"] = asyncio.create_task(_refresh_leaked_masters())
             state["tracker_task"] = asyncio.create_task(_get_tracker_catalog())

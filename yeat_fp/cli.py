@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 import typer
+import typer.core
 from rich.console import Console
 from rich.table import Table
 
@@ -21,7 +22,7 @@ from .config import (
     MAX_QUERY_SECONDS,
     get_db_path,
 )
-from .db import DatabaseInUseError, FingerprintDB, import_snapshot
+from .db import DatabaseInUseError, DspVersionMismatchError, FingerprintDB, import_snapshot
 from .downloader import DecodeError, DownloadError, parse_timestamp_sec
 from .sync import sync_sheet
 
@@ -43,7 +44,21 @@ _MEDIA_EXTS = frozenset(
 )
 _IDENTIFY_ERRORS = (DownloadError, DecodeError, FileNotFoundError, ValueError, RuntimeError)
 
+
+
+class _Cli(typer.core.TyperGroup):
+    """Every command opens the database, so report an incompatible one in one place."""
+
+    def invoke(self, ctx: typer.Context) -> object:
+        try:
+            return super().invoke(ctx)
+        except DspVersionMismatchError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+
 app = typer.Typer(
+    cls=_Cli,
     name="yeat-fp",
     help="Shazam-style audio fingerprinter for Yeat's unreleased & released tracker.",
     no_args_is_help=True,
@@ -690,6 +705,7 @@ def serve(
     from .server import create_app
 
     resolved_db = get_db_path(db)
+    FingerprintDB(resolved_db).close()  # stop here, before the browser opens, if it can't be used
     effective_key = (
         api_key if api_key is not None else os.environ.get("YEAT_FP_API_KEY", "").strip()
     )
