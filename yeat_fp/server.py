@@ -95,6 +95,16 @@ _CD_FILENAME_RE = re.compile(r'filename\s*=\s*"?([^";]+)"?')
 _EXPORT_TYPE_RANK = {"master": 3, "og file": 2, "og": 1, "demo": 0}
 
 
+_BAD_KEY_DETAIL = "Invalid or missing X-API-Key"
+# Content-Length also counts the form around the file, which the size limit doesn't.
+_FORM_OVERHEAD_BYTES = 64 * 1024
+
+
+def _requires_key(path: str) -> bool:
+    """Whether a path is behind the API key. Its route must call _check_auth as well."""
+    return path in {"/identify", "/stats"} or path.startswith("/api/")
+
+
 def _extract_upstream_ext(resp: httpx.Response) -> str:
     cd = resp.headers.get("content-disposition") or ""
     raw_name = ""
@@ -816,6 +826,23 @@ def create_app(
     app.state.refresh_leaked_masters = _refresh_leaked_masters
 
     @app.middleware("http")
+    async def _check_before_reading_body(request: Request, call_next: Any) -> Any:
+        # FastAPI saves uploads to disk before a route runs, so its own checks come too late.
+        path = request.scope["path"]
+        if request.method != "OPTIONS" and _requires_key(path):
+            if not _key_is_valid(request.headers.get("x-api-key")):
+                return JSONResponse({"detail": _BAD_KEY_DETAIL}, status_code=401)
+        if request.method == "POST" and path == "/identify" and resolved_max_upload_bytes is not None:
+            length = request.headers.get("content-length") or ""
+            if (
+                length.isascii()
+                and length.isdigit()
+                and int(length) > resolved_max_upload_bytes + _FORM_OVERHEAD_BYTES
+            ):
+                return JSONResponse({"detail": _too_large_detail()}, status_code=413)
+        return await call_next(request)
+
+    @app.middleware("http")
     async def _block_cross_site_writes(request: Request, call_next: Any) -> Any:
         # Browsers set this header themselves; scripts, bots and curl don't send it.
         if (
@@ -828,11 +855,17 @@ def create_app(
     if _ASSETS_DIR.is_dir():
         app.mount("/assets", StaticFiles(directory=str(_ASSETS_DIR)), name="assets")
 
-    def _check_auth(x_api_key: str | None) -> None:
-        if expected_key and not hmac.compare_digest(
+    def _key_is_valid(x_api_key: str | None) -> bool:
+        return not expected_key or hmac.compare_digest(
             (x_api_key or "").encode(), expected_key.encode()
-        ):
-            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+        )
+
+    def _check_auth(x_api_key: str | None) -> None:
+        if not _key_is_valid(x_api_key):
+            raise HTTPException(status_code=401, detail=_BAD_KEY_DETAIL)
+
+    def _too_large_detail() -> str:
+        return f"File exceeds {(resolved_max_upload_bytes or 0) // (1024 * 1024)} MB limit."
 
     def _find_released_db_by_entry_urls(
         entry: TrackEntry, by_skey: dict[str, dict[str, Any]]
@@ -2403,7 +2436,7 @@ def create_app(
                         ):
                             raise HTTPException(
                                 status_code=413,
-                                detail=f"File exceeds {resolved_max_upload_bytes // (1024 * 1024)} MB limit.",
+                                detail=_too_large_detail(),
                             )
                         tmp_file.write(chunk)
 
