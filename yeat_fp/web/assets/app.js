@@ -941,6 +941,7 @@ function switchTab(tab, { focus = false } = {}) {
 }
 
 function clearSearchDetail() {
+  state.detailSeq += 1;
   revokePreviewBlob();
   els.searchDetail.replaceChildren();
   els.searchDetail.hidden = true;
@@ -3772,6 +3773,7 @@ async function openTrackerEntry(tab, row, trackId = 0, { switchToSearch = false 
     await openSearchDetail(Number(trackId));
     return;
   }
+  const seq = ++state.detailSeq;
   revokePreviewBlob();
   try {
     const params = new URLSearchParams({ tab: String(tab || "Unreleased"), row: String(row) });
@@ -3784,6 +3786,7 @@ async function openTrackerEntry(tab, row, trackId = 0, { switchToSearch = false 
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const detail = await res.json();
+    if (seq !== state.detailSeq) return;
     state.searchSelectedMeta = { tab: detail.sheet_tab, row: detail.sheet_row, trackId: 0 };
     const dbState = getDbState(detail);
     els.searchDetail.replaceChildren(
@@ -3797,11 +3800,13 @@ async function openTrackerEntry(tab, row, trackId = 0, { switchToSearch = false 
     els.searchDetail.scrollIntoView({ behavior: "smooth", block: "nearest" });
     announce(`Loaded ${detail.parsed?.title || detail.name}`);
   } catch (err) {
+    if (seq !== state.detailSeq) return;
     showToast(err?.message || "Could not load linked tracker entry", "err");
   }
 }
 
 async function openSearchDetail(trackId, restoreFocusSelector = null) {
+  const seq = ++state.detailSeq;
   revokePreviewBlob();
   try {
     const res = await fetch(`./api/tracks/${encodeURIComponent(trackId)}`, {
@@ -3813,6 +3818,7 @@ async function openSearchDetail(trackId, restoreFocusSelector = null) {
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const detail = await res.json();
+    if (seq !== state.detailSeq) return;
     state.searchSelectedMeta = { tab: detail.sheet_tab, row: detail.sheet_row, trackId: Number(trackId) };
     els.searchDetail.replaceChildren(
       renderTrackCard(detail, {
@@ -3830,6 +3836,7 @@ async function openSearchDetail(trackId, restoreFocusSelector = null) {
     }
     announce(`Loaded ${detail.parsed?.title || detail.name}`);
   } catch (err) {
+    if (seq !== state.detailSeq) return;
     showToast(err?.message || "Could not load track details", "err");
   }
 }
