@@ -6,6 +6,15 @@ const MIC_PROBE_SCHEDULE_SEC = [4.0, 7.5, 11.0];
 const MIC_MAX_SECONDS = 15.0;
 const MIC_MIN_MANUAL_STOP_SEC = 1.5;
 const MIC_QUIET_THRESHOLD = 0.004;
+const ALLOWED_EMBED_HOSTS = new Set([
+  "youtube-nocookie.com",
+  "www.youtube-nocookie.com",
+  "www.youtube.com",
+  "w.soundcloud.com",
+  "www.tiktok.com",
+  "www.instagram.com",
+  "streamable.com",
+]);
 const MIC_WORKLET_CODE = `
 class YeatMicCaptureProcessor extends AudioWorkletProcessor {
   process(inputs) {
@@ -29,6 +38,9 @@ const state = {
   lastScanOpts: null, // { timeline, speed, pitch }
   identifyAbort: null,
   localAudioUrl: null,
+  embedVisible: true,
+  lastEmbedInfo: null,
+  embedReqId: 0,
   previewBlobUrl: null,
   activePreviewTrackId: null,
   activePreviewAudio: null,
@@ -134,8 +146,12 @@ const els = {
   clipName: document.getElementById("clip-name"),
   clipMeta: document.getElementById("clip-meta"),
   clipScanHere: document.getElementById("clip-scan-here"),
+  clipEmbedToggle: document.getElementById("clip-embed-toggle"),
+  clipOpenLink: document.getElementById("clip-open-link"),
   clipClear: document.getElementById("clip-clear"),
   localAudio: document.getElementById("local-audio"),
+  localVideo: document.getElementById("local-video"),
+  clipEmbed: document.getElementById("clip-embed"),
   scanProgress: document.getElementById("scan-progress"),
   scanStatus: document.getElementById("scan-status"),
   scanCancel: document.getElementById("scan-cancel"),
@@ -445,7 +461,14 @@ async function copyText(text, btn, originalLabel, withIcon = false) {
   }
 }
 
+function getActiveNativeMedia() {
+  if (!els.localVideo.hidden && els.localVideo.getAttribute("src")) return els.localVideo;
+  if (!els.localAudio.hidden && els.localAudio.getAttribute("src")) return els.localAudio;
+  return null;
+}
+
 function revokeLocalAudio() {
+  state.embedReqId += 1;
   if (state.localAudioUrl) {
     URL.revokeObjectURL(state.localAudioUrl);
     state.localAudioUrl = null;
@@ -453,8 +476,384 @@ function revokeLocalAudio() {
   els.localAudio.pause();
   els.localAudio.removeAttribute("src");
   els.localAudio.hidden = true;
+  els.localVideo.pause();
+  els.localVideo.removeAttribute("src");
+  els.localVideo.hidden = true;
+  els.clipEmbed.replaceChildren();
+  els.clipEmbed.className = "clip-embed";
+  els.clipEmbed.hidden = true;
+  els.clipEmbedToggle.hidden = true;
+  els.clipEmbedToggle.textContent = "Hide preview";
+  els.clipOpenLink.hidden = true;
+  els.clipOpenLink.removeAttribute("href");
+  state.lastEmbedInfo = null;
+  state.embedVisible = true;
   els.clipScanHere.hidden = true;
   els.clipScanHere.textContent = "Identify from 0:00";
+}
+
+function isAllowedEmbedUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === "https:" && ALLOWED_EMBED_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function isNumericIpHost(hostname) {
+  const h = String(hostname || "").trim();
+  if (!h) return false;
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(":");
+}
+
+function extractYoutubeEmbedId(embedUrl) {
+  try {
+    const u = new URL(embedUrl);
+    const host = u.hostname.toLowerCase();
+    if (!["www.youtube-nocookie.com", "youtube-nocookie.com", "www.youtube.com", "youtube.com"].includes(host)) {
+      return "";
+    }
+    const m = /^\/embed\/([A-Za-z0-9_-]{11})(?:\/|$)/.exec(u.pathname || "");
+    return m ? m[1] : "";
+  } catch {
+    return "";
+  }
+}
+
+function quickClientEmbedHint(rawUrl, startSec = 0) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || "").trim());
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  const host = u.hostname.toLowerCase().replace(/^www\./, "");
+  const path = u.pathname || "";
+  const parts = path.split("/").filter(Boolean);
+
+  if (host === "youtu.be" && parts[0] && /^[A-Za-z0-9_-]{11}$/.test(parts[0])) {
+    const qs = startSec >= 1 ? `&start=${Math.floor(startSec)}` : "";
+    return {
+      embeddable: true,
+      provider: "YouTube",
+      kind: "iframe",
+      embed_url: `https://www.youtube-nocookie.com/embed/${parts[0]}?rel=0${qs}`,
+      canonical_url: u.href,
+      title: "",
+      author: "",
+      aspect: "16:9",
+      needs_auth_stream: false,
+    };
+  }
+  if (["youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+    let vid = "";
+    let isShort = false;
+    if (path === "/watch") vid = u.searchParams.get("v") || "";
+    else if (parts.length >= 2 && ["shorts", "embed", "live", "v"].includes(parts[0])) {
+      vid = parts[1];
+      isShort = parts[0] === "shorts";
+    }
+    if (/^[A-Za-z0-9_-]{11}$/.test(vid)) {
+      const qs = startSec >= 1 ? `&start=${Math.floor(startSec)}` : "";
+      return {
+        embeddable: true,
+        provider: isShort ? "YouTube Shorts" : "YouTube",
+        kind: "iframe",
+        embed_url: `https://www.youtube-nocookie.com/embed/${vid}?rel=0${qs}`,
+        canonical_url: u.href,
+        title: "",
+        author: "",
+        aspect: isShort ? "9:16" : "16:9",
+        needs_auth_stream: false,
+      };
+    }
+  }
+  if (host.endsWith("tiktok.com")) {
+    const m = /\/video\/(\d{8,25})/.exec(path);
+    if (m) {
+      return {
+        embeddable: true,
+        provider: "TikTok",
+        kind: "iframe",
+        embed_url: `https://www.tiktok.com/player/v1/${m[1]}?music_info=1&description=0&autoplay=0`,
+        canonical_url: u.href,
+        title: "",
+        author: "",
+        aspect: "9:16",
+        needs_auth_stream: false,
+      };
+    }
+  }
+  if (host === "instagram.com") {
+    const m = /^\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i.exec(path);
+    if (m) {
+      const seg = m[1].toLowerCase() === "reels" ? "reel" : m[1].toLowerCase();
+      return {
+        embeddable: true,
+        provider: "Instagram",
+        kind: "iframe",
+        embed_url: `https://www.instagram.com/${seg}/${m[2]}/embed/`,
+        canonical_url: u.href,
+        title: "",
+        author: "",
+        aspect: "9:16",
+        needs_auth_stream: false,
+      };
+    }
+  }
+  if (host === "streamable.com") {
+    const m = /^\/(?:e\/|o\/)?([A-Za-z0-9]{4,16})(?:\/|$)/.exec(path);
+    if (m) {
+      return {
+        embeddable: true,
+        provider: "Streamable",
+        kind: "iframe",
+        embed_url: `https://streamable.com/e/${m[1]}`,
+        canonical_url: u.href,
+        title: "",
+        author: "",
+        aspect: "16:9",
+        needs_auth_stream: false,
+      };
+    }
+  }
+  const lowPath = path.toLowerCase();
+  const isAudioExt = [".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus"].some((e) => lowPath.endsWith(e));
+  const isVideoExt = [".mp4", ".webm", ".mov", ".m4v"].some((e) => lowPath.endsWith(e));
+  if (isAudioExt || isVideoExt) {
+    const prov =
+      host === "cdn.discordapp.com" || host === "media.discordapp.net"
+        ? "Discord"
+        : host.endsWith("catbox.moe")
+          ? "Catbox"
+          : host;
+    return {
+      embeddable: true,
+      provider: prov,
+      kind: isAudioExt ? "audio" : "video",
+      embed_url: u.href,
+      canonical_url: u.href,
+      title: decodeURIComponent(parts[parts.length - 1] || ""),
+      author: "",
+      aspect: isAudioExt ? "audio" : "16:9",
+      needs_auth_stream: false,
+    };
+  }
+  return null;
+}
+
+function applyEmbedVisibility() {
+  const info = state.lastEmbedInfo;
+  if (!info || !info.embeddable) {
+    els.clipEmbed.hidden = true;
+    els.localAudio.hidden = true;
+    els.localVideo.hidden = true;
+    els.clipEmbedToggle.hidden = true;
+    updateScanHereButton();
+    return;
+  }
+  els.clipEmbedToggle.hidden = false;
+  els.clipEmbedToggle.textContent = state.embedVisible ? "Hide preview" : "Show preview";
+  if (info.kind === "iframe") {
+    els.clipEmbed.hidden = !state.embedVisible;
+    els.localAudio.hidden = true;
+    els.localVideo.hidden = true;
+  } else if (info.kind === "audio") {
+    els.clipEmbed.hidden = true;
+    els.localVideo.hidden = true;
+    els.localAudio.hidden = !state.embedVisible;
+  } else if (info.kind === "video") {
+    els.clipEmbed.hidden = true;
+    els.localAudio.hidden = true;
+    els.localVideo.hidden = !state.embedVisible;
+  }
+  updateScanHereButton();
+}
+
+function updateClipHeaderFromEmbed(info, opts = null) {
+  const scanOpts = opts || state.lastScanOpts;
+  const fromSuffix = scanOpts && scanOpts.startSec > 0 ? ` · from ${fmtMmss(scanOpts.startSec)}` : "";
+  const scanMode = scanOpts?.timeline ? "Timeline scan" : "Single clip identify";
+  const label = info.title || info.canonical_url || state.lastUrl || "";
+  if (label) els.clipName.textContent = label;
+  const metaParts = [info.provider || "Link"];
+  if (info.author) metaParts.push(info.author);
+  metaParts.push(`${scanMode}${fromSuffix}`);
+  els.clipMeta.textContent = metaParts.join(" · ");
+  const openHref = safeHttpUrl(info.canonical_url || state.lastUrl);
+  if (openHref) {
+    els.clipOpenLink.href = openHref;
+    els.clipOpenLink.hidden = false;
+  } else {
+    els.clipOpenLink.hidden = true;
+    els.clipOpenLink.removeAttribute("href");
+  }
+}
+
+async function renderUrlEmbed(info, opts = null, { preserveIframeIfSame = false } = {}) {
+  const reqId = state.embedReqId;
+  state.lastEmbedInfo = info;
+  updateClipHeaderFromEmbed(info, opts);
+  els.clipBar.hidden = false;
+
+  if (!info || !info.embeddable) {
+    els.clipEmbed.replaceChildren();
+    els.clipEmbed.hidden = true;
+    els.clipEmbedToggle.hidden = true;
+    updateScanHereButton();
+    return;
+  }
+
+  state.embedVisible = true;
+  if (info.kind === "iframe") {
+    if (!isAllowedEmbedUrl(info.embed_url)) {
+      state.lastEmbedInfo = { ...info, embeddable: false, kind: "none", embed_url: "" };
+      applyEmbedVisibility();
+      return;
+    }
+    const ratioCls =
+      info.aspect === "audio"
+        ? "ratio-audio"
+        : info.aspect === "9:16"
+          ? "ratio-tall"
+          : "ratio-wide";
+    els.clipEmbed.className = `clip-embed ${ratioCls}`;
+    const ytVid = extractYoutubeEmbedId(info.embed_url);
+    const host = window.location.hostname || "";
+    if (ytVid && isNumericIpHost(host)) {
+      const existingFb = els.clipEmbed.querySelector(`[data-yt-fallback="${ytVid}"]`);
+      if (!preserveIframeIfSame || !existingFb) {
+        const isLoopback = host === "127.0.0.1" || host === "::1" || host === "[::1]";
+        const watchHref = safeHttpUrl(info.canonical_url || state.lastUrl) || `https://youtu.be/${ytVid}`;
+        const actions = [
+          el("a", {
+            className: "btn solid small",
+            href: watchHref,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            textContent: "Watch on YouTube",
+          }),
+        ];
+        if (isLoopback) {
+          actions.push(
+            el("button", {
+              className: "chip",
+              type: "button",
+              textContent: "Open on localhost for inline player",
+              onClick: () => {
+                const u = new URL(window.location.href);
+                u.hostname = "localhost";
+                window.location.assign(u.href);
+              },
+            })
+          );
+        }
+        const fallback = el("div", { className: "yt-ip-fallback", dataset: { ytFallback: ytVid } }, [
+          el("img", {
+            className: "yt-ip-fallback-img",
+            src: `https://i.ytimg.com/vi/${ytVid}/hqdefault.jpg`,
+            alt: "",
+          }),
+          el("div", { className: "yt-ip-fallback-overlay" }, [
+            el("div", { className: "yt-ip-fallback-actions" }, actions),
+            el("p", {
+              className: "yt-ip-fallback-note",
+              textContent: `YouTube blocks inline embeds on raw IP addresses (${host}). ${
+                isLoopback
+                  ? "Switch to localhost for the inline player."
+                  : "Use localhost or your PC's .local hostname for inline playback."
+              }`,
+            }),
+          ]),
+        ]);
+        els.clipEmbed.replaceChildren(fallback);
+      }
+    } else {
+      const existing = els.clipEmbed.querySelector("iframe");
+      if (!preserveIframeIfSame || !existing || existing.getAttribute("src") !== info.embed_url) {
+        const iframe = el("iframe", {
+          src: info.embed_url,
+          title: info.title || `${info.provider || "Media"} preview`,
+          loading: "eager",
+          referrerpolicy: "strict-origin-when-cross-origin",
+          allow: "autoplay; encrypted-media; picture-in-picture; fullscreen",
+          allowfullscreen: "",
+          sandbox: "allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox",
+        });
+        els.clipEmbed.replaceChildren(iframe);
+      }
+    }
+    els.localAudio.pause();
+    els.localAudio.removeAttribute("src");
+    els.localVideo.pause();
+    els.localVideo.removeAttribute("src");
+    applyEmbedVisibility();
+    return;
+  }
+
+  if (info.kind === "audio") {
+    els.clipEmbed.replaceChildren();
+    els.localVideo.pause();
+    els.localVideo.removeAttribute("src");
+    if (info.needs_auth_stream && state.authRequired && state.apiKey) {
+      try {
+        const res = await fetch(info.embed_url, { headers: apiHeaders() });
+        if (state.embedReqId !== reqId) return;
+        if (!res.ok) throw new Error(`Preview HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (state.embedReqId !== reqId) return;
+        if (state.localAudioUrl) URL.revokeObjectURL(state.localAudioUrl);
+        state.localAudioUrl = URL.createObjectURL(blob);
+        els.localAudio.src = state.localAudioUrl;
+      } catch {
+        els.localAudio.removeAttribute("src");
+        state.lastEmbedInfo = { ...info, embeddable: false, kind: "none" };
+      }
+    } else if (!preserveIframeIfSame || els.localAudio.getAttribute("src") !== info.embed_url) {
+      els.localAudio.src = info.embed_url;
+    }
+    applyEmbedVisibility();
+    return;
+  }
+
+  if (info.kind === "video") {
+    els.clipEmbed.replaceChildren();
+    els.localAudio.pause();
+    els.localAudio.removeAttribute("src");
+    if (!preserveIframeIfSame || els.localVideo.getAttribute("src") !== info.embed_url) {
+      els.localVideo.src = info.embed_url;
+    }
+    applyEmbedVisibility();
+  }
+}
+
+async function loadUrlEmbed(rawUrl, startSec, opts) {
+  const reqId = state.embedReqId;
+  const quick = quickClientEmbedHint(rawUrl, startSec);
+  const openHref = safeHttpUrl(rawUrl);
+  if (openHref) {
+    els.clipOpenLink.href = openHref;
+    els.clipOpenLink.hidden = false;
+  }
+  if (quick) {
+    await renderUrlEmbed(quick, opts, { preserveIframeIfSame: false });
+  }
+  try {
+    const params = new URLSearchParams({
+      url: rawUrl,
+      start_sec: String(Math.max(0, Number(startSec) || 0)),
+    });
+    const res = await fetch(`./api/url-embed?${params.toString()}`, { headers: apiHeaders() });
+    if (state.embedReqId !== reqId) return;
+    if (!res.ok) return;
+    const info = await res.json();
+    if (state.embedReqId !== reqId) return;
+    await renderUrlEmbed(info, opts, { preserveIframeIfSame: true });
+  } catch {
+    /* keep instant client hint or link bar */
+  }
 }
 
 function revokePreviewBlob() {
@@ -605,11 +1004,16 @@ function syncRescanVisibility() {
 }
 
 function updateScanHereButton() {
-  if (els.localAudio.hidden || state.lastMode !== "file" || !state.lastFile) {
+  const media = getActiveNativeMedia();
+  const canScan =
+    media &&
+    ((state.lastMode === "file" && Boolean(state.lastFile)) ||
+      (state.lastMode === "url" && Boolean(state.lastUrl)));
+  if (!canScan) {
     els.clipScanHere.hidden = true;
     return;
   }
-  const t = Math.max(0, Number(els.localAudio.currentTime) || 0);
+  const t = Math.max(0, Number(media.currentTime) || 0);
   els.clipScanHere.textContent = `Identify from ${fmtMmss(t)}`;
   els.clipScanHere.hidden = false;
 }
@@ -1151,6 +1555,7 @@ function buildPreviewPlayer(track, matchTimeSec, totalDurHint, mode = "identify"
 
   audio.addEventListener("play", () => {
     if (!els.localAudio.paused) els.localAudio.pause();
+    if (!els.localVideo.paused) els.localVideo.pause();
     playBtn.replaceChildren(ICONS.pause());
     playBtn.setAttribute("aria-label", pauseLabel);
     playBtn.setAttribute("aria-pressed", "true");
@@ -2205,8 +2610,9 @@ function renderTimelineResult(restoreFocusSelector = null) {
 
     const selectSeg = (focusSel) => {
       state.selectedSegmentIdx = i;
-      if (!els.localAudio.hidden) {
-        els.localAudio.currentTime = Math.max(0, Number(seg.start_sec) || 0);
+      const activeMedia = getActiveNativeMedia();
+      if (activeMedia) {
+        activeMedia.currentTime = Math.max(0, Number(seg.start_sec) || 0);
       }
       renderTimelineResult(focusSel);
       announce(`Showing segment ${i + 1}: ${rangeLabel}`);
@@ -2342,7 +2748,15 @@ function pushHistory(label, type, payload) {
     summary = `Low conf: ${payload.candidates[0].parsed?.title || payload.candidates[0].name}`;
   }
 
-  state.history.unshift({ label, type, sourceKind: state.lastMode, payload, summary });
+  state.history.unshift({
+    label,
+    type,
+    sourceKind: state.lastMode,
+    sourceUrl: state.lastMode === "url" ? state.lastUrl : "",
+    embedInfo: state.lastMode === "url" ? state.lastEmbedInfo : null,
+    payload,
+    summary,
+  });
   if (state.history.length > 12) state.history.pop();
   state.activeHistoryIdx = 0;
   renderHistory();
@@ -2369,7 +2783,14 @@ function renderHistory() {
               els.identifyError.hidden = true;
               if (item.sourceKind === "url") {
                 revokeLocalAudio();
-                els.clipBar.hidden = true;
+                state.lastMode = "url";
+                state.lastUrl = item.sourceUrl || item.label || "";
+                state.lastFile = null;
+                if (item.embedInfo) {
+                  renderUrlEmbed(item.embedInfo, null);
+                } else if (state.lastUrl) {
+                  loadUrlEmbed(state.lastUrl, 0, null);
+                }
               }
               if (item.type === "timeline") {
                 state.activeMatchResponse = null;
@@ -2627,6 +3048,7 @@ async function startMicListening() {
   }
 
   if (!els.localAudio.paused) els.localAudio.pause();
+  if (!els.localVideo.paused) els.localVideo.pause();
   if (state.activePreviewAudio && !state.activePreviewAudio.paused) {
     state.activePreviewAudio.pause();
   }
@@ -2966,7 +3388,7 @@ function cancelActiveScan(announceCancel = true) {
     state.identifyAbort = null;
     controller.abort();
     setScanning(false);
-    if (state.lastMode === "url") els.clipBar.hidden = true;
+    if (state.lastMode === "url" && !state.lastEmbedInfo) els.clipBar.hidden = true;
     if (announceCancel) {
       showToast("Scan cancelled");
       announce("Scan cancelled.");
@@ -3022,6 +3444,7 @@ async function runIdentifyRequest({ file = null, url = "" }) {
     els.clipName.textContent = url;
     els.clipMeta.textContent = `${opts.timeline ? "Fetching URL for timeline scan" : "Fetching URL audio"}${fromSuffix}`;
     els.clipBar.hidden = false;
+    loadUrlEmbed(url, opts.startSec, opts);
   }
   syncRescanVisibility();
 
@@ -3097,10 +3520,6 @@ async function runIdentifyRequest({ file = null, url = "" }) {
     if (state.identifyAbort === controller) {
       state.identifyAbort = null;
       setScanning(false);
-      // Avoid duplicating URL text inside #clip-bar once URL identification finishes
-      if (!file && state.lastMode === "url") {
-        els.clipBar.hidden = true;
-      }
     }
   }
 }
@@ -4101,12 +4520,22 @@ els.optTimestamp.addEventListener("keydown", (e) => {
 });
 
 els.clipScanHere.addEventListener("click", () => {
-  if (state.lastMode !== "file" || !state.lastFile) return;
-  const curSec = Math.max(0, Math.floor(Number(els.localAudio.currentTime) || 0));
+  const media = getActiveNativeMedia();
+  if (!media) return;
+  const curSec = Math.max(0, Math.floor(Number(media.currentTime) || 0));
   els.optTimestamp.value = fmtMmss(curSec);
   els.optTimestamp.removeAttribute("aria-invalid");
   syncTimestampInputWidth();
-  runIdentifyRequest({ file: state.lastFile });
+  if (state.lastMode === "file" && state.lastFile) {
+    runIdentifyRequest({ file: state.lastFile });
+  } else if (state.lastMode === "url" && state.lastUrl) {
+    runIdentifyRequest({ url: state.lastUrl });
+  }
+});
+
+els.clipEmbedToggle.addEventListener("click", () => {
+  state.embedVisible = !state.embedVisible;
+  applyEmbedVisibility();
 });
 
 els.rescanBtn.addEventListener("click", () => {
@@ -4146,6 +4575,7 @@ els.clipClear.addEventListener("click", () => {
 });
 
 els.localAudio.addEventListener("play", () => {
+  if (!els.localVideo.paused) els.localVideo.pause();
   if (state.activePreviewAudio && !state.activePreviewAudio.paused) {
     state.activePreviewAudio.pause();
   }
@@ -4153,6 +4583,15 @@ els.localAudio.addEventListener("play", () => {
 els.localAudio.addEventListener("timeupdate", updateScanHereButton);
 els.localAudio.addEventListener("seeked", updateScanHereButton);
 els.localAudio.addEventListener("loadedmetadata", updateScanHereButton);
+els.localVideo.addEventListener("play", () => {
+  if (!els.localAudio.paused) els.localAudio.pause();
+  if (state.activePreviewAudio && !state.activePreviewAudio.paused) {
+    state.activePreviewAudio.pause();
+  }
+});
+els.localVideo.addEventListener("timeupdate", updateScanHereButton);
+els.localVideo.addEventListener("seeked", updateScanHereButton);
+els.localVideo.addEventListener("loadedmetadata", updateScanHereButton);
 
 els.historyClear.addEventListener("click", () => {
   state.history = [];

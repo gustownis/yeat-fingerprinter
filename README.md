@@ -4,6 +4,8 @@ Self-hosted Shazam-style acoustic fingerprinter, Web GUI, CLI, HTTP API, Python 
 
 > **Note:** This website and tool were entirely vibecoded with AI (so-called "AI-slop"). Matches are best-effort acoustic fingerprints — double-check anything important directly on the Yeat Tracker. Huge thank you to the **Yeat Tracker editors** for maintaining the eras, notes, dates, OG filenames, and archive links.
 
+![Yeat Fingerprinter Web GUI — YouTube Timeline Scan](docs/preview.png)
+
 ## Quick Start
 
 Clone directly from [GitHub](https://github.com/gustownis/yeat-fingerprinter) — launchers automatically check for and pull updates from `origin/main` on startup.
@@ -43,7 +45,7 @@ python -m yeat_fp serve --host 127.0.0.1 --port 8787 --open
 
 ### 4. Set up the fingerprint database
 
-1. Open the **Database** tab in the Web GUI (`http://127.0.0.1:8787`).
+1. Open the **Database** tab in the Web GUI (`http://localhost:8787`).
 2. Either import a **`.db.xz`**, **`.zip`**, or raw **`.db`** snapshot file (drag-and-drop or paste a direct file URL), **or** click **Sync from Tracker Now** to index directly from the Yeat Tracker.
 3. The server validates any imported archive before touching your active database, extracts it, and builds the fast memory-mapped CSR v2 index automatically.
 
@@ -89,6 +91,7 @@ python -m yeat_fp export-db yeat_snapshot.zip --lzma
 
 - **Listen with Mic (Shazam-style)**: capture live speaker audio straight from the browser (raw mono PCM with voice DSP disabled), probe progressively every few seconds, and snap to the match the instant it locks on.
 - **Drag-and-drop / paste / URL identification**: drop audio or video anywhere in the window (no local file size limit — larger or longer files just take a bit longer to decode), paste a file or link (`Ctrl+V` / `Cmd+V`), jump to a start offset (`Start at` seconds/`mm:ss`, or `Identify from mm:ss`), or scan multi-song recordings with **Timeline mode**.
+- **Inline URL previews**: pasted links expand right inside the query clip bar for YouTube, SoundCloud (including private `/s-` links), TikTok, Instagram, Streamable, Discord/direct audio and video, and `pillows.su`/`imgur.gg`, with a **Hide preview** / **Show preview** toggle.
 - **Multiple-match switcher**: pill tabs with mini era artwork, `REL`/`UNREL` badges, and accuracy plus an overflow dropdown for additional candidates.
 - **Full tracker metadata & era artwork**: artist, features, producers, alternate names, era cover, dates, OG filename (with copy button), full tracker notes, direct sheet row link, and categorized platform links.
 - **Direct preview & download**: inline audio preview with match-timestamp scrubbing and one-click proxied downloads when a track has a `pillows.su` / `imgur.gg` link or a 1:1 leaked master / OG File export from the Unreleased sheet.

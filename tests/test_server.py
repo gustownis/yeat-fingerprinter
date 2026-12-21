@@ -1849,6 +1849,166 @@ class TestHTTPServer(unittest.TestCase):
 
             asyncio.run(_run())
 
+    def test_url_embed_and_preview_url_endpoints(self) -> None:
+        from unittest import mock
+        from yeat_fp.downloader import DownloadError
+        from yeat_fp.embeds import resolve_url_embed
+
+        class _FakeResp:
+            def __init__(self, status_code: int, json_data=None, url: str = "") -> None:
+                self.status_code = status_code
+                self._json = json_data
+                self.url = url
+
+            def json(self):
+                return self._json
+
+        async def _check_resolver() -> None:
+            # 1. YouTube watch, youtu.be with start_sec, and shorts
+            yt_client = mock.MagicMock()
+            yt_client.get = mock.AsyncMock(
+                return_value=_FakeResp(
+                    200, {"title": "Yeat - Poppin", "author_name": "Lyrical Lemonade"}
+                )
+            )
+            r_yt = await resolve_url_embed("https://youtu.be/bHDWrnlIqfQ", start_sec=42, client=yt_client)
+            self.assertTrue(r_yt["embeddable"])
+            self.assertEqual(r_yt["provider"], "YouTube")
+            self.assertEqual(r_yt["kind"], "iframe")
+            self.assertEqual(r_yt["aspect"], "16:9")
+            self.assertIn("https://www.youtube-nocookie.com/embed/bHDWrnlIqfQ?rel=0&start=42", r_yt["embed_url"])
+            self.assertEqual(r_yt["title"], "Yeat - Poppin")
+            self.assertEqual(r_yt["author"], "Lyrical Lemonade")
+
+            r_yt_watch = await resolve_url_embed("https://www.youtube.com/watch?v=bHDWrnlIqfQ", client=yt_client)
+            self.assertEqual(r_yt_watch["embed_url"], "https://www.youtube-nocookie.com/embed/bHDWrnlIqfQ?rel=0")
+
+            r_yt_short = await resolve_url_embed("https://www.youtube.com/shorts/bHDWrnlIqfQ", client=yt_client)
+            self.assertEqual(r_yt_short["provider"], "YouTube Shorts")
+            self.assertEqual(r_yt_short["aspect"], "9:16")
+
+            # 2. SoundCloud private /s-... link preserves secret_token and applies #8901b9 theme
+            sc_html = (
+                '<iframe src="https://w.soundcloud.com/player/?visual=true'
+                '&url=https%3A%2F%2Fapi.soundcloud.com%2Ftracks%2F1029090379'
+                '&show_artwork=true&secret_token=s-0EZH8xyMKP6"></iframe>'
+            )
+            sc_client = mock.MagicMock()
+            sc_client.get = mock.AsyncMock(
+                return_value=_FakeResp(
+                    200, {"title": "Jus Wokeup At 7", "author_name": "Yeat", "html": sc_html}
+                )
+            )
+            sc_url = "https://soundcloud.com/lilyeat/jus-wokeup-at-7-n-boot-up-freestyle-prod-pinkgrillz-x-3rdup/s-0EZH8xyMKP6"
+            r_sc = await resolve_url_embed(sc_url, client=sc_client)
+            self.assertTrue(r_sc["embeddable"])
+            self.assertEqual(r_sc["provider"], "SoundCloud")
+            self.assertEqual(r_sc["aspect"], "audio")
+            self.assertIn("secret_token=s-0EZH8xyMKP6", r_sc["embed_url"])
+            self.assertIn("visual=false", r_sc["embed_url"])
+            self.assertIn("color=%238901b9", r_sc["embed_url"])
+            self.assertIn("auto_play=false", r_sc["embed_url"])
+
+            # 3. Short-link redirect expansion for on.soundcloud.com and vm.tiktok.com
+            sc_short_client = mock.MagicMock()
+            sc_short_client.head = mock.AsyncMock(
+                return_value=_FakeResp(200, url="https://soundcloud.com/lilyeat/talk")
+            )
+            sc_short_client.get = mock.AsyncMock(return_value=_FakeResp(404))
+            r_sc_short = await resolve_url_embed("https://on.soundcloud.com/abc123", client=sc_short_client)
+            self.assertTrue(r_sc_short["embeddable"])
+            self.assertEqual(r_sc_short["provider"], "SoundCloud")
+            self.assertIn("w.soundcloud.com/player/", r_sc_short["embed_url"])
+
+            tt_short_client = mock.MagicMock()
+            tt_short_client.head = mock.AsyncMock(
+                return_value=_FakeResp(200, url="https://www.tiktok.com/@yeat/video/7400000000000000001")
+            )
+            tt_short_client.get = mock.AsyncMock(
+                return_value=_FakeResp(200, {"title": "snippet", "author_name": "yeat"})
+            )
+            r_tt_short = await resolve_url_embed("https://vm.tiktok.com/ZMtest/", client=tt_short_client)
+            self.assertTrue(r_tt_short["embeddable"])
+            self.assertEqual(r_tt_short["provider"], "TikTok")
+            self.assertEqual(r_tt_short["aspect"], "9:16")
+            self.assertIn("tiktok.com/player/v1/7400000000000000001", r_tt_short["embed_url"])
+
+            # 4. Canonical TikTok, Instagram Reel, Streamable
+            r_tt = await resolve_url_embed("https://www.tiktok.com/@yeat/video/7400000000000000002", client=tt_short_client)
+            self.assertIn("tiktok.com/player/v1/7400000000000000002", r_tt["embed_url"])
+            r_ig = await resolve_url_embed("https://www.instagram.com/reel/CxAbCdEf123/", client=yt_client)
+            self.assertEqual(r_ig["embed_url"], "https://www.instagram.com/reel/CxAbCdEf123/embed/")
+            r_st = await resolve_url_embed("https://streamable.com/abcd12", client=yt_client)
+            self.assertEqual(r_st["embed_url"], "https://streamable.com/e/abcd12")
+
+            # 5. Direct Discord CDN .mp4 / .mp3 and pillows.su
+            r_dvid = await resolve_url_embed("https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1", client=yt_client)
+            self.assertEqual(r_dvid["kind"], "video")
+            self.assertEqual(r_dvid["provider"], "Discord")
+            r_daud = await resolve_url_embed("https://cdn.discordapp.com/attachments/1/2/clip.mp3", client=yt_client)
+            self.assertEqual(r_daud["kind"], "audio")
+            r_pil = await resolve_url_embed("https://pillows.su/f/" + "a" * 32, client=yt_client)
+            self.assertEqual(r_pil["kind"], "audio")
+            self.assertTrue(r_pil["needs_auth_stream"])
+            self.assertTrue(r_pil["embed_url"].startswith("./api/preview-url?url="))
+
+            # 6. Non-embeddable X/Twitter and SSRF block
+            r_x = await resolve_url_embed("https://x.com/yeat/status/1234567890", client=yt_client)
+            self.assertFalse(r_x["embeddable"])
+            self.assertEqual(r_x["provider"], "X")
+            with self.assertRaises((ValueError, DownloadError)):
+                await resolve_url_embed("http://127.0.0.1/secret.mp3", client=yt_client)
+
+        asyncio.run(_check_resolver())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "embed_api.db"
+            app = create_app(db_path=db_path, api_key="emb-key", enable_live_export_lookup=False)
+
+            async def _run_http() -> None:
+                async with app.router.lifespan_context(app):
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="http://test"
+                    ) as client:
+                        # Auth checks
+                        self.assertEqual(
+                            (await client.get("/api/url-embed", params={"url": "https://x.com/yeat/status/1"})).status_code,
+                            401,
+                        )
+                        self.assertEqual(
+                            (await client.get("/api/preview-url", params={"url": "https://pillows.su/f/" + "a" * 32})).status_code,
+                            401,
+                        )
+                        # SSRF blocked with 400
+                        self.assertEqual(
+                            (await client.get(
+                                "/api/url-embed",
+                                params={"url": "http://127.0.0.1:8080/a.mp3"},
+                                headers={"X-API-Key": "emb-key"},
+                            )).status_code,
+                            400,
+                        )
+                        # /api/preview-url rejects non-pillows/non-imgur URLs with 400
+                        self.assertEqual(
+                            (await client.get(
+                                "/api/preview-url",
+                                params={"url": "https://example.com/a.mp3"},
+                                headers={"X-API-Key": "emb-key"},
+                            )).status_code,
+                            400,
+                        )
+                        # /api/url-embed returns descriptor for X
+                        r_ok = await client.get(
+                            "/api/url-embed",
+                            params={"url": "https://x.com/yeat/status/1"},
+                            headers={"X-API-Key": "emb-key"},
+                        )
+                        self.assertEqual(r_ok.status_code, 200)
+                        self.assertFalse(r_ok.json()["embeddable"])
+
+            asyncio.run(_run_http())
+
 
 if __name__ == "__main__":
     unittest.main()

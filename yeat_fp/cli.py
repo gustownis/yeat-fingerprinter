@@ -683,7 +683,7 @@ def serve(
     effective_key = (
         api_key if api_key is not None else os.environ.get("YEAT_FP_API_KEY", "").strip()
     )
-    display_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+    display_host = "localhost" if host in {"0.0.0.0", "::", "127.0.0.1", "::1"} else host
     url = f"http://{display_host}:{port}"
     auth_label = "X-API-Key required" if effective_key else "open (local)"
     console.print(

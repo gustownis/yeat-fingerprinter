@@ -185,10 +185,14 @@
                 </div>
                 <div class="clip-actions">
                   <button id="clip-scan-here" class="chip" type="button" hidden>Identify from 0:00</button>
+                  <button id="clip-embed-toggle" class="chip" type="button" hidden>Hide preview</button>
+                  <a id="clip-open-link" class="chip" href="#" target="_blank" rel="noopener noreferrer" hidden>Open</a>
                   <button id="clip-clear" class="btn small" type="button">Clear</button>
                 </div>
               </div>
               <audio id="local-audio" class="local-audio" controls preload="metadata" hidden></audio>
+              <video id="local-video" class="local-video" controls playsinline preload="metadata" hidden></video>
+              <div id="clip-embed" class="clip-embed" hidden></div>
               <div id="scan-progress" class="scan-progress" hidden>
                 <div class="progress-bar busy"><i></i></div>
                 <div class="scan-progress-row">

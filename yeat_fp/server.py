@@ -36,6 +36,7 @@ from .config import (
     load_env,
 )
 from .db import build_sheet_row_url, extract_snapshot_to_path
+from .embeds import resolve_url_embed
 from .downloader import (
     BROWSER_HEADERS,
     DecodeError,
@@ -2163,6 +2164,63 @@ def create_app(
         range_hdr = request.headers.get("range")
         client, resp, first_chunk, aiter = await _open_proxy_stream(
             direct_urls,
+            prefer_raw=False,
+            range_header=range_hdr,
+            allow_partial=True,
+        )
+        ct = (resp.headers.get("content-type") or "audio/mpeg").split(";", 1)[0].strip()
+        out_headers = {
+            "Accept-Ranges": resp.headers.get("accept-ranges") or "bytes",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+        }
+        for hdr_name in ("content-length", "content-range"):
+            hdr_val = resp.headers.get(hdr_name)
+            if hdr_val:
+                out_headers[hdr_name.title()] = hdr_val
+
+        async def _body() -> AsyncIterator[bytes]:
+            try:
+                yield first_chunk
+                async for chunk in aiter:
+                    if chunk:
+                        yield chunk
+            finally:
+                await resp.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            _body(), status_code=resp.status_code, media_type=ct, headers=out_headers
+        )
+
+    @app.get("/api/url-embed")
+    async def api_url_embed(
+        url: str = Query(..., min_length=1),
+        start_sec: float = Query(default=0.0, ge=0.0),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(x_api_key)
+        try:
+            return await resolve_url_embed(url, start_sec=start_sec)
+        except (ValueError, DownloadError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/preview-url")
+    async def api_preview_url(
+        request: Request,
+        url: str = Query(..., min_length=1),
+        x_api_key: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        _check_auth(x_api_key)
+        clean = normalize_input_url(url)
+        if not (extract_pillows_id(clean) or extract_imgur_code(clean)):
+            raise HTTPException(
+                status_code=400,
+                detail="Only pillows.su and imgur.gg URLs are supported for proxied preview.",
+            )
+        range_hdr = request.headers.get("range")
+        client, resp, first_chunk, aiter = await _open_proxy_stream(
+            [clean],
             prefer_raw=False,
             range_header=range_hdr,
             allow_partial=True,

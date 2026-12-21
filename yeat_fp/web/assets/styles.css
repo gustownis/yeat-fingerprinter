@@ -358,6 +358,7 @@ button, input, select { font: inherit; color: inherit; }
   border-radius: 6px;
   font-size: 0.82rem;
   font-weight: 500;
+  text-decoration: none;
   cursor: pointer;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
@@ -793,6 +794,81 @@ button, input, select { font: inherit; color: inherit; }
   height: 36px;
   margin-top: 10px;
   color-scheme: dark;
+}
+.local-video {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  margin-top: 10px;
+  border-radius: 6px;
+  background: #000;
+  color-scheme: dark;
+}
+.clip-embed {
+  margin-top: 10px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  background: #000;
+}
+.clip-embed iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+.clip-embed.ratio-wide {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+}
+.clip-embed.ratio-audio {
+  width: 100%;
+  height: 166px;
+}
+.clip-embed.ratio-tall {
+  width: min(100%, 340px);
+  height: 390px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.yt-ip-fallback {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  overflow: hidden;
+}
+.yt-ip-fallback-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: brightness(0.55);
+}
+.yt-ip-fallback-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.25), rgba(0, 0, 0, 0.65));
+}
+.yt-ip-fallback-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.yt-ip-fallback-note {
+  margin: 0;
+  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.78);
+  max-width: 44ch;
 }
 .scan-progress { margin-top: 10px; }
 .scan-progress-row {
@@ -2510,6 +2586,11 @@ button, input, select { font: inherit; color: inherit; }
   .preview-vol-wrap { display: none; }
   .preview-mute { display: inline-flex; }
   .rescan-btn { margin-left: 0; }
+  .clip-bar-head { flex-wrap: wrap; }
+  .clip-embed.ratio-wide { width: 100%; }
+  .clip-embed.ratio-tall { width: 100%; height: 310px; }
+  .clip-embed.ratio-audio { height: 152px; }
+  .local-video { max-height: 220px; }
   .search-row {
     padding: 8px;
     flex-wrap: wrap;
