@@ -1451,7 +1451,10 @@ function renderTrackCard(track, opts = {}) {
   if (p.alt_names?.length) {
     bodyChildren.push(
       el("p", { className: "result-meta-line" }, [
-        el("span", { textContent: "Alternate name(s): " }),
+        el("span", {
+          textContent:
+            p.alt_names.length === 1 ? "Alternate name: " : "Alternate names: ",
+        }),
         el("strong", { textContent: p.alt_names.join(", ") }),
       ])
     );
