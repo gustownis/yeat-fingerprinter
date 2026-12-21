@@ -257,7 +257,7 @@ def create_app(
             resolved_max_upload_bytes = None
     auto_sync_default = bool(
         enable_live_export_lookup
-        and os.environ.get("YEAT_FP_AUTO_SYNC", "1").strip().lower() not in {"0", "false", "no"}
+        and os.environ.get("YEAT_FP_AUTO_SYNC", "1").strip().lower() not in {"0", "false", "no", "off"}
     )
     state: dict[str, Any] = {
         "fp": None,
@@ -824,7 +824,9 @@ def create_app(
         app.mount("/assets", StaticFiles(directory=str(_ASSETS_DIR)), name="assets")
 
     def _check_auth(x_api_key: str | None) -> None:
-        if expected_key and not hmac.compare_digest(x_api_key or "", expected_key):
+        if expected_key and not hmac.compare_digest(
+            (x_api_key or "").encode(), expected_key.encode()
+        ):
             raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
 
     def _find_released_db_by_entry_urls(
@@ -1256,7 +1258,7 @@ def create_app(
         norm_q = clean_plain_text(clean_q)
         q_tokens = norm_q.split()
         raw_num = clean_q.lstrip("#")
-        target_row = int(raw_num) if raw_num.isdigit() else None
+        target_row = int(raw_num) if raw_num.isdecimal() else None
         sheet_id = get_sheet_id()
         state_rank_map = {"in_db": 3, "linked_in_db": 2, "not_in_db": 1, "unavailable": 0}
 
@@ -1490,7 +1492,7 @@ def create_app(
 
         q_tokens = clean_q.split()
         raw_num = q.strip().lstrip("#")
-        target_row = int(raw_num) if raw_num.isdigit() else None
+        target_row = int(raw_num) if raw_num.isdecimal() else None
 
         fp = _get_fp()
         by_row, by_skey = await asyncio.to_thread(fp.db.list_indexed_lookup)
@@ -2428,7 +2430,10 @@ def create_app(
                 await file.close()
 
         assert url is not None
-        clean_url = normalize_input_url(url)
+        try:
+            clean_url = normalize_input_url(url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid URL: {exc}") from exc
         try:
             async with identify_sem:
                 if timeline:

@@ -65,3 +65,17 @@ def test_other_websites_cannot_post_to_the_local_server(db_path):
     )
     assert blocked.status_code == 403
     assert own_page.status_code == script.status_code == 200
+
+
+def test_bad_input_is_a_client_error_not_a_500(db_path):
+    app = create_app(db_path=db_path, api_key="k", enable_live_export_lookup=False)
+    key = {"X-API-Key": "k"}
+    bad_url, odd_digit, odd_key = _call(
+        app,
+        ("POST", "/identify", {"data": {"url": "http://[x"}, "headers": key}),
+        ("GET", "/api/search", {"params": {"q": "\u00b2"}, "headers": key}),
+        ("GET", "/stats", {"headers": {b"X-API-Key": "\u00eb".encode("latin-1")}}),
+    )
+    assert bad_url.status_code == 400
+    assert odd_digit.status_code == 200
+    assert odd_key.status_code == 401
