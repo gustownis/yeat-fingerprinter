@@ -7,7 +7,7 @@ import bisect
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +108,11 @@ def _slice_landmarks(
         for h, t in landmarks
         if start_frame <= t < end_frame
     ]
+
+
+def _with_song_offset(match: MatchResult, offset_sec: float) -> MatchResult:
+    """Copy match with its song position moved to offset_sec."""
+    return replace(match, raw_offset_sec=offset_sec, match_time_sec=max(0.0, offset_sec))
 
 
 def _top2_other_song_hits(candidates: list[MatchResult]) -> int:
@@ -229,6 +234,7 @@ def _consolidate_sibling_timeline_windows(
                         "conf_windows": 0,
                         "total_hits": 0,
                         "best_cand": c,
+                        "best_ws": out[i][0],
                         "is_released": 1 if (c.sheet_tab or "").strip() == "Released" else 0,
                     }
                     stats[cgk] = st
@@ -243,6 +249,7 @@ def _consolidate_sibling_timeline_windows(
                     prev_best.aligned_hits,
                 ):
                     st["best_cand"] = c
+                    st["best_ws"] = out[i][0]
 
         rel_stats = [s for s in stats.values() if s["is_released"] == 1]
         unrel_stats = [s for s in stats.values() if s["is_released"] == 0]
@@ -270,12 +277,16 @@ def _consolidate_sibling_timeline_windows(
             winner_gk = max(stats.values(), key=rank_key)["gk"]
 
         fallback_cand: MatchResult = stats[winner_gk]["best_cand"]
+        fallback_ws: float = stats[winner_gk]["best_ws"]
         for i in run:
             ws, we, _, wspd, wpit = out[i]
             replacement = next(
                 (c for c in (win_cands[i] if i < len(win_cands) else []) if _gk(c) == winner_gk),
-                fallback_cand,
+                None,
             )
+            if replacement is None:  # borrowed from another window, so move its position too
+                moved = fallback_cand.raw_offset_sec + (ws - fallback_ws) * wspd
+                replacement = _with_song_offset(fallback_cand, max(0.0, moved))
             out[i] = (ws, we, replacement, wspd, wpit)
 
     return out
@@ -964,6 +975,9 @@ class YeatFingerprinter:
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         best = best_candidates[0] if best_candidates else None
+        if best_matched and best is not None and best.raw_offset_sec < 0.0:
+            # The song begins partway through the clip: point at where it starts.
+            best_offset_sec -= best.raw_offset_sec / best_speed
         return IdentifyResponse(
             matched=best_matched,
             best=best,
@@ -1193,6 +1207,10 @@ class YeatFingerprinter:
         for start_s, end_s, cand, spd, pit in win_results:
             if cand is None:
                 continue
+            if cand.raw_offset_sec < 0.0:
+                # The song begins partway through this window: start the segment there.
+                start_s = min(end_s, start_s - cand.raw_offset_sec / spd)
+                cand = _with_song_offset(cand, 0.0)
             gkey = cand.group_key or cand.source_key
             if segments and (
                 (segments[-1].match.group_key or segments[-1].match.source_key) == gkey
@@ -1204,7 +1222,12 @@ class YeatFingerprinter:
                     prev.match.accuracy_pct,
                     prev.match.aligned_hits,
                 ):
-                    prev.match = cand
+                    # Keep the song position that belongs to the segment's start.
+                    if cand.track_id == prev.match.track_id:
+                        offset = prev.match.raw_offset_sec
+                    else:
+                        offset = max(0.0, cand.raw_offset_sec - (start_s - prev.start_sec) * spd)
+                    prev.match = _with_song_offset(cand, offset)
                     prev.speed_factor = spd
                     prev.pitch_semitones = pit
             else:
