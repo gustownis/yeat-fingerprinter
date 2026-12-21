@@ -450,6 +450,7 @@ async def sync_sheet(
     if db is None:
         db = FingerprintDB(resolved_db)
     was_cancelled = False
+    orphaned_ids: set[int] = set()
     try:
         # Refresh drifted sheet_row numbers & stable group_keys on existing Released rows
         # using row-independent identity (URLs -> (era, name+ver, type) -> (era, name+ver) -> fallbacks).
@@ -550,6 +551,10 @@ async def sync_sheet(
                         target = unique_t4_base.get(k4b)
 
                     if target is None:
+                        # Its row number now belongs to another song: free it, or that song
+                        # is treated as already indexed forever.
+                        if cur_srow in rel_by_row:
+                            orphaned_ids.add(int(dr["id"]))
                         continue
                     new_gk = released_song_key(target.era, target.name, target.track_type)
                     if (
@@ -581,6 +586,13 @@ async def sync_sheet(
                                 int(dr["id"]),
                             )
                         )
+                if orphaned_ids:
+                    with db.conn:
+                        db.conn.executemany(
+                            "UPDATE tracks SET sheet_row = 0 WHERE id = ?",
+                            [(tid,) for tid in orphaned_ids],
+                        )
+                        db._write_gen += 1
                 if drift_updates:
                     with db.conn:
                         db.conn.executemany(
@@ -857,6 +869,9 @@ async def sync_sheet(
                     continue
                 for r in existing_rows:
                     if (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}:
+                        continue
+                    # Just lost its row: wait for the next sync to confirm before deleting.
+                    if int(r["id"]) in orphaned_ids:
                         continue
                     if r["source_key"] in active_keys:
                         continue

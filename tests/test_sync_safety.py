@@ -47,3 +47,27 @@ def test_promote_keeps_partial_export_without_released_audio(tmp_path):
         rows = parse_all_released_yeat_rows(_csv(RELEASED_HEADER, [released("Bravo", SPOTIFY)]))
         assert d.promote_released_og_files(rows)["pruned_duplicates"] == 0
     assert "Bravo" in tracks(db)
+
+
+def test_new_song_on_a_removed_songs_row_is_indexed(tmp_path):
+    db = tmp_path / "t.db"
+    run_sync(db, [], [released("Alpha", link(1)), released("Bravo", link(2)), released("Charlie", link(3))])
+    after = [released("Alpha", link(1)), released("Delta", "https://soundcloud.com/x/delta"), released("Charlie", link(3))]
+
+    _, downloads = run_sync(db, [], after)
+    assert len(downloads) == 1
+    found = tracks(db)
+    assert found["Delta"]["sheet_row"] == 3
+    assert found["Bravo"]["sheet_row"] == 0  # kept one more sync, in case the read was bad
+
+    run_sync(db, [], after)
+    assert "Bravo" not in tracks(db)
+
+
+def test_local_rip_of_a_removed_song_is_never_pruned(tmp_path):
+    db = tmp_path / "t.db"
+    with FingerprintDB(db) as d:
+        d.upsert_indexed_track(released_entry("Bravo", "local:b", 3), "local_rip", 150.0, [(1, 1)])
+    for _ in range(3):
+        run_sync(db, [], [released("Alpha", link(1)), released("Delta", link(4))])
+    assert {"Alpha", "Bravo", "Delta"} <= set(tracks(db))
