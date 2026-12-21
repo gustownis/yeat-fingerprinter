@@ -28,6 +28,9 @@ server = [
 local = [
     "mutagen>=1.47",
 ]
+dev = [
+    "pytest>=8.0",
+]
 all = [
     "fastapi>=0.100",
     "uvicorn>=0.23",
