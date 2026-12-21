@@ -50,6 +50,8 @@ def _run_git(args: list[str], cwd: Path, timeout: float) -> tuple[int, str, str]
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -331,6 +333,8 @@ def apply_update(
     msg = f"Updated repo: {old_commit} -> {new_commit} ({n} commit{'s' if n != 1 else ''})"
     if deps_reinstalled:
         msg += " · dependencies refreshed"
+    elif install_deps and "pyproject.toml" in changed_files:
+        msg += ' · new dependencies did NOT install, run: python -m pip install -e ".[server]"'
     return UpdateResult(
         updated=True,
         old_commit=old_commit,
