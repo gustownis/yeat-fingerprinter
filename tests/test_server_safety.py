@@ -51,3 +51,17 @@ def test_failed_refresh_keeps_the_loaded_catalog(db_path, monkeypatch):
     second = _call(app, ("POST", "/api/tracker/refresh", {}))[0].json()
     assert (first["total_catalog"], first["source"]) == (50, "live")
     assert (second["total_catalog"], second["source"]) == (50, "stale")
+
+
+def test_other_websites_cannot_post_to_the_local_server(db_path):
+    app = create_app(db_path=db_path, enable_live_export_lookup=False)
+    form = {"data": {"enabled": "false"}}
+    url = "/api/database/auto-sync"
+    blocked, own_page, script = _call(
+        app,
+        ("POST", url, {**form, "headers": {"Sec-Fetch-Site": "cross-site"}}),
+        ("POST", url, {**form, "headers": {"Sec-Fetch-Site": "same-origin"}}),
+        ("POST", url, form),
+    )
+    assert blocked.status_code == 403
+    assert own_page.status_code == script.status_code == 200

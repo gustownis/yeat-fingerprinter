@@ -22,7 +22,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api import YeatFingerprinter
@@ -809,6 +809,16 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.refresh_leaked_masters = _refresh_leaked_masters
+
+    @app.middleware("http")
+    async def _block_cross_site_writes(request: Request, call_next: Any) -> Any:
+        # Browsers set this header themselves; scripts, bots and curl don't send it.
+        if (
+            request.method not in {"GET", "HEAD", "OPTIONS"}
+            and request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
+        return await call_next(request)
 
     if _ASSETS_DIR.is_dir():
         app.mount("/assets", StaticFiles(directory=str(_ASSETS_DIR)), name="assets")
