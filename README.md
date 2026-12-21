@@ -57,6 +57,8 @@ python -m yeat_fp import-db yeat_snapshot.db.xz
 python -m yeat_fp import-db yeat_snapshot.zip
 ```
 
+Importing over an existing database keeps the old one next to it as `fingerprints.db.bak` (only the latest backup is kept), and puts it back if the import fails. To undo an import, run `python -m yeat_fp import-db data/fingerprints.db.bak` with the app closed.
+
 ### Automatic updates
 
 When cloned with `git clone`, `Start GUI.bat`, `Start GUI.command`, and `./start-gui.sh` automatically run `python -m yeat_fp update --startup` before starting the server (skipping safely if you are offline or have local uncommitted edits). You can also update from the **Update** chip in the Web GUI header when new commits land, or manually via:

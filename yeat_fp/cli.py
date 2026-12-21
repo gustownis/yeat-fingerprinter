@@ -21,7 +21,7 @@ from .config import (
     MAX_QUERY_SECONDS,
     get_db_path,
 )
-from .db import FingerprintDB, import_snapshot
+from .db import DatabaseInUseError, FingerprintDB, import_snapshot
 from .downloader import DecodeError, DownloadError, parse_timestamp_sec
 from .sync import sync_sheet
 
@@ -741,13 +741,19 @@ def import_db(
 ) -> None:
     """Import a pre-built snapshot (.db.xz, .zip, or .db) and build its fast mmap index."""
     resolved_db = get_db_path(db)
-    with console.status(f"Importing snapshot into {resolved_db}..."):
-        info = import_snapshot(source, resolved_db)
+    try:
+        with console.status(f"Importing snapshot into {resolved_db}..."):
+            info = import_snapshot(source, resolved_db)
+    except (DatabaseInUseError, ValueError) as exc:
+        console.print(f"[red]Import failed:[/red] {exc}")
+        raise typer.Exit(code=1)
     console.print(
         f"[green]Imported DB:[/green] {info['unique_songs']} songs, "
         f"{info['indexed_tracks']} clips, {info['total_fingerprints']:,} landmarks "
         f"(DB {info['db_size_mb']} MB + mmap {info['fast_index_size_mb']} MB)"
     )
+    if info["backup_path"]:
+        console.print(f"[dim]The previous database was kept as {info['backup_path']}[/dim]")
 
 
 @app.command("update")

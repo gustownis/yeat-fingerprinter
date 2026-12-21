@@ -8,6 +8,7 @@ audio_cache/
 *.db
 *.db-wal
 *.db-shm
+*.db.bak
 *.db.xz
 *.zip
 *.rar

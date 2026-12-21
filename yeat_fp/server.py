@@ -35,7 +35,12 @@ from .config import (
     get_sheet_id,
     load_env,
 )
-from .db import build_sheet_row_url, extract_snapshot_to_path
+from .db import (
+    DatabaseInUseError,
+    build_sheet_row_url,
+    extract_snapshot_to_path,
+    replace_database,
+)
 from .embeds import resolve_url_embed
 from .downloader import (
     BROWSER_HEADERS,
@@ -1653,6 +1658,15 @@ def create_app(
                     original_name=original_name,
                 )
 
+                def _open_new() -> YeatFingerprinter:
+                    new_fp = YeatFingerprinter(resolved_db)
+                    try:
+                        new_fp.db.build_fast_index()
+                    except BaseException:
+                        new_fp.close()
+                        raise
+                    return new_fp
+
                 def _swap_and_rebuild() -> dict[str, Any]:
                     with fp_lock:
                         old_fp = state.get("fp")
@@ -1660,11 +1674,7 @@ def create_app(
                             old_fp.close()
                             state["fp"] = None
                         resolved_db.parent.mkdir(parents=True, exist_ok=True)
-                        for suf in ("-wal", "-shm"):
-                            Path(f"{resolved_db}{suf}").unlink(missing_ok=True)
-                        staged_db.replace(resolved_db)
-                        new_fp = YeatFingerprinter(resolved_db)
-                        new_fp.db.build_fast_index()
+                        new_fp = replace_database(staged_db, resolved_db, _open_new)
                         state["fp"] = new_fp
                         state["leaked_masters"] = {}
                         state["exports_refreshed_at"] = 0.0
@@ -1693,6 +1703,8 @@ def create_app(
                 }
             except (ValueError, DownloadError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except DatabaseInUseError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except httpx.HTTPError as exc:
                 raise HTTPException(
                     status_code=502, detail=f"Could not download snapshot URL: {exc}"

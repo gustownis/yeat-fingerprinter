@@ -10,12 +10,14 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeVar
 
 import httpx
 
@@ -57,8 +59,10 @@ from .text_utils import (
 )
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 _SCHEMA_VERSION = 4
+_SWAP_BUSY_TIMEOUT_SEC = 5.0
 
 # Verified 1:1 (unreleased_master_source_key, redundant_released_local_rip_source_key) pairs
 _PROMOTED_PAIR_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -249,6 +253,16 @@ class MatchResult:
         }
 
 
+class DatabaseInUseError(RuntimeError):
+    """The database file can't be replaced because another program is using it."""
+
+    def __init__(self, db_file: Path) -> None:
+        super().__init__(
+            f"{db_file.name} is in use, so it was not replaced. "
+            "Close other Yeat Fingerprinter windows and bots, then try again."
+        )
+
+
 class FingerprintDB:
     """SQLite fingerprint database supporting incremental sync and fast lookup."""
 
@@ -270,8 +284,12 @@ class FingerprintDB:
         self._meta_cache_urls: dict[int, list[str]] = {}
         self._meta_cache_sheet_id: str = DEFAULT_SHEET_ID
         self._meta_cache_sheet_gid: str = DEFAULT_SHEET_GID
-        self._configure_pragmas()
-        self._init_schema()
+        try:
+            self._configure_pragmas()
+            self._init_schema()
+        except BaseException:
+            self.conn.close()  # an open handle would block a rollback on Windows
+            raise
 
     def _configure_pragmas(self) -> None:
         self.conn.execute("PRAGMA busy_timeout=30000")
@@ -2459,6 +2477,79 @@ def extract_snapshot_to_path(
         raise
 
 
+def _replace_file(src: Path, dst: Path) -> None:
+    """Rename src over dst, retrying while Windows still holds a just-closed file."""
+    for attempt in range(6):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _move_wal(src: Path, dst: Path) -> None:
+    """Make src's WAL, if any, the WAL of dst. A WAL must never meet another database."""
+    src_wal, dst_wal = Path(f"{src}-wal"), Path(f"{dst}-wal")
+    dst_wal.unlink(missing_ok=True)
+    if src_wal.exists():
+        _replace_file(src_wal, dst_wal)
+    Path(f"{src}-shm").unlink(missing_ok=True)
+    Path(f"{dst}-shm").unlink(missing_ok=True)
+
+
+def _flush_wal(db_file: Path) -> None:
+    """Write recent changes from the WAL into db_file, so that moving it loses nothing."""
+    conn = sqlite3.connect(str(db_file), timeout=_SWAP_BUSY_TIMEOUT_SEC)
+    try:
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+    except sqlite3.OperationalError as exc:
+        raise DatabaseInUseError(db_file) from exc
+    except sqlite3.DatabaseError as exc:
+        # Importing a snapshot is how to recover from this, so don't stop here.
+        logger.warning("%s is damaged (%s); backing it up as it is", db_file, exc)
+        return
+    finally:
+        conn.close()
+    if busy:
+        raise DatabaseInUseError(db_file)
+
+
+def replace_database(staged: Path, dest: Path, open_new: Callable[[], _T]) -> _T:
+    """Replace dest with staged, keeping the old database as the only <dest>.bak.
+
+    Close your own connection to dest first. open_new opens the new database and rebuilds its
+    index, and must close it again if that fails. After any failure the old database is put back.
+    """
+    backup = Path(f"{dest}.bak")
+    had_db = dest.exists()
+    if had_db:
+        _flush_wal(dest)
+        try:
+            _replace_file(dest, backup)
+        except PermissionError as exc:
+            raise DatabaseInUseError(dest) from exc
+    try:
+        if had_db:
+            _move_wal(dest, backup)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{dest}{suffix}").unlink(missing_ok=True)
+        _replace_file(staged, dest)
+        return open_new()
+    except BaseException:
+        try:
+            if had_db:
+                _replace_file(backup, dest)
+                _move_wal(backup, dest)
+            else:
+                for suffix in ("", "-wal", "-shm"):
+                    Path(f"{dest}{suffix}").unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not restore %s. The old database is %s", dest, backup)
+        raise
+
+
 def import_snapshot(
     source: str | Path,
     dest_db_path: Path | str,
@@ -2521,15 +2612,15 @@ def import_snapshot(
 
         extract_snapshot_to_path(src_path, tmp_dest, original_name=original_name)
 
-        for suf in ("-wal", "-shm"):
-            Path(f"{dest}{suf}").unlink(missing_ok=True)
-        tmp_dest.replace(dest)
+        def _open_new() -> tuple[dict[str, Any], dict[str, Any]]:
+            with FingerprintDB(dest) as db:
+                return db.build_fast_index(), db.stats()
 
-        with FingerprintDB(dest) as db:
-            idx_meta = db.build_fast_index()
-            st = db.stats()
+        had_db = dest.exists()
+        idx_meta, st = replace_database(tmp_dest, dest, _open_new)
         return {
             "db_path": str(dest),
+            "backup_path": f"{dest}.bak" if had_db else "",
             "db_size_mb": st["db_size_mb"],
             "unique_songs": st["unique_songs"],
             "indexed_tracks": st["indexed_tracks"],
