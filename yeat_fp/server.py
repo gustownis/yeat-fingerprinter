@@ -332,8 +332,10 @@ def create_app(
             "error": "",
             "auto_sync_enabled": auto_sync_default,
             "last_check_at": "",
+            "queued": False,
         },
         "sync_task": None,
+        "queued_sync_task": None,
         "sync_cancel": None,
         "auto_sync_task": None,
         "update_status": None,
@@ -594,6 +596,7 @@ def create_app(
                     progress_cb=_update_sync_progress,
                     cancel_event=cancel_ev,
                     use_cache=False,
+                    count_missing=trigger != "refresh",
                 )
                 job["already_indexed"] = summary.already_indexed
                 job["newly_indexed"] = summary.newly_indexed
@@ -660,6 +663,29 @@ def create_app(
         )
         return dict(state["sync_job"])
 
+    async def _start_queued_sync() -> None:
+        try:
+            while db_mut_lock.locked() or (
+                state["sync_task"] is not None and not state["sync_task"].done()
+            ):
+                await asyncio.sleep(0.25)
+            _start_sync_job(trigger="refresh")
+        finally:
+            state["sync_job"]["queued"] = False
+
+    def _sync_after_refresh() -> None:
+        """Index links the tracker just gained, without waiting for the next auto-sync."""
+        queued = state["queued_sync_task"]
+        if queued is not None and not queued.done():
+            return
+        # A running sync may have read the tracker before the change, so run another one after it.
+        cur_task = state["sync_task"]
+        if db_mut_lock.locked() or (cur_task is not None and not cur_task.done()):
+            state["sync_job"]["queued"] = True
+            state["queued_sync_task"] = asyncio.create_task(_start_queued_sync())
+        else:
+            _start_sync_job(trigger="refresh")
+
     async def _auto_sync_loop() -> None:
         raw_interval = os.environ.get("YEAT_FP_AUTO_SYNC_INTERVAL_SEC", "900").strip()
         try:
@@ -705,7 +731,7 @@ def create_app(
             cancel_ev = state.get("sync_cancel")
             if isinstance(cancel_ev, asyncio.Event):
                 cancel_ev.set()
-            for key in ("auto_sync_task", "sync_task", "exports_task", "tracker_task"):
+            for key in ("auto_sync_task", "queued_sync_task", "sync_task", "exports_task", "tracker_task"):
                 task = state.get(key)
                 if task is not None and not task.done():
                     task.cancel()
@@ -1636,8 +1662,13 @@ def create_app(
         if enable_live_export_lookup:
             await _refresh_cell_notes(force_refresh=True)
             await _refresh_leaked_masters(force_refresh=True)
+            # Like auto-sync, don't start a full download into an empty database.
+            stats = await asyncio.to_thread(lambda: _get_fp().stats())
+            if src == "live" and int(stats.get("indexed_tracks") or 0) > 0:
+                _sync_after_refresh()
         return {
             "status": "ok",
+            "sync": dict(state["sync_job"]),
             "total_catalog": len(catalog),
             "source": src,
             "refreshed_at": datetime.now(timezone.utc).isoformat(),
@@ -1664,6 +1695,10 @@ def create_app(
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(x_api_key)
+        queued = state["queued_sync_task"]
+        if queued is not None and not queued.done():
+            queued.cancel()
+            state["sync_job"]["queued"] = False
         cancel_ev = state.get("sync_cancel")
         cur_task = state.get("sync_task")
         if cur_task is not None and not cur_task.done() and isinstance(cancel_ev, asyncio.Event):

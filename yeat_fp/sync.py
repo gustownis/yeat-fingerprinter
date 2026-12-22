@@ -305,6 +305,7 @@ async def sync_sheet(
     prefer_raw: bool = False,
     keep_audio_dir: Path | None = None,
     prune_stale: bool = True,
+    count_missing: bool = True,
     rebuild_index: bool = True,
     show_progress: bool = True,
     console: Console | None = None,
@@ -313,7 +314,11 @@ async def sync_sheet(
     cancel_event: asyncio.Event | None = None,
     use_cache: bool = True,
 ) -> SyncSummary:
-    """Sync Unreleased and/or Released sheet tabs into SQLite + fast mmap index."""
+    """Sync Unreleased and/or Released sheet tabs into SQLite + fast mmap index.
+
+    With count_missing=False, clips the tracker no longer lists are neither removed nor counted
+    as missing, so syncs that run close together can't remove a clip during a brief edit.
+    """
     resolved_db = get_db_path(db_path)
     resolved_sheet_id = get_sheet_id(sheet_id)
     resolved_gid = get_sheet_gid(gid)
@@ -1020,7 +1025,8 @@ async def sync_sheet(
                 else len(active_keys)
             )
             below_floor = active_count < max(1, int(_PRUNE_SAFETY_FLOOR * len(existing_rows)))
-            if is_complete and below_floor and missing:
+            can_count = is_complete and count_missing
+            if can_count and below_floor and missing:
                 logger.warning(
                     "Did not remove %d %s clip(s) missing from the tracker: it only lists %d "
                     "entries for %d indexed clips, below the %.0f%% safety floor.",
@@ -1032,7 +1038,7 @@ async def sync_sheet(
                 )
             missing_before = db.get_missing_once(tab_name)
             missing_again = missing_before & missing.keys()
-            if is_complete and not below_floor:
+            if can_count and not below_floor:
                 missing_once = missing.keys() - missing_again
             else:
                 # Proves nothing about missing clips, but any clip it did find is back.

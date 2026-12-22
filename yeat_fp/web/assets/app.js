@@ -58,6 +58,7 @@ const state = {
   dbImporting: false,
   syncPollTimer: null,
   syncRunning: false,
+  refreshSyncPending: false,
   trackerRefreshing: false,
   appUpdating: false,
   addTabFilter: "all",
@@ -4214,7 +4215,7 @@ async function runAddTrackToDb() {
 function applySyncStatus(syncData) {
   if (!syncData) return;
   const status = String(syncData.status || "idle");
-  const isRunning = status === "running";
+  const isRunning = status === "running" || syncData.queued === true;
   state.syncRunning = isRunning;
 
   if (typeof syncData.auto_sync_enabled === "boolean" && els.syncAutoToggle) {
@@ -4288,11 +4289,11 @@ async function pollSyncStatus({ scheduleNext = true } = {}) {
     if (data?.health) applyHealthData(data.health);
     if (data?.sync) {
       applySyncStatus(data.sync);
-      if (data.sync.status === "running" && scheduleNext) {
+      if (state.syncRunning && scheduleNext) {
         clearTimeout(state.syncPollTimer);
         state.syncPollTimer = setTimeout(() => pollSyncStatus({ scheduleNext: true }), 1200);
-      } else if (wasRunning && data.sync.status !== "running") {
-        if (els.searchInput.value.trim()) await runSearch();
+      } else if (wasRunning && !state.syncRunning) {
+        await finishSyncInSearch(data.sync);
       }
     }
   } catch {
@@ -4301,6 +4302,27 @@ async function pollSyncStatus({ scheduleNext = true } = {}) {
       state.syncPollTimer = setTimeout(() => pollSyncStatus({ scheduleNext: true }), 3000);
     }
   }
+}
+
+async function finishSyncInSearch(sync) {
+  const added = Number(sync.newly_indexed || 0);
+  const removed = Number(sync.pruned_stale || 0);
+  const fromRefresh = state.refreshSyncPending;
+  state.refreshSyncPending = false;
+  if (els.searchInput.value.trim()) await runSearch();
+  // Reloading the card would cut off a preview that is playing.
+  const previewPlaying = state.activePreviewAudio && !state.activePreviewAudio.paused;
+  if ((added || removed || fromRefresh) && state.searchSelectedMeta && !els.searchDetail.hidden && !previewPlaying) {
+    // Open it by row, since the clip that was selected may be gone.
+    const { tab, row, trackId } = state.searchSelectedMeta;
+    await openTrackerEntry(tab, row, removed ? 0 : trackId || 0);
+  }
+  if (!fromRefresh) return;
+  const failed = Number(sync.failed || 0);
+  if (sync.status === "error") showToast("Could not add new tracker clips. Try again from the Database tab.", "err");
+  else if (added) showToast(`Added ${added} new clip${added === 1 ? "" : "s"} from the tracker`, "ok");
+  else if (failed) showToast(`Could not download ${failed} new clip${failed === 1 ? "" : "s"}`, "err");
+  else if (sync.status === "done") showToast("Your database is up to date", "ok");
 }
 
 async function startTrackerSync() {
@@ -4363,8 +4385,14 @@ async function refreshLiveTrackerMetadata() {
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const { source } = await res.json();
-    if (source === "live") showToast("Tracker metadata refreshed", "ok");
+    const { source, sync } = await res.json();
+    if (sync?.status === "running" || sync?.queued) {
+      showToast("Tracker refreshed. Checking for new clips...", "ok");
+      state.refreshSyncPending = true;
+      applySyncStatus(sync);
+      clearTimeout(state.syncPollTimer);
+      state.syncPollTimer = setTimeout(() => pollSyncStatus({ scheduleNext: true }), 800);
+    } else if (source === "live") showToast("Tracker refreshed", "ok");
     else showToast("Could not reach the live tracker. Showing the last loaded data.", "err");
     if (els.searchInput.value.trim()) await runSearch();
     if (state.searchSelectedMeta && !els.searchDetail.hidden) {
