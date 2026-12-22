@@ -1,22 +1,24 @@
-# Adapting This Fingerprinter to Another Artist's Tracker
+# Using the fingerprinter with another artist's tracker
 
-This guide covers how to fork the repo and build a fingerprint database for any other artist whose tracker lives in a public Google Sheet (Unreleased tab, Released tab, or both).
+You can fork this repo and build a database for any artist whose tracker is a public Google Sheet. The sheet can have an Unreleased tab, a Released tab or both.
 
-## What Works Out of the Box vs. What You Change
+## What you need to change
 
-**Keep as-is:**
-- Shazam-style constellation fingerprinting (`yeat_fp/fingerprint.py`)
-- SQLite storage + CSR v2 memory-mapped fast index (`yeat_fp/db.py`, `yeat_fp/fast_index.py`)
+These parts work for any artist:
+
+- The fingerprinting itself (`yeat_fp/fingerprint.py`)
+- The SQLite database and memory-mapped CSR v2 index (`yeat_fp/db.py`, `yeat_fp/fast_index.py`)
 - Timeline mode, speed/pitch fallback, mic listening, and sibling-version consolidation (`yeat_fp/api.py`)
 - Inline URL embeds for YouTube, SoundCloud, TikTok, Instagram, Streamable, and direct media (`yeat_fp/embeds.py`)
-- `.db.xz` / `.zip` / `.db` snapshot import & export, Web GUI, CLI, HTTP API, and Discord bot
+- `.db.xz` / `.zip` / `.db` snapshot import & export, web GUI, CLI, HTTP API, and Discord bot
 
-**Swap for your artist/tracker:**
+These need changing for your artist or tracker:
+
 - Google Sheet ID and tab GIDs (`yeat_fp/config.py` / `.env`)
-- Artist vocal filter and Yeat-only overrides (`yeat_fp/sheet.py`, `yeat_fp/db.py`, `yeat_fp/metadata.py`)
-- Column header mappings if your sheet uses different column names (`yeat_fp/sheet.py`)
-- Audio host extractors if your tracker uses hosts other than `pillows.su` / `imgur.gg`
-- Era cover art, accent color, and UI/repo branding
+- The filter that keeps only songs with your artist on them, and the Yeat-only overrides (`yeat_fp/sheet.py`, `yeat_fp/db.py`, `yeat_fp/metadata.py`)
+- Column headers, if your sheet names them differently (`yeat_fp/sheet.py`)
+- Audio hosts, if your tracker uses any besides `pillows.su` / `imgur.gg`
+- Era covers, accent color, and the name and links in the interface
 
 ## Prerequisites
 
@@ -26,11 +28,9 @@ This guide covers how to fork the repo and build a fingerprint database for any 
 - Install with `pip install -e ".[all]"` (or `pip install -e ".[server]"` if you skip bulk local tagging)
 - A Google Sheet set to **Anyone with the link can view** so CSV/XLSX export URLs (`/export?format=csv&gid=...` and `/export?format=xlsx&gid=...`) work without OAuth
 
----
+## Step 1: Point it at your Google Sheet
 
-## Step 1: Point to Your Google Sheet
-
-Open your tracker in Google Sheets and grab the IDs from the URL:
+Open your tracker in Google Sheets and copy the IDs from the URL:
 
 ```text
 https://docs.google.com/spreadsheets/d/<SHEET_ID>/edit?gid=<TAB_GID>#gid=<TAB_GID>
@@ -47,9 +47,9 @@ ALLOWED_AVAILABLE_LENGTH = frozenset(
 )
 ```
 
-Adjust `ALLOWED_AVAILABLE_LENGTH` to match the exact values used in your tracker's `Available Length` column (case-sensitive).
+`ALLOWED_AVAILABLE_LENGTH` has to match the values in your tracker's `Available Length` column exactly, including upper and lower case.
 
-If you want to test without editing `config.py` yet, copy `.env.example` to `.env`:
+To try it without editing `config.py`, copy `.env.example` to `.env`:
 
 ```env
 YEAT_FP_DB=data/fingerprints.db
@@ -58,26 +58,24 @@ YEAT_FP_SHEET_GID=your_unreleased_tab_gid
 YEAT_FP_AUTO_UPDATE=0
 ```
 
-Setting `YEAT_FP_AUTO_UPDATE=0` prevents launchers from trying to pull from `gustownis/yeat-fingerprinter` while you work on your fork.
+`YEAT_FP_AUTO_UPDATE=0` stops the launchers from pulling from `gustownis/yeat-fingerprinter` while you work on your fork.
 
----
-
-## Step 2: Swap Artist Filtering and Clear Yeat-Specific Overrides
+## Step 2: Change the artist filter and clear the Yeat overrides
 
 ### `yeat_fp/sheet.py`
 1. Update the vocal/artist regexes near the top of the file:
-   - `_YEAT_WORD_RE` — match your artist's name and common aliases (e.g. `r"\b(?:carti|playboi carti)\b"`)
-   - `_YEAT_FEAT_RE` — match `(feat./ft./with <Artist>)`
-   - `has_yeat_vocals()` — rows without `" - "` in line 1 are assumed solo tracks by the tracker's main artist; rows formatted as `OtherArtist - Title` are kept only if your artist matches as main artist or `(feat./ft./with ...)`
-   - `_extract_prod_tokens()` and `_collaborator_tokens()` — replace `"yeat"` / `"lil yeat"` with your artist's name/aliases so collaborator cross-matching stays clean
-2. Clear the Yeat-specific one-off export allowlist:
+   - `_YEAT_WORD_RE`: match your artist's name and common aliases (e.g. `r"\b(?:carti|playboi carti)\b"`)
+   - `_YEAT_FEAT_RE`: match `(feat./ft./with <Artist>)`
+   - `has_yeat_vocals()`: rows without `" - "` in line 1 are assumed solo tracks by the tracker's main artist; rows formatted as `OtherArtist - Title` are kept only if your artist matches as main artist or `(feat./ft./with ...)`
+   - `_extract_prod_tokens()` and `_collaborator_tokens()`: replace `"yeat"` / `"lil yeat"` with your artist's name/aliases so your artist isn't counted as a collaborator
+2. Empty the export allowlist, which only holds a Yeat exception:
    ```python
    PROMOTED_EXPORT_SOURCE_KEYS: frozenset[str] = frozenset()
    ```
    (Right now this holds `imgur:gVkEGaC`, a Yeat-only override for `The Bell [V5]`.)
 
 ### `yeat_fp/db.py`
-Clear the Yeat-specific duplicate cleanup migration:
+Empty this migration, which cleans up one Yeat duplicate:
 
 ```python
 _PROMOTED_PAIR_MIGRATIONS: tuple[tuple[str, str], ...] = ()
@@ -89,11 +87,9 @@ _PROMOTED_PAIR_MIGRATIONS: tuple[tuple[str, str], ...] = ()
 - Update the default `artist = "Yeat"` fallback in `parse_name_cell()` (both the empty-source return dict and the default assignment before splitting `"Artist - Title"`).
 - Check `_detect_tier_badge()` if your tracker uses different leading emojis for grails / best-of / special tracks (currently `🏆` → `Grail`, `⭐` → `Best Of`, `✨` → `Special`).
 
----
+## Step 3: Match the column headers
 
-## Step 3: Align Column Headers (and Optional Cell Notes)
-
-The CSV parser searches the first 25 rows of each tab for matching header prefixes (case-insensitive, first line of the cell).
+The CSV parser looks through the first 25 rows of each tab for headers that start with the text below. It ignores case and only reads the first line of the cell.
 
 ### Unreleased tab (`_locate_columns()` in `yeat_fp/sheet.py`)
 
@@ -128,38 +124,35 @@ The CSV parser searches the first 25 rows of each tab for matching header prefix
 
 If your Released tab has only one `Era` column instead of `Rec. Era` and `Rel. Era`, add `"era": "rel_era"` to `expected` inside `_locate_released_columns()`.
 
-If your tracker only has an Unreleased tab, you do not need to configure Released at all — just run `sync --tab unreleased`.
+If your tracker only has an Unreleased tab, you can skip the Released settings and run `sync --tab unreleased`.
 
-### Cell notes & row jump links
+### Cell notes and row links
 - `parse_xlsx_cell_notes()` in `yeat_fp/sheet.py` reads Excel comments from column `K` (audio properties) and column `E` (file timestamps). If those columns sit at different letters on your Unreleased tab, update the `"K"` / `"E"` keys (or disable the XLSX fetch in `sync.py` if your sheet has no cell notes).
 - `build_sheet_row_url()` in `yeat_fp/db.py` jumps to column `C` on Released and column `B` on Unreleased. Update those letters if your `Name` column is elsewhere.
 
-### Dry-run the CSV parser before downloading any audio
-Run a quick check to confirm columns, row counts, and filtering look right:
+### Test the parser before downloading any audio
+
+This prints the row counts and a sample entry, so you can see whether the columns and filter are right:
 
 ```bash
 python -c "import asyncio; from yeat_fp.sheet import fetch_unreleased_tracks; r = asyncio.run(fetch_unreleased_tracks()); print('entries:', len(r.entries), 'exports:', len(r.released_exports), 'excluded:', len(r.excluded_non_yeat), 'no_link:', len(r.skipped_no_link)); print('sample:', r.entries[0] if r.entries else None)"
 ```
 
----
+## Step 4: Add other audio hosts
 
-## Step 4: Audio Hosts (If Not `pillows.su` / `imgur.gg`)
-
-Out of the box, the downloader supports:
+The downloader already supports:
 - **`pillows.su` / `pillowcase.su`** (direct API + preview/download proxy)
 - **`imgur.gg`** (direct CDN resolution + preview/download proxy)
 - **SoundCloud & YouTube** via `yt-dlp` fallback (`_pick_ytdlp_urls()` in `yeat_fp/sheet.py`)
 
-If your tracker hosts files somewhere else (for example Pixeldrain, Krakenfiles, or Catbox), wire it up in four places:
+If your tracker hosts files somewhere else (for example Pixeldrain, Krakenfiles, or Catbox), add the host in four places:
 
-1. **`yeat_fp/sheet.py`** — add a URL regex, build a stable `source_key` (e.g. `catbox:<id>`), and emit it in `parse_unreleased_csv()` / `parse_released_csv()`.
-2. **`yeat_fp/downloader.py`** — add download handling inside `download_track_audio()` (respecting `validate_public_http_url()` and `MAX_INDEX_DOWNLOAD_BYTES`).
-3. **`yeat_fp/metadata.py`** — recognize the host in `extract_direct_download_urls()` and `categorize_urls()` so the Web GUI shows preview and download buttons.
-4. **`yeat_fp/server.py`** — add the host in `_build_proxy_candidates()` / `_open_proxy_stream()` so `/api/tracks/<id>/download` and `/api/tracks/<id>/preview` can stream it cleanly.
+1. `yeat_fp/sheet.py`: add a URL regex, build a stable `source_key` (e.g. `catbox:<id>`), and emit it in `parse_unreleased_csv()` / `parse_released_csv()`.
+2. `yeat_fp/downloader.py`: add download handling inside `download_track_audio()`. Keep using `validate_public_http_url()` and `MAX_INDEX_DOWNLOAD_BYTES` there.
+3. `yeat_fp/metadata.py`: recognize the host in `extract_direct_download_urls()` and `categorize_urls()` so the web GUI shows preview and download buttons.
+4. `yeat_fp/server.py`: add the host in `_build_proxy_candidates()` / `_open_proxy_stream()` so `/api/tracks/<id>/download` and `/api/tracks/<id>/preview` can stream it.
 
----
-
-## Step 5: Era Covers, Theme Colors, and Branding
+## Step 5: Change the covers, colors and branding
 
 - **Era cover art (`yeat_fp/web/era_covers.json`)**: map each era name from your sheet to an image URL. Matching checks exact name, accent-stripped lowercase, and base era (stripping `[V1]` / `(Deluxe)` suffixes):
   ```json
@@ -168,14 +161,12 @@ If your tracker hosts files somewhere else (for example Pixeldrain, Krakenfiles,
     "Era Two [V1]": "https://example.com/era-two.jpg"
   }
   ```
-- **Web GUI text & links (`yeat_fp/web/index.html`)**: update `<title>`, header `<h1>`, footer label, first-visit disclaimer modal, tracker spreadsheet URL, and Discord invite link.
-- **Colors & icon (`yeat_fp/web/assets/styles.css`, `yeat_fp/web/assets/favicon.svg`)**: tweak the accent CSS variables under `:root` (`--purple`, `--purple-hover`, `--purple-active`, `--accent`, `--accent-soft`) and swap `favicon.svg`.
+- **web GUI text & links (`yeat_fp/web/index.html`)**: update `<title>`, header `<h1>`, footer label, first-visit disclaimer modal, tracker spreadsheet URL, and Discord invite link.
+- **Colors & icon (`yeat_fp/web/assets/styles.css`, `yeat_fp/web/assets/favicon.svg`)**: change the accent CSS variables under `:root` (`--purple`, `--purple-hover`, `--purple-active`, `--accent`, `--accent-soft`) and swap `favicon.svg`.
 - **Auto-updater (`yeat_fp/updater.py`)**: point `REPO_URL` at your own GitHub fork so users pull updates from you instead of `gustownis/yeat-fingerprinter`.
-- **Optional**: update user-facing text strings in `yeat_fp/cli.py` and `yeat_fp/bot.py`.
+- **Command line and bot text (optional)**: update the wording in `yeat_fp/cli.py` and `yeat_fp/bot.py`.
 
----
-
-## Step 6: Build, Optimize, Test, and Share Your Database
+## Step 6: Build, test and share your database
 
 Start with an empty `data/` folder and run:
 
@@ -202,22 +193,20 @@ python -m yeat_fp optimize
 python -m yeat_fp export-db artist_snapshot.db.xz
 ```
 
-Start the GUI and test a few snippets:
+Then start the GUI and try a few snippets:
 
 ```bash
 python -m yeat_fp serve --open
 ```
 
-When sharing your project:
+When you share it:
 - Keep `data/` and `*.db.xz` out of git (they are already in `.gitignore`).
-- Share `artist_snapshot.db.xz` via Discord, a file host, or releases so users can drop it straight into the **Database** tab (or run `python -m yeat_fp import-db artist_snapshot.db.xz`).
-- For tracks missing links on the sheet, users can also attach their own local files in **Database → Add Your Own File to a Tracker Entry**.
+- Share `artist_snapshot.db.xz` on Discord, a file host or GitHub releases. Users can drop it into the **Database** tab (or run `python -m yeat_fp import-db artist_snapshot.db.xz`).
+- If a track has no link on the sheet, users can attach their own file in **Database → Add Your Own File to a Tracker Entry**.
 
----
+## Good to know
 
-## Good to Know
-
-- **Do not change DSP constants mid-database**: `SAMPLE_RATE`, `N_FFT`, `HOP_LENGTH`, `FREQ_BANDS`, `PEAK_*`, `DT_*`, `FAN_OUT`, and `MAX_DF` in `yeat_fp/config.py` define the hash format. If you change any of them, bump `DSP_VERSION` and rebuild the database from scratch.
-- **Open the GUI on `http://localhost:8787`** (not `http://127.0.0.1:8787`). YouTube blocks inline iframe embeds when the referrer is a raw IP address.
-- **Large databases**: 1,800 tracks is roughly 500 MB SQLite + 160 MB CSR v2 index (~105 MB compressed as `.db.xz`). Running `optimize` before `export-db` keeps the file size down and lookups fast.
-- **Unit tests**: run `python -m unittest discover -s tests` after your edits. Note that several tests in `tests/test_sheet.py` and `tests/test_fingerprint.py` assert Yeat-specific names, regexes, and `imgur:gVkEGaC` fixtures, so update those to match your tracker rules if you change them.
+- **Don't change the DSP constants once you have a database**: `SAMPLE_RATE`, `N_FFT`, `HOP_LENGTH`, `FREQ_BANDS`, `PEAK_*`, `DT_*`, `FAN_OUT`, and `MAX_DF` in `yeat_fp/config.py` define the hash format. If you change any of them, bump `DSP_VERSION` and rebuild the database from scratch.
+- **Open the GUI on `http://localhost:8787`** (not `http://127.0.0.1:8787`). YouTube blocks embeds when the page address is a raw IP.
+- **Large databases**: 1,800 tracks take up roughly 500 MB in SQLite plus 160 MB for the index, or about 105 MB as a `.db.xz`. Run `optimize` before `export-db` to keep the file small and lookups fast.
+- **Unit tests**: run `python -m unittest discover -s tests` after your edits. Several tests in `tests/test_sheet.py` and `tests/test_fingerprint.py` assert Yeat-specific names, regexes, and `imgur:gVkEGaC` fixtures, so update those to match your tracker rules if you change them.

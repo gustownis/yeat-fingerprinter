@@ -1,14 +1,12 @@
-# Yeat Unreleased & Released Audio Fingerprinter (`yeat_fp`)
+# Yeat fingerprinter (`yeat_fp`)
 
-Self-hosted Shazam-style acoustic fingerprinter, Web GUI, CLI, HTTP API, Python library, and Discord bot for the **Unreleased** and **Released** tabs of the [Yeat Tracker](https://docs.google.com/spreadsheets/d/1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI/edit).
+Shazam for the [Yeat Tracker](https://docs.google.com/spreadsheets/d/1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI/edit). Give it a clip and it tells you which song from the **Unreleased** or **Released** tab it is. You host it yourself, and you can use it through a web GUI, the command line, an HTTP API, a Python library or a Discord bot.
 
-> **Note:** This website and tool were entirely vibecoded with AI (so-called "AI-slop"). Matches are best-effort acoustic fingerprints — double-check anything important directly on the Yeat Tracker. Huge thank you to the **Yeat Tracker editors** for maintaining the eras, notes, dates, OG filenames, and archive links.
+> **Note:** This website and tool were entirely vibecoded with AI (so-called "AI-slop"). It can get matches wrong, so double-check anything important on the Yeat Tracker itself. Huge thank you to the **Yeat Tracker editors** for maintaining the eras, notes, dates, OG filenames, and archive links.
 
-![Yeat Fingerprinter Web GUI — YouTube Timeline Scan](docs/preview.png)
+![Yeat Fingerprinter web GUI scanning a YouTube video in Timeline mode](docs/preview.png)
 
-## Quick Start
-
-Clone directly from [GitHub](https://github.com/gustownis/yeat-fingerprinter) — launchers automatically check for and pull updates from `origin/main` on startup.
+## Quick start
 
 ### 1. Install requirements
 
@@ -17,7 +15,7 @@ Clone directly from [GitHub](https://github.com/gustownis/yeat-fingerprinter) �
   - Windows: `winget install Gyan.FFmpeg`
   - macOS: `brew install ffmpeg`
   - Linux (Debian/Ubuntu): `sudo apt-get install ffmpeg`
-- Optional: `yt-dlp` on `PATH` for social links (TikTok, X, YouTube, Instagram, SoundCloud)
+- Optional: `yt-dlp` on `PATH`, for links from social sites (TikTok, X, YouTube, Instagram, SoundCloud)
 
 ### 2. Clone and install
 
@@ -27,9 +25,9 @@ cd yeat-fingerprinter
 pip install -e ".[server]"
 ```
 
-*(Add `.[all]` instead if you also want `mutagen` for bulk local album tagging via `index-local`.)*
+Use `.[all]` instead of `.[server]` if you plan to index your own album rips with `index-local`. It adds `mutagen`, which reads their tags.
 
-### 3. Launch the Web GUI
+### 3. Start the web GUI
 
 Double-click a launcher in the repo root:
 
@@ -37,7 +35,7 @@ Double-click a launcher in the repo root:
 - **macOS**: `Start GUI.command`
 - **Linux / macOS shell**: `./start-gui.sh`
 
-Or launch manually:
+Or start it from a terminal:
 
 ```bash
 python -m yeat_fp serve --host 127.0.0.1 --port 8787 --open
@@ -45,11 +43,12 @@ python -m yeat_fp serve --host 127.0.0.1 --port 8787 --open
 
 ### 4. Set up the fingerprint database
 
-1. Open the **Database** tab in the Web GUI (`http://localhost:8787`).
-2. Either import a **`.db.xz`**, **`.zip`**, or raw **`.db`** snapshot file (drag-and-drop or paste a direct file URL), **or** click **Sync from Tracker Now** to index directly from the Yeat Tracker.
-3. The server validates any imported archive before touching your active database, extracts it, and builds the fast memory-mapped CSR v2 index automatically.
+1. Open the **Database** tab in the web GUI (`http://localhost:8787`).
+2. Import a snapshot (`.db.xz`, `.zip` or plain `.db`) by dropping the file in or pasting a direct link to it. If you don't have one, click **Sync from Tracker Now** to build the database from the Yeat Tracker.
 
-Or import from the CLI:
+The server checks a snapshot before it touches your current database, then unpacks it and builds the search index for you.
+
+You can also import from the command line:
 
 ```bash
 python -m yeat_fp import-db yeat_snapshot.db.xz
@@ -61,22 +60,22 @@ Importing over an existing database keeps the old one next to it as `fingerprint
 
 ### Automatic updates
 
-When cloned with `git clone`, `Start GUI.bat`, `Start GUI.command`, and `./start-gui.sh` automatically run `python -m yeat_fp update --startup` before starting the server (skipping safely if you are offline or have local uncommitted edits). You can also update from the **Update** chip in the Web GUI header when new commits land, or manually via:
+If you cloned the repo with `git clone`, the launchers pull new commits from `origin/main` before starting the server. They skip this when you are offline or have uncommitted edits. If an update comes out while the app is open, an **Update** chip appears in the web GUI header. To update by hand:
 
 ```bash
 python -m yeat_fp update --check-only
 python -m yeat_fp update
 ```
 
-Set `YEAT_FP_AUTO_UPDATE=0` in your environment or `.env` to disable automatic startup pulls. If you downloaded a ZIP instead of cloning with `git`, clone the repo once with `git clone` to get automatic updates.
+To turn off the update at startup, set `YEAT_FP_AUTO_UPDATE=0` in your environment or `.env`. A copy downloaded as a ZIP can't update itself, so clone the repo if you want updates.
 
-### `.db.xz` vs `.zip` (and why not `.rar`)
+### Which snapshot format to use
 
-- **`.db.xz` (smallest)**: LZMA2 compression — smallest snapshot size and supported natively by Python's standard library (`lzma`).
-- **`.zip` (universal)**: supported natively on Windows, macOS, and Linux and by Python's standard library (`zipfile`). Use `--lzma` with `export-db` for smaller `.zip` files (7-Zip/modern tools) or keep default `--deflate` for universal built-in unzip.
-- **`.rar`**: proprietary format without Python stdlib support; extract the `.db` file manually or use `.db.xz` / `.zip` instead.
+`.db.xz` is the smallest. `.zip` is bigger, but Windows, macOS and Linux can all open it without extra software. `export-db --lzma` makes a smaller `.zip`, which needs 7-Zip or another modern tool to unpack by hand.
 
-### Exporting a snapshot for sharing (maintainers)
+`.rar` isn't supported because Python can't read it without extra software. Extract the `.db` file and import that.
+
+### Exporting a snapshot to share
 
 ```bash
 # Smallest snapshot archive (recommended)
@@ -91,23 +90,38 @@ python -m yeat_fp export-db yeat_snapshot.zip --lzma
 
 ## Features
 
-- **Listen with Mic (Shazam-style)**: capture live speaker audio straight from the browser (raw mono PCM with voice DSP disabled), probe progressively every few seconds, and snap to the match the instant it locks on.
-- **Drag-and-drop / paste / URL identification**: drop audio or video anywhere in the window (no local file size limit — larger or longer files just take a bit longer to decode), paste a file or link (`Ctrl+V` / `Cmd+V`), jump to a start offset (`Start at` seconds/`mm:ss`, or `Identify from mm:ss`), or scan multi-song recordings with **Timeline mode**.
-- **Inline URL previews**: pasted links expand right inside the query clip bar for YouTube, SoundCloud (including private `/s-` links), TikTok, Instagram, Streamable, Discord/direct audio and video, and `pillows.su`/`imgur.gg`, with a **Hide preview** / **Show preview** toggle.
-- **Multiple-match switcher**: pill tabs with mini era artwork, `REL`/`UNREL` badges, and accuracy plus an overflow dropdown for additional candidates.
-- **Full tracker metadata & era artwork**: artist, features, producers, alternate names, era cover, dates, OG filename (with copy button), full tracker notes, direct sheet row link, and categorized platform links.
-- **Direct preview & download**: inline audio preview with match-timestamp scrubbing and one-click proxied downloads when a track has a `pillows.su` / `imgur.gg` link or a 1:1 leaked master / OG File export from the Unreleased sheet.
-- **Database management & custom files**: import `.db.xz` / `.zip` / `.db` snapshots in the **Database** tab, or optionally attach your own local audio file (WAV, FLAC, MP3, etc.) to any live Yeat Tracker entry (including unlinked/missing rows).
-- **CSR v2 Memory-mapped NumPy index**: compact `.uniq_hashes.npy` / `.offsets.npy` / `.track_t.npy` sidecar index delivers sub-40 ms warm lookups with hot-reload across concurrent API/bot requests.
-- **Robust matching**: single-pass landmarking with multi-window offset consensus, `Released` vs sibling `OG`/`Demo` tie-breaking, query-only half-hop + bass pre-emphasis recovery, sped-up/slowed (`0.74x–1.32x`) fallback, and pitch-only (`±1..3` semitones) fallback.
-- **Tracker filtering & sync**: fetches `Unreleased` (`gid=1241081326`) and `Released` (`gid=1617341558`), excludes non-Yeat tracks, promotes Unreleased `OG File`/master exports onto matching `Released` rows, upgrades replaced direct links cleanly, and prunes stale snippets once two full syncs in a row don't find them.
+### Identifying songs
 
-## Adding Your Own Audio Files or Syncing from Scratch
+- Listen through the microphone. The browser sends audio every few seconds and stops as soon as there is a match.
+- Drop an audio or video file anywhere in the window, or paste a file or link with `Ctrl+V` / `Cmd+V`. There is no file size limit when you run it locally, but long files take longer to decode.
+- Start partway through a file with `Start at` (seconds or `mm:ss`) or `Identify from mm:ss`.
+- Use **Timeline mode** for recordings with several songs in them.
+- Pasted links show a preview you can hide. This works for YouTube, SoundCloud (including private `/s-` links), TikTok, Instagram, Streamable, Discord and other direct audio or video links, `pillows.su` and `imgur.gg`.
+- Sped-up and slowed clips (`0.74x–1.32x`) can still match, and so can clips with only the pitch shifted, by up to 3 semitones either way.
 
-Prefer importing a pre-built snapshot first. If you want to add a missing, unlinked, or updated file yourself:
+### Results
 
-- **In the Web GUI**: go to **Database → Add Your Own File to a Tracker Entry**, search the live Yeat Tracker (Unreleased or Released), select the row, choose your local file, and click **Fingerprint & Add to Database**.
-- **From the CLI**:
+- Each result shows what the tracker has on the song: artist, features, producers, alternate names, era and cover, dates, OG filename, notes, platform links and a link to its row in the sheet.
+- When more than one song fits, you can switch between the candidates. Each has its era artwork, a `REL` or `UNREL` badge and an accuracy figure.
+- You can play a track from the matched timestamp or download it if it has a `pillows.su` / `imgur.gg` link, or if the Unreleased sheet has a 1:1 leaked master or OG File export of it.
+
+### Database
+
+- You can attach your own audio file (WAV, FLAC, MP3 and so on) to any tracker entry, including rows with no link.
+- Syncing reads the `Unreleased` (`gid=1241081326`) and `Released` (`gid=1617341558`) tabs and leaves out tracks without Yeat on them. `OG File` and master exports from Unreleased are moved onto the matching `Released` rows, and replaced links are updated.
+- A snippet is only removed after two full syncs in a row fail to find it.
+
+### How matching works
+
+Clips are matched by landmark fingerprints whose time offsets line up with a song. In longer clips, several windows are compared to see if they agree. If a `Released` song and its `OG` or `Demo` version both match, a tie-breaker picks between them. If the first pass finds nothing, the clip is tried again with half-hop offsets and boosted bass, and at other speeds and pitches.
+
+The index is a set of memory-mapped NumPy files (`.uniq_hashes.npy`, `.offsets.npy` and `.track_t.npy`) stored next to the database. Lookups take under 40 ms once it is warm, and it reloads by itself when the database changes, even while the API or bot is handling requests.
+
+## Adding your own files or syncing from scratch
+
+Importing a ready-made snapshot is easier, so try that first. To add a file that is missing, unlinked or out of date, go to **Database → Add Your Own File to a Tracker Entry** in the web GUI, search for the song, select its row, choose your file and click **Fingerprint & Add to Database**.
+
+From the command line:
 
 ```bash
 # Sync Unreleased (default), Released, or both directly from Google Sheets
@@ -119,7 +133,7 @@ python -m yeat_fp sync --tab all
 python -m yeat_fp index-local "D:\music\Yeat - Lyfë (FLAC) [24-Bit 44.1-kHz]"
 ```
 
-## CLI Reference
+## Command line
 
 ```bash
 # Identify a clip, start at a timestamp (seconds or mm:ss), batch, URL, or full IG Live timeline
@@ -140,12 +154,12 @@ python -m yeat_fp failed
 python -m yeat_fp stats
 ```
 
-## HTTP API Server
+## HTTP API
 
-Copy `.env.example` to `.env` if you want to customize defaults:
+To change the defaults, copy `.env.example` to `.env`:
 
-- `YEAT_FP_API_KEY`: require an `X-API-Key` header on `/identify`, `/stats`, and `/api/*`. The Web GUI prompts for it automatically when enabled.
-- `YEAT_FP_MAX_UPLOAD_MB`: optional upload size limit in MB for `/identify` (blank = unlimited locally).
+- `YEAT_FP_API_KEY`: require an `X-API-Key` header on `/identify`, `/stats`, and `/api/*`. The web GUI asks for the key when this is set.
+- `YEAT_FP_MAX_UPLOAD_MB`: upload size limit in MB for `/identify`. Leave it blank for no limit when running locally.
 - `YEAT_FP_ALLOWED_ORIGINS`: comma-separated addresses, such as `http://yeat.lan`, that people open in the browser when a reverse proxy in front of the server changes the `Host` header. Without it the page's own requests are refused as cross-site.
 
 Example request from JavaScript (`node` / `discord.js`):
@@ -160,12 +174,12 @@ if (data.matched) {
 }
 ```
 
-## Discord Bot Setup & Python Integration
+## Discord bot and Python library
 
-1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN` (and optional `DISCORD_LOG_CHANNEL_ID`).
-2. Run `python -m yeat_fp bot --auto-sync-hours 12` (exposes `/identify`, `/timeline`, `Identify Song`, `/stats`, and `/sync`).
+1. Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN` (`DISCORD_LOG_CHANNEL_ID` is optional).
+2. Run `python -m yeat_fp bot --auto-sync-hours 12`. The bot adds `/identify`, `/timeline`, `Identify Song`, `/stats` and `/sync`.
 
-Drop-in Cog for an existing `discord.py` bot:
+To add it to a `discord.py` bot you already have, load the cog:
 
 ```python
 from yeat_fp.bot import YeatIdentifyCog
@@ -173,7 +187,7 @@ from yeat_fp.bot import YeatIdentifyCog
 await bot.add_cog(YeatIdentifyCog(bot, "data/fingerprints.db", auto_sync_hours=12))
 ```
 
-Direct Python library usage:
+To use it from Python:
 
 ```python
 import asyncio
@@ -185,20 +199,18 @@ if result.matched and result.best:
     print(result.best.name, f"{result.best.accuracy_pct}%", result.best.primary_url, result.best.sheet_url)
 ```
 
-## Adapting for Another Artist's Tracker
+## Using it for another artist
 
-Want to build a fingerprint database for a different artist with a similar Google Sheets tracker? Follow [docs/CUSTOM_TRACKER_GUIDE.md](docs/CUSTOM_TRACKER_GUIDE.md) for the exact config, parsing, cover art, host, and build steps.
+If another artist has a similar Google Sheets tracker, you can build a database from that instead. [docs/CUSTOM_TRACKER_GUIDE.md](docs/CUSTOM_TRACKER_GUIDE.md) covers what to change.
 
 ## Troubleshooting
 
 - **`ffmpeg` not found**: install `ffmpeg` and make sure it's on your `PATH`, then restart your terminal or launcher. Check with `python -m yeat_fp doctor`.
 - **FastAPI / Uvicorn missing**: run `pip install -e ".[server]"` inside the repo folder.
 - **Port already in use**: start on another port with `python -m yeat_fp serve --port 8790 --open` (or pass `--port 8790` to `Start GUI.bat` / `start-gui.sh`).
-- **Large WAV / long recording feels slow**: local uploads have no file-size cap; FFmpeg decodes the full file straight to mono 11,025 Hz PCM, so large lossless files or Timeline mode simply take longer to finish.
-- **RAR snapshot rejected**: extract the `.db` file from the `.rar` archive first, then import the `.db` file (or use a `.db.xz` / `.zip` snapshot).
+- **Large WAV or long recording is slow**: FFmpeg has to decode the whole file to mono 11,025 Hz PCM first, so big lossless files and Timeline scans take a while.
+- **RAR snapshot rejected**: extract the `.db` file and import that, or use a `.db.xz` / `.zip` snapshot.
 
-## Credits & License
+## Credits and license
 
-- Tracker data, eras, metadata, and archive links maintained by the **Yeat Tracker editors** ([Google Sheet](https://docs.google.com/spreadsheets/d/1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI/edit)).
-- Built with AI assistance ("vibecoded") — see the first-visit notice and footer **About & Credits** link in the Web GUI.
-- Code released under the [MIT License](LICENSE).
+The **Yeat Tracker editors** maintain the tracker data, eras, metadata and archive links ([Google Sheet](https://docs.google.com/spreadsheets/d/1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI/edit)). The code was vibecoded with AI and is released under the [MIT License](LICENSE).
