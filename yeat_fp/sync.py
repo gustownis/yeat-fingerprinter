@@ -65,8 +65,9 @@ logger = logging.getLogger(__name__)
 # Below this share of the indexed clips, a tab was probably only read in part.
 _PRUNE_SAFETY_FLOOR = 0.9
 
-# "Available Length" labels of a whole song, which replace a Tagged file of it.
-_REPLACES_TAGGED = frozenset({"OG File", "Full"})
+# "Available Length" labels of a whole song, which replaces its Tagged file and its clips.
+_WHOLE_SONG_LABELS = frozenset({"OG File", "Full"})
+_CLIP_LABELS = frozenset({"Snippet", "Partial"})
 
 
 @dataclass(slots=True)
@@ -269,16 +270,16 @@ def _indexed_untagged_rows(
     return {
         e.sheet_row
         for e in entries
-        if e.available_length in _REPLACES_TAGGED
+        if e.available_length in _WHOLE_SONG_LABELS
         and e.source_key not in tagged_keys
         and statuses.get(e.source_key) == "indexed"
     }
 
 
-def _tagged_file_is_replaced(
+def _file_is_replaced(
     source_key: str, name: str, era: str, entries: list[TrackEntry], untagged_rows: set[int]
 ) -> bool:
-    """Return True if the song this tagged file belongs to now has an untagged file indexed."""
+    """Return True if the song this file belongs to now has a whole, untagged file indexed."""
     rows = {e.sheet_row for e in entries if e.source_key == source_key}
     if not rows:
         # Its link was swapped out. Untitled "???" songs can't be told apart by name.
@@ -946,24 +947,30 @@ async def sync_sheet(
         if norm_tab in {"released", "all"}:
             synced_tabs.append("Released")
 
-        # A tagged file goes as soon as the song's OG File or Full file is indexed. Unlike a clip that is
-        # just missing, there is proof it was replaced, so this doesn't wait for a second sync.
-        if is_complete and tagged_keys:
+        # Once the song's OG File or Full file is indexed, its tagged file goes, and so do snippets
+        # and partials the tracker dropped. Unlike a clip that is just missing, there is proof they
+        # were replaced, so this doesn't wait for a second sync.
+        if is_complete and "Unreleased" in synced_tabs:
+            listed_keys = {e.source_key for e in unreleased_entries}
             untagged_rows = _indexed_untagged_rows(
                 unreleased_entries, tagged_keys, db.get_existing_statuses()
             )
             with db._lock:
-                tagged_rows = db.conn.execute(
-                    "SELECT id, source_key, name, era, download_source FROM tracks "
+                indexed_rows = db.conn.execute(
+                    "SELECT id, source_key, name, era, available_length, download_source FROM tracks "
                     "WHERE status = 'indexed' AND sheet_tab = 'Unreleased'"
                 ).fetchall()
             replaced_ids: set[int] = set()
-            for r in tagged_rows:
+            for r in indexed_rows:
+                is_tagged = r["source_key"] in tagged_keys
+                is_dropped_clip = (
+                    r["available_length"] in _CLIP_LABELS and r["source_key"] not in listed_keys
+                )
                 if (
-                    r["source_key"] not in tagged_keys
+                    not (is_tagged or is_dropped_clip)
                     or r["source_key"] in export_released_keys
                     or (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}
-                    or not _tagged_file_is_replaced(
+                    or not _file_is_replaced(
                         r["source_key"], r["name"], r["era"] or "", unreleased_entries, untagged_rows
                     )
                 ):
@@ -975,7 +982,7 @@ async def sync_sheet(
                         "name": r["name"],
                         "era": r["era"] or "",
                         "sheet_tab": "Unreleased",
-                        "available_length": "Tagged",
+                        "available_length": "Tagged" if is_tagged else r["available_length"],
                     }
                 )
             if replaced_ids:

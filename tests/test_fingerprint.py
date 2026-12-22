@@ -535,7 +535,7 @@ class TestFingerprintAndDB(unittest.TestCase):
                 self.assertEqual(s1.newly_indexed, 4)
                 self.assertEqual(s1.pruned_stale, 0)
 
-                # Song A leaks in full CDQ (succeeds -> old 2 snippets pruned by the second sync);
+                # Song A leaks in full CDQ (succeeds -> old 2 snippets pruned right away);
                 # Song B's new full link fails -> old snippet b1 MUST be kept!
                 with mock.patch("yeat_fp.sync.fetch_unreleased_tracks", return_value=parse_2):
                     s2 = asyncio.run(sync_sheet(db_path=db_path, show_progress=False))
@@ -543,8 +543,8 @@ class TestFingerprintAndDB(unittest.TestCase):
 
                 self.assertEqual(s2.newly_indexed, 1)
                 self.assertEqual(s2.failed, 1)
-                self.assertEqual(s2.pruned_stale, 0)
-                self.assertEqual(s3.pruned_stale, 2)
+                self.assertEqual(s2.pruned_stale, 2)
+                self.assertEqual(s3.pruned_stale, 0)
 
             with FingerprintDB(db_path) as db:
                 statuses = db.get_existing_statuses()
