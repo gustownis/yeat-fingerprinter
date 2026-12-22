@@ -3694,7 +3694,7 @@ async function runSearch() {
   }
   els.searchStatus.textContent = "Searching...";
   try {
-    const params = new URLSearchParams({ q, limit: "30" });
+    const params = new URLSearchParams({ q });
     if (state.searchTabFilter !== "all") params.set("tab", state.searchTabFilter);
     if (state.searchDbStatusFilter !== "all") params.set("db_status", state.searchDbStatusFilter);
     const res = await fetch(`./api/search?${params.toString()}`, { headers: apiHeaders() });
@@ -3714,7 +3714,11 @@ async function runSearch() {
       els.searchStatus.textContent = `No tracker songs matched "${q}".`;
       return;
     }
-    els.searchStatus.textContent = `${items.length} result${items.length === 1 ? "" : "s"} for "${q}"`;
+    const total = Math.max(items.length, Number(data.total) || 0);
+    els.searchStatus.textContent =
+      total > items.length
+        ? `Showing the top ${items.length} of ${total} results for "${q}"`
+        : `${items.length} result${items.length === 1 ? "" : "s"} for "${q}"`;
 
     for (const item of items) {
       const p = item.parsed || {};

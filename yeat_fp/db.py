@@ -53,6 +53,7 @@ from .sheet import (
 )
 from .text_utils import (
     clean_plain_text,
+    matches_ignoring_spaces,
     norm_clean_title,
     norm_name_tokens,
     shares_song_identity_text,
@@ -1699,7 +1700,9 @@ class FingerprintDB:
                         prio = 1
                     elif q_norm in name_norm:
                         prio = 2
-                    elif q_norm in clean_plain_text(full_name):
+                    elif q_norm in clean_plain_text(full_name) or matches_ignoring_spaces(
+                        q_norm, clean_plain_text(full_name or name)
+                    ):
                         prio = 3
                     elif (
                         q_norm in clean_plain_text(era)

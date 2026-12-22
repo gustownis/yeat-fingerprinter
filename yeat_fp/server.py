@@ -83,7 +83,7 @@ from .sheet import (
     released_song_key,
 )
 from .sync import sync_sheet
-from .text_utils import clean_plain_text
+from .text_utils import clean_plain_text, matches_ignoring_spaces
 from .updater import apply_update, check_for_updates
 
 logger = logging.getLogger(__name__)
@@ -1077,8 +1077,12 @@ def create_app(
             return 75
         if norm_q in name_norm:
             return 60
+        if matches_ignoring_spaces(norm_q, name_norm):
+            return 55
         if norm_q in full_norm:
             return 45
+        if matches_ignoring_spaces(norm_q, full_norm):
+            return 40
         if norm_q in era_norm:
             return 35
         if notes_norm:
@@ -1324,14 +1328,14 @@ def create_app(
         q: str = Query(default="", max_length=200),
         tab: str | None = Query(default=None),
         db_status: str | None = Query(default=None),
-        limit: int = Query(default=30, ge=1, le=100),
+        limit: int = Query(default=300, ge=1, le=300),
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(x_api_key)
         _schedule_export_refresh_if_stale()
         clean_q = q.strip()
         if not clean_q:
-            return {"query": "", "results": []}
+            return {"query": "", "total": 0, "results": []}
         norm_tab = tab.strip().lower() if tab and tab.strip() else None
         if norm_tab not in {None, "all", "released", "unreleased"}:
             raise HTTPException(status_code=400, detail="Invalid tab filter.")
@@ -1363,6 +1367,8 @@ def create_app(
                     score = 75
                 elif norm_q and norm_q in title_norm:
                     score = 60
+                elif matches_ignoring_spaces(norm_q, title_norm):
+                    score = 55
                 else:
                     score = 35
             else:
@@ -1500,6 +1506,7 @@ def create_app(
         ranked_results.sort(key=lambda pair: pair[0], reverse=True)
         return {
             "query": clean_q,
+            "total": len(ranked_results),
             "results": [item for _, item in ranked_results[:limit]],
         }
 

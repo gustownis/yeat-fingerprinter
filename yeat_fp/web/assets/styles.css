@@ -1776,6 +1776,7 @@ button, input, select { font: inherit; color: inherit; }
   overflow-y: auto;
   overflow-x: hidden;
 }
+#search-results { max-height: max(360px, 60vh); }
 .search-results > li { min-width: 0; }
 .search-row {
   display: flex;

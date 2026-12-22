@@ -18,6 +18,27 @@ def clean_plain_text(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", " ", s).strip().lower()
 
 
+def matches_ignoring_spaces(norm_query: str, norm_text: str) -> bool:
+    """Return True if the query equals a run of whole words once spaces are dropped.
+
+    Both arguments must already be normalized with ``clean_plain_text``. This finds
+    "ho tel v2" for "hotel". Whole words only, so "them" does not find "the moon".
+    """
+    target = norm_query.replace(" ", "")
+    if len(target) < 4:
+        return False
+    words = norm_text.split()
+    for start in range(len(words)):
+        joined = ""
+        for word in words[start:]:
+            joined += word
+            if joined == target:
+                return True
+            if not target.startswith(joined):
+                break
+    return False
+
+
 def norm_clean_title(text: str) -> str:
     """Strip bracket tags and credit parentheses, then normalize plain text."""
     s = _NORM_BRACKET_RE.sub("", text)
