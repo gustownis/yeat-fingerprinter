@@ -1300,7 +1300,7 @@ function buildCopySummary(track, context = {}) {
   if (context.accuracyPct !== undefined) metaParts.push(`${fmtPct(context.accuracyPct)} match`);
   if (track.match_time_sec !== undefined && context.isIdentify) metaParts.push(`@ ${fmtMmss(track.match_time_sec)}`);
   if (metaParts.length) lines.push(metaParts.join(" · "));
-  if (p.og_filename) lines.push(`${p.og_filename_label || "OG Filename"}: ${p.og_filename}`);
+  for (const { label, name } of p.filenames || []) lines.push(`${label}: ${name}`);
   if (track.leak_date) {
     const dLbl = (track.sheet_tab || "").toLowerCase() === "released" ? "Release Date" : "Leak Date";
     lines.push(`${dLbl}: ${track.leak_date}`);
@@ -2197,15 +2197,15 @@ function renderTrackCard(track, opts = {}) {
     );
   }
 
-  if (p.og_filename) {
+  for (const { label, name } of p.filenames || []) {
     const ogCopyBtn = el("button", { className: "chip", type: "button", textContent: "Copy" });
-    ogCopyBtn.addEventListener("click", () => copyText(p.og_filename, ogCopyBtn, "Copy"));
+    ogCopyBtn.addEventListener("click", () => copyText(name, ogCopyBtn, "Copy"));
     grid.appendChild(
       el("div", { className: "song-info-item wide" }, [
-        el("dt", { textContent: p.og_filename_label || "OG Filename" }),
+        el("dt", { textContent: label }),
         el("dd", {}, [
           el("div", { className: "og-box" }, [
-            el("code", { textContent: p.og_filename }),
+            el("code", { textContent: name }),
             ogCopyBtn,
           ]),
         ]),

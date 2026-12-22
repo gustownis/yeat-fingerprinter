@@ -75,8 +75,30 @@ class TestMetadata(unittest.TestCase):
         self.assertEqual(p3["og_filename"], "YEAT - Cant See HOOK")
         self.assertEqual(p3["notes_body"], "Hook only demo.")
 
+        p4 = parse_notes("Rumored OG Filename: yeat x ly - ho tel\nHas a different intro.")
+        self.assertEqual(p4["og_filename_label"], "Rumored OG Filename")
+        self.assertEqual(p4["og_filename"], "yeat x ly - ho tel")
+        self.assertEqual(p4["notes_body"], "Has a different intro.")
+
+        # Every filename line is listed, and the first one stays the main one.
+        p5 = parse_notes(
+            "OG Filename: Grind v2\nAlternate Filename (Partial): grind...\n"
+            "Alternate FIlename: grind mix2\nDated 2017.\nHis filename: unknown."
+        )
+        self.assertEqual(
+            p5["filenames"],
+            [
+                {"label": "OG Filename", "name": "Grind v2"},
+                {"label": "Alternate Filename (Partial)", "name": "grind..."},
+                {"label": "Alternate Filename", "name": "grind mix2"},
+            ],
+        )
+        self.assertEqual(p5["og_filename"], "Grind v2")
+        self.assertEqual(p5["notes_body"], "Dated 2017.\nHis filename: unknown.")
+
         empty = parse_notes("")
         self.assertEqual(empty["og_filename"], "")
+        self.assertEqual(empty["filenames"], [])
         self.assertEqual(empty["notes_body"], "")
 
     def test_resolve_era_cover_fallbacks(self) -> None:

@@ -22,7 +22,7 @@ from .config import (
     DEFAULT_SHEET_ID,
     RELEASED_SHEET_GID,
 )
-from .text_utils import clean_plain_text
+from .text_utils import FILENAME_LINE_RE, clean_plain_text
 
 _URL_RE = re.compile(r"https?://[^\s,]+")
 _PILLOWS_RE = re.compile(
@@ -36,10 +36,6 @@ _YEAT_FEAT_RE = re.compile(
 )
 _UNTITLED_RE = re.compile(r"^(?:[^\w?]*\?\?\?|.*-\s*\?\?\?)")
 _CREDIT_PAREN_RE = re.compile(r"^\((?:prod\.?|feat\.?|ft\.?|with\b)", re.IGNORECASE)
-_FILENAME_LINE_RE = re.compile(
-    r"^(?:og filename|alternate filename|possible og filename|digital download filename)",
-    re.IGNORECASE,
-)
 _EXPORT_NOTE_RE = re.compile(
     r"(?:og file for|master(?: file)? (?:for|of)\b|"
     r"used in the [^\n.]{0,60}digital (?:album|ep|deluxe))",
@@ -141,7 +137,7 @@ def extract_imgur_code(url: str) -> str | None:
 def _lead_description_sentence(notes: str) -> str:
     """Return the first prose sentence from Notes, skipping filename headers."""
     lines = [line.strip() for line in (notes or "").splitlines() if line.strip()]
-    desc_lines = [line for line in lines if not _FILENAME_LINE_RE.match(line)]
+    desc_lines = [line for line in lines if not FILENAME_LINE_RE.match(line)]
     if not desc_lines:
         return ""
     text = desc_lines[0]

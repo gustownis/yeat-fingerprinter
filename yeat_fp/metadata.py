@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .sheet import extract_imgur_code, extract_pillows_id
+from .text_utils import FILENAME_LINE_RE
 
 _ERA_COVERS_PATH = Path(__file__).resolve().parent / "web" / "era_covers.json"
 
@@ -21,11 +22,6 @@ _PAREN_GROUP_RE = re.compile(r"\(([^()]*)\)")
 _FEAT_PAREN_RE = re.compile(r"^(?:feat\.?|ft\.?|with)\s+(.+)$", re.IGNORECASE)
 _PROD_PAREN_RE = re.compile(r"^prod(?:\.\s*|\s+)(?:by\s+)?(.+)$", re.IGNORECASE)
 _UNTITLED_RE = re.compile(r"^\?\?\?")
-_FILENAME_LINE_RE = re.compile(
-    r"^(OG Filename|Alternate Filename|Possible OG Filename|Digital Download Filename)"
-    r"(\s*\([^)]*\))?\s*:\s*(.+)$",
-    re.IGNORECASE,
-)
 _BASE_ERA_STRIP_RE = re.compile(r"\s*[\[\(].*$")
 _ILLEGAL_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
@@ -236,14 +232,16 @@ def parse_name_cell(full_name_cell: str, fallback_name: str = "") -> dict[str, A
     }
 
 
-def parse_notes(notes: str) -> dict[str, str]:
-    """Split leading filename headers out of tracker Notes prose."""
+def parse_notes(notes: str) -> dict[str, Any]:
+    """Split leading filename headers out of tracker Notes prose.
+
+    "filenames" has all of them in order; "og_filename" is the first one.
+    """
     raw = (notes or "").strip()
     if not raw:
-        return {"og_filename": "", "og_filename_label": "", "notes_body": ""}
+        return {"og_filename": "", "og_filename_label": "", "filenames": [], "notes_body": ""}
 
-    og_filename = ""
-    og_filename_label = ""
+    filenames: list[dict[str, str]] = []
     body_lines: list[str] = []
     in_header = True
 
@@ -253,12 +251,14 @@ def parse_notes(notes: str) -> dict[str, str]:
             if not in_header and body_lines and body_lines[-1] != "":
                 body_lines.append("")
             continue
-        m = _FILENAME_LINE_RE.match(line)
-        if m and in_header and not og_filename:
-            base_label = m.group(1).strip()
+        m = FILENAME_LINE_RE.match(line)
+        if m and m.group(3) and in_header:
+            # The tracker has a few typos such as "FIlename".
+            base_label = re.sub(r"filename(?=s?$)", "Filename", m.group(1), flags=re.IGNORECASE)
             qualifier = (m.group(2) or "").strip()
-            og_filename_label = f"{base_label} {qualifier}".strip()
-            og_filename = m.group(3).strip()
+            filenames.append(
+                {"label": f"{base_label} {qualifier}".strip(), "name": m.group(3).strip()}
+            )
             continue
         in_header = False
         body_lines.append(line)
@@ -267,8 +267,9 @@ def parse_notes(notes: str) -> dict[str, str]:
         body_lines.pop()
 
     return {
-        "og_filename": og_filename,
-        "og_filename_label": og_filename_label,
+        "og_filename": filenames[0]["name"] if filenames else "",
+        "og_filename_label": filenames[0]["label"] if filenames else "",
+        "filenames": filenames,
         "notes_body": "\n".join(body_lines),
     }
 

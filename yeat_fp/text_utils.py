@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 import unicodedata
 
+# A filename line at the top of a Notes cell, such as "Rumored OG Filename: a" or
+# "Alternate Filename (Partial): b...". Groups: label, qualifier, filename.
+FILENAME_LINE_RE = re.compile(
+    r"^((?:[a-z]+\s+){1,3}filenames?)(\s*\([^)]*\))?\s*:\s*(.*)$", re.IGNORECASE
+)
 _NORM_BRACKET_RE = re.compile(r"\[[^\]]*\]")
 _NORM_CREDIT_RE = re.compile(r"\((?:prod\.?|feat\.?|ft\.?|with\b)[^)]*\)", re.I)
 
