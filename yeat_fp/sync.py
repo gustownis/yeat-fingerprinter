@@ -65,6 +65,9 @@ logger = logging.getLogger(__name__)
 # Below this share of the indexed clips, a tab was probably only read in part.
 _PRUNE_SAFETY_FLOOR = 0.9
 
+# "Available Length" labels of a whole song, which replace a Tagged file of it.
+_REPLACES_TAGGED = frozenset({"OG File", "Full"})
+
 
 @dataclass(slots=True)
 class SyncSummary:
@@ -259,23 +262,23 @@ def _update_tagged_keys(tagged_keys: set[str], entries: list[TrackEntry]) -> set
     }
 
 
-def _indexed_og_rows(
+def _indexed_untagged_rows(
     entries: list[TrackEntry], tagged_keys: set[str], statuses: dict[str, str]
 ) -> set[int]:
-    """Return sheet rows whose OG File is indexed, not counting a tagged file on the same row."""
+    """Return sheet rows with a whole song indexed that isn't the tagged file."""
     return {
         e.sheet_row
         for e in entries
-        if e.available_length == "OG File"
+        if e.available_length in _REPLACES_TAGGED
         and e.source_key not in tagged_keys
         and statuses.get(e.source_key) == "indexed"
     }
 
 
 def _tagged_file_is_replaced(
-    source_key: str, name: str, era: str, entries: list[TrackEntry], og_rows: set[int]
+    source_key: str, name: str, era: str, entries: list[TrackEntry], untagged_rows: set[int]
 ) -> bool:
-    """Return True if the song this tagged file belongs to now has its OG File indexed."""
+    """Return True if the song this tagged file belongs to now has an untagged file indexed."""
     rows = {e.sheet_row for e in entries if e.source_key == source_key}
     if not rows:
         # Its link was swapped out. Untitled "???" songs can't be told apart by name.
@@ -287,7 +290,7 @@ def _tagged_file_is_replaced(
             for e in entries
             if (_clean_plain_text(e.name), _clean_plain_text(e.era)) == song
         }
-    return len(rows) == 1 and rows <= og_rows
+    return len(rows) == 1 and rows <= untagged_rows
 
 
 async def sync_sheet(
@@ -680,24 +683,24 @@ async def sync_sheet(
 
         existing = db.get_existing_statuses()
 
-        # Remember tagged files, since a row that gets its OG File is relabelled as a whole.
+        # Remember tagged files, since a row that gets an untagged file is relabelled as a whole.
         unreleased_entries = [e for e in parsed.entries if e.sheet_tab == "Unreleased"]
         tagged_keys: set[str] = set()
         if norm_tab in {"unreleased", "all"}:
             tagged_keys = _update_tagged_keys(db.get_tagged_keys(), unreleased_entries)
             db.set_tagged_keys(tagged_keys)
-            # Don't download a tagged file again while its OG File is indexed.
-            og_rows = _indexed_og_rows(unreleased_entries, tagged_keys, existing)
+            # Don't download a tagged file again while an untagged one is indexed.
+            untagged_rows = _indexed_untagged_rows(unreleased_entries, tagged_keys, existing)
             replaced = {
                 e.source_key
                 for e in unreleased_entries
-                if e.sheet_row in og_rows and e.source_key in tagged_keys
+                if e.sheet_row in untagged_rows and e.source_key in tagged_keys
             }
             if replaced:
                 parsed.entries = [e for e in parsed.entries if e.source_key not in replaced]
                 kept_by_row: dict[int, list[TrackEntry]] = {}
                 for e in unreleased_entries:
-                    if e.sheet_row in og_rows and e.source_key not in replaced:
+                    if e.sheet_row in untagged_rows and e.source_key not in replaced:
                         kept_by_row.setdefault(e.sheet_row, []).append(e)
                 for kept in kept_by_row.values():
                     for idx, e in enumerate(kept, start=1):
@@ -943,10 +946,10 @@ async def sync_sheet(
         if norm_tab in {"released", "all"}:
             synced_tabs.append("Released")
 
-        # A tagged file goes as soon as the song's OG File is indexed. Unlike a clip that is
+        # A tagged file goes as soon as the song's OG File or Full file is indexed. Unlike a clip that is
         # just missing, there is proof it was replaced, so this doesn't wait for a second sync.
         if is_complete and tagged_keys:
-            og_rows = _indexed_og_rows(
+            untagged_rows = _indexed_untagged_rows(
                 unreleased_entries, tagged_keys, db.get_existing_statuses()
             )
             with db._lock:
@@ -961,7 +964,7 @@ async def sync_sheet(
                     or r["source_key"] in export_released_keys
                     or (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}
                     or not _tagged_file_is_replaced(
-                        r["source_key"], r["name"], r["era"] or "", unreleased_entries, og_rows
+                        r["source_key"], r["name"], r["era"] or "", unreleased_entries, untagged_rows
                     )
                 ):
                     continue

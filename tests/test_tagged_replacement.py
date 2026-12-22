@@ -1,4 +1,4 @@
-"""A tagged file is removed once the song's OG File is indexed, and never before."""
+"""A tagged file is removed once the song's OG File or Full file is indexed, and never before."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ OLD, OG, OTHER = 500, 501, 502
 TAGGED = unreleased("HO TEL [V1]", link(OLD), avail="Tagged")
 SWAPPED = unreleased("HO TEL [V1]", link(OG), avail="OG File")
 BOTH = unreleased("HO TEL [V1]", f"{link(OLD)}\n{link(OG)}", avail="OG File")
+SWAPPED_FULL = [*SWAPPED[:9], "Full", *SWAPPED[10:]]
+BOTH_FULL = [*BOTH[:9], "Full", *BOTH[10:]]
 
 
 def _key(n):
@@ -33,8 +35,12 @@ def db(tmp_path):
     return path
 
 
-@pytest.mark.parametrize("row", [SWAPPED, BOTH], ids=["link swapped", "link added"])
-def test_og_file_replaces_tagged_in_one_sync(db, row):
+@pytest.mark.parametrize(
+    "row",
+    [SWAPPED, BOTH, SWAPPED_FULL, BOTH_FULL],
+    ids=["link swapped", "link added", "full, link swapped", "full, link added"],
+)
+def test_untagged_file_replaces_tagged_in_one_sync(db, row):
     summary, downloads = run_sync(db, [unreleased("Above", link(900)), *SONGS, row], [])
     assert _key(OG) in downloads
     assert _keys(db) == {_key(OG), _key(900)}
@@ -70,10 +76,16 @@ def test_tagged_stays_until_the_og_file_downloads(db, row):
     [
         [TAGGED],
         [unreleased("HO TEL [V1]", link(OLD), avail="OG File")],  # same file, new label
+        [unreleased("HO TEL [V1]", link(OLD), avail="Full")],
+        [unreleased("HO TEL [V1]", f"{link(OLD)}\n{link(OG)}", avail="Snippet")],
+        [unreleased("HO TEL [V1]", f"{link(OLD)}\n{link(OG)}", avail="Partial")],
         [TAGGED, unreleased("HO TEL [V2]", link(OG), avail="OG File")],  # another version
         [unreleased("HO TEL [V1]", f"{link(OLD)}\n{link(OG)}", avail="Tagged")],
     ],
-    ids=["unchanged", "relabelled", "other version", "second tagged link"],
+    ids=[
+        "unchanged", "relabelled", "relabelled full", "snippet added", "partial added",
+        "other version", "second tagged link",
+    ],
 )
 def test_tagged_is_kept_without_a_replacement(db, rows):
     for _ in range(3):
