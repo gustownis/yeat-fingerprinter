@@ -53,8 +53,11 @@ def _csv(header, rows):
     return buf.getvalue()
 
 
-def run_sync(db_path, unreleased_rows, released_rows, **kwargs):
-    """Run sync_sheet; returns (summary, list of downloaded source keys)."""
+def run_sync(db_path, unreleased_rows, released_rows, *, dead_keys=(), **kwargs):
+    """Run sync_sheet; returns (summary, list of downloaded source keys).
+
+    Downloading any of dead_keys fails.
+    """
     downloads: list[str] = []
 
     async def fake_fetch(_sheet_id, gid, **_kw):
@@ -64,6 +67,8 @@ def run_sync(db_path, unreleased_rows, released_rows, **kwargs):
 
     async def fake_process(entry, *_args):
         downloads.append(entry.source_key)
+        if entry.source_key in dead_keys:
+            return entry, None, 0.0, None, "HTTP 404"
         src = "ytdlp" if entry.source_key.startswith("ytdlp") else "pillows_get"
         base = zlib.crc32(entry.source_key.encode()) % 100000
         return entry, src, 150.0, [(base + i, i) for i in range(5)], None

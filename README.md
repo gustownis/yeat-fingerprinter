@@ -110,6 +110,7 @@ python -m yeat_fp export-db yeat_snapshot.zip --lzma
 - You can attach your own audio file (WAV, FLAC, MP3 and so on) to any tracker entry, including rows with no link.
 - Syncing reads the `Unreleased` (`gid=1241081326`) and `Released` (`gid=1617341558`) tabs and leaves out tracks without Yeat on them. `OG File` and master exports from Unreleased are moved onto the matching `Released` rows, and replaced links are updated.
 - A snippet is only removed after two full syncs in a row fail to find it.
+- When a `Tagged` song gets its `OG File`, the tagged version is removed as soon as the OG file is indexed. If the OG file can't be downloaded, the tagged one stays.
 
 ### How matching works
 

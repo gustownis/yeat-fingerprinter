@@ -248,6 +248,48 @@ def _collect_best_exports(
     return best_by_row, unmatched
 
 
+def _update_tagged_keys(tagged_keys: set[str], entries: list[TrackEntry]) -> set[str]:
+    """Add files listed as Tagged now, and drop any the tracker relabelled without a new link."""
+    keys = tagged_keys | {e.source_key for e in entries if e.available_length == "Tagged"}
+    rows_with_new_link = {e.sheet_row for e in entries if e.source_key not in keys}
+    return keys - {
+        e.source_key
+        for e in entries
+        if e.available_length != "Tagged" and e.sheet_row not in rows_with_new_link
+    }
+
+
+def _indexed_og_rows(
+    entries: list[TrackEntry], tagged_keys: set[str], statuses: dict[str, str]
+) -> set[int]:
+    """Return sheet rows whose OG File is indexed, not counting a tagged file on the same row."""
+    return {
+        e.sheet_row
+        for e in entries
+        if e.available_length == "OG File"
+        and e.source_key not in tagged_keys
+        and statuses.get(e.source_key) == "indexed"
+    }
+
+
+def _tagged_file_is_replaced(
+    source_key: str, name: str, era: str, entries: list[TrackEntry], og_rows: set[int]
+) -> bool:
+    """Return True if the song this tagged file belongs to now has its OG File indexed."""
+    rows = {e.sheet_row for e in entries if e.source_key == source_key}
+    if not rows:
+        # Its link was swapped out. Untitled "???" songs can't be told apart by name.
+        if not _norm_clean_title(name):
+            return False
+        song = (_clean_plain_text(name), _clean_plain_text(era))
+        rows = {
+            e.sheet_row
+            for e in entries
+            if (_clean_plain_text(e.name), _clean_plain_text(e.era)) == song
+        }
+    return len(rows) == 1 and rows <= og_rows
+
+
 async def sync_sheet(
     *,
     db_path: Path | str | None = None,
@@ -632,6 +674,30 @@ async def sync_sheet(
                         db._write_gen += 1
 
         existing = db.get_existing_statuses()
+
+        # Remember tagged files, since a row that gets its OG File is relabelled as a whole.
+        unreleased_entries = [e for e in parsed.entries if e.sheet_tab == "Unreleased"]
+        tagged_keys: set[str] = set()
+        if norm_tab in {"unreleased", "all"}:
+            tagged_keys = _update_tagged_keys(db.get_tagged_keys(), unreleased_entries)
+            db.set_tagged_keys(tagged_keys)
+            # Don't download a tagged file again while its OG File is indexed.
+            og_rows = _indexed_og_rows(unreleased_entries, tagged_keys, existing)
+            replaced = {
+                e.source_key
+                for e in unreleased_entries
+                if e.sheet_row in og_rows and e.source_key in tagged_keys
+            }
+            if replaced:
+                parsed.entries = [e for e in parsed.entries if e.source_key not in replaced]
+                kept_by_row: dict[int, list[TrackEntry]] = {}
+                for e in unreleased_entries:
+                    if e.sheet_row in og_rows and e.source_key not in replaced:
+                        kept_by_row.setdefault(e.sheet_row, []).append(e)
+                for kept in kept_by_row.values():
+                    for idx, e in enumerate(kept, start=1):
+                        e.link_index, e.link_count = idx, len(kept)
+
         indexed_released_sources = (
             db.get_indexed_released_sources()
             if norm_tab in {"released", "all"}
@@ -871,6 +937,42 @@ async def sync_sheet(
             synced_tabs.append("Unreleased")
         if norm_tab in {"released", "all"}:
             synced_tabs.append("Released")
+
+        # A tagged file goes as soon as the song's OG File is indexed. Unlike a clip that is
+        # just missing, there is proof it was replaced, so this doesn't wait for a second sync.
+        if is_complete and tagged_keys:
+            og_rows = _indexed_og_rows(
+                unreleased_entries, tagged_keys, db.get_existing_statuses()
+            )
+            with db._lock:
+                tagged_rows = db.conn.execute(
+                    "SELECT id, source_key, name, era, download_source FROM tracks "
+                    "WHERE status = 'indexed' AND sheet_tab = 'Unreleased'"
+                ).fetchall()
+            replaced_ids: set[int] = set()
+            for r in tagged_rows:
+                if (
+                    r["source_key"] not in tagged_keys
+                    or r["source_key"] in export_released_keys
+                    or (r["download_source"] or "") in {"local_rip", "ytdlp_yt_fallback"}
+                    or not _tagged_file_is_replaced(
+                        r["source_key"], r["name"], r["era"] or "", unreleased_entries, og_rows
+                    )
+                ):
+                    continue
+                replaced_ids.add(int(r["id"]))
+                pruned_stale_tracks.append(
+                    {
+                        "source_key": r["source_key"],
+                        "name": r["name"],
+                        "era": r["era"] or "",
+                        "sheet_tab": "Unreleased",
+                        "available_length": "Tagged",
+                    }
+                )
+            if replaced_ids:
+                db.delete_tracks_bulk(replaced_ids)
+                pruned_stale += len(replaced_ids)
 
         with db._lock:
             indexed_released_groups = {
