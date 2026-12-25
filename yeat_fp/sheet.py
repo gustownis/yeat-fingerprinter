@@ -1200,6 +1200,7 @@ _ALL_UNRELEASED_AVAIL_VALUES = frozenset(
         "Confirmed",
         "Rumored",
         "Beat Only",
+        "Conflicting Sources",
     }
 )
 

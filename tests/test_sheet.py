@@ -1686,6 +1686,39 @@ class TestSheetFilter(unittest.TestCase):
         self.assertEqual([e.source_key for e in res.released_exports], ["imgur:gVkEGaC"])
         self.assertEqual([e.source_key for e in res.entries], ["imgur:other99"])
 
+    def test_conflicting_sources_row_is_indexed_and_searchable(self) -> None:
+        from yeat_fp.sheet import parse_all_unreleased_yeat_rows
+
+        pid1 = "a" * 32
+        pid2 = "b" * 32
+        csv_text = _make_csv(
+            [
+                [
+                    "ADL [V3]",
+                    "Lil Yachty & Yeat - 4 and a 5\n(ride or die, Hole In His Eye)",
+                    "It is unconfirmed which file is the real one.",
+                    "",
+                    "",
+                    "Oct 30, 2025",
+                    "Dec 22, 2026",
+                    "N/A",
+                    "Throwaway",
+                    "Conflicting Sources",
+                    "CD Quality",
+                    f"https://pillows.su/f/{pid1}\nhttps://pillows.su/f/{pid2}",
+                ],
+            ]
+        )
+        entries = parse_unreleased_csv(csv_text).entries
+        self.assertEqual(
+            [e.source_key for e in entries], [f"pillows:{pid1}", f"pillows:{pid2}"]
+        )
+        self.assertEqual(len({e.group_key for e in entries}), 1)
+
+        rows = parse_all_unreleased_yeat_rows(csv_text)
+        self.assertEqual([r.name for r in rows], ["Lil Yachty & Yeat - 4 and a 5"])
+        self.assertEqual(rows[0].available_length, "Conflicting Sources")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ DEFAULT_SHEET_ID = "1FUzAZyTCgFTVxQ--qbCAS2bUk4dsAw6ASxwjURPHbyI"
 DEFAULT_SHEET_GID = "1241081326"
 RELEASED_SHEET_GID = "1617341558"
 ALLOWED_AVAILABLE_LENGTH = frozenset(
-    {"Full", "OG File", "Edited", "Partial", "Snippet", "Tagged"}
+    {"Full", "OG File", "Edited", "Partial", "Snippet", "Tagged", "Conflicting Sources"}
 )
 
 DEFAULT_DB_PATH = Path("data/fingerprints.db")

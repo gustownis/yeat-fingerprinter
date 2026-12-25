@@ -209,7 +209,7 @@ def sync(
     categories: Optional[str] = typer.Option(
         None,
         "--categories",
-        help="Comma-separated Available Length filter for Unreleased (default: Full,OG File,Edited,Partial,Snippet,Tagged).",
+        help="Comma-separated Available Length filter for Unreleased (default: Full,OG File,Edited,Partial,Snippet,Tagged,Conflicting Sources).",
     ),
     include_ytdlp: bool = typer.Option(
         True,

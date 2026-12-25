@@ -43,7 +43,7 @@ DEFAULT_SHEET_ID = "your_google_sheet_id"
 DEFAULT_SHEET_GID = "your_unreleased_tab_gid"
 RELEASED_SHEET_GID = "your_released_tab_gid"
 ALLOWED_AVAILABLE_LENGTH = frozenset(
-    {"Full", "OG File", "Edited", "Partial", "Snippet", "Tagged"}
+    {"Full", "OG File", "Edited", "Partial", "Snippet", "Tagged", "Conflicting Sources"}
 )
 ```
 
