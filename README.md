@@ -112,6 +112,7 @@ python -m yeat_fp export-db yeat_snapshot.zip --lzma
 - **Refresh tracker** also adds new clips, such as extra snippets for a song you already have. Otherwise the app checks every 15 minutes while it's open.
 - Unless the full song replaced it, a snippet is only removed after two full syncs in a row fail to find it. Syncs started by **Refresh tracker** don't count.
 - When a `Tagged` song gets an `OG File` or `Full` file, the tagged version is removed as soon as the new file is indexed. Snippets and partials the tracker drops for it go at the same time. If the new file can't be downloaded, the old ones stay.
+- A local rip of a `Released` song is replaced once its `Lossless` final master leaks and has been indexed. Earlier masters never replace a rip, and neither does a file whose length is more than 15 seconds off.
 
 ### How matching works
 

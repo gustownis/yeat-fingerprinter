@@ -817,6 +817,16 @@ class FingerprintDB:
                 out.setdefault(srow, set()).add(skey)
         return out
 
+    def get_local_rips(self, group_key: str, sheet_row: int) -> list[sqlite3.Row]:
+        """Return the local rips indexed for one Released song."""
+        with self._lock:
+            return self.conn.execute(
+                "SELECT id, source_key, name, era, duration_sec FROM tracks "
+                "WHERE status = 'indexed' AND sheet_tab = 'Released' AND download_source = 'local_rip' "
+                "AND (group_key = ? OR (sheet_row > 0 AND sheet_row = ?))",
+                (group_key, sheet_row),
+            ).fetchall()
+
     def list_indexed_row_keys(self) -> set[tuple[str, int]]:
         """Return (sheet_tab, sheet_row) tuples for all indexed rows."""
         with self._lock:

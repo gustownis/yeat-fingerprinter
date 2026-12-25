@@ -49,6 +49,7 @@ from .sheet import (
     TrackEntry,
     _clean_plain_text,
     _extract_version_num,
+    _lead_description_sentence,
     extract_imgur_code,
     extract_pillows_id,
     fetch_all_released_yeat_rows,
@@ -68,6 +69,12 @@ _PRUNE_SAFETY_FLOOR = 0.9
 # "Available Length" labels of a whole song, which replaces its Tagged file and its clips.
 _WHOLE_SONG_LABELS = frozenset({"OG File", "Full"})
 _CLIP_LABELS = frozenset({"Snippet", "Partial"})
+
+# "Second and final master for track 8 on ...", but not "First master for ...".
+_FINAL_MASTER_RE = re.compile(r"\bfinal master\b", re.IGNORECASE)
+
+# A master whose length differs more than this from the local rip isn't the same recording.
+_RIP_LENGTH_TOLERANCE_SEC = 15.0
 
 
 @dataclass(slots=True)
@@ -159,8 +166,27 @@ def _extract_og_filename(notes: str) -> str:
     return ""
 
 
-def _export_quality_rank(exp: TrackEntry, rel: TrackEntry) -> tuple[int, int, int, int, float]:
+def _is_final_master(exp: TrackEntry) -> bool:
+    """Return True for the master that was released, not an earlier one it replaced."""
+    return (exp.track_type or "").strip().lower() == "master" and bool(
+        _FINAL_MASTER_RE.search(_lead_description_sentence(exp.notes))
+    )
+
+
+def _is_lossless_final_master(exp: TrackEntry) -> bool:
+    """Return True if this export may replace a local rip of its Released song."""
+    return (
+        _is_final_master(exp)
+        and exp.available_length in _WHOLE_SONG_LABELS
+        and (exp.quality or "").strip().lower() == "lossless"
+    )
+
+
+def _export_quality_rank(
+    exp: TrackEntry, rel: TrackEntry
+) -> tuple[int, int, int, int, int, float]:
     """Rank competing Unreleased OG/Master exports targeting the same Released row."""
+    is_final = 1 if _is_final_master(exp) else 0
     is_master = 2 if (exp.track_type or "").strip().lower() == "master" else 1
     is_full = 1 if (exp.available_length or "").strip().lower() in {"og file", "full"} else 0
     is_lossless = 1 if (exp.quality or "").strip().lower() == "lossless" else 0
@@ -170,7 +196,7 @@ def _export_quality_rank(exp: TrackEntry, rel: TrackEntry) -> tuple[int, int, in
     exp_dur = parse_track_length_sec(exp.track_length or "")
     rel_dur = parse_track_length_sec(rel.track_length or "")
     dur_closeness = -abs(exp_dur - rel_dur) if (exp_dur and rel_dur) else 0.0
-    return (is_full, is_master, is_lossless, og_match, dur_closeness)
+    return (is_full, is_master, is_final, is_lossless, og_match, dur_closeness)
 
 
 def _promote_export_entry(exp: TrackEntry, rel: TrackEntry, rel_gid: str) -> TrackEntry:
@@ -207,7 +233,7 @@ def _collect_best_exports_detailed(
     rel_gid: str,
     matched_group_keys: dict[str, str] | None = None,
 ) -> tuple[dict[int, TrackEntry], list[TrackEntry], set[int]]:
-    best_by_row: dict[int, tuple[tuple[int, int, int, int, float], TrackEntry]] = {}
+    best_by_row: dict[int, tuple[tuple[int, int, int, int, int, float], TrackEntry]] = {}
     master_rows: set[int] = set()
     unmatched: list[TrackEntry] = []
     prepared = PreparedReleasedIndex(all_rel_rows)
@@ -347,6 +373,7 @@ async def sync_sheet(
     best_export_by_row: dict[int, TrackEntry] = {}
     best_master_rows: set[int] = set()
     export_released_keys: dict[str, str] = {}
+    rip_replacement_keys: set[str] = set()
     rel_gid = RELEASED_SHEET_GID if norm_tab == "all" or gid is None else resolved_gid
 
     if norm_tab == "all":
@@ -406,6 +433,9 @@ async def sync_sheet(
         best_export_by_row, unmatched_exports, best_master_rows = _collect_best_exports_detailed(
             unrel_parsed.released_exports, all_rel_rows, rel_gid, export_released_keys
         )
+        rip_replacement_keys = {
+            e.source_key for e in unrel_parsed.released_exports if _is_lossless_final_master(e)
+        }
         # Keep unmatched exports in Unreleased so they are never lost or falsely pruned.
         if norm_tab in {"unreleased", "all"} and unmatched_exports:
             unrel_parsed.entries.extend(unmatched_exports)
@@ -776,6 +806,9 @@ async def sync_sheet(
                     and entry.sheet_row in preferred_mirror_rows
                     and entry.source_key not in cur_keys
                 )
+                replaces_local_rip = (
+                    cur_src == "local_rip" and entry.source_key in rip_replacement_keys
+                )
                 can_upgrade_to_direct = (
                     entry.source_key.startswith(("pillows:", "imgur:"))
                     and (
@@ -783,6 +816,7 @@ async def sync_sheet(
                         or replaced_direct_link
                         or superseded_by_master
                         or upgraded_preferred_mirror
+                        or replaces_local_rip
                     )
                 )
                 if not can_upgrade_to_direct:
@@ -860,6 +894,19 @@ async def sync_sheet(
                                 was_cancelled = True
                                 break
                             entry, src_used, dur_sec, landmarks, err = await fut
+                            rips = []
+                            if (
+                                err is None
+                                and entry.sheet_tab == "Released"
+                                and entry.source_key in rip_replacement_keys
+                            ):
+                                rips = db.get_local_rips(entry.group_key, entry.sheet_row)
+                                rip_dur = max((r["duration_sec"] or 0.0 for r in rips), default=0.0)
+                                if rip_dur and abs(dur_sec - rip_dur) > _RIP_LENGTH_TOLERANCE_SEC:
+                                    err = (
+                                        f"Kept the local rip: the master is {dur_sec:.0f}s long "
+                                        f"and the rip {rip_dur:.0f}s"
+                                    )
                             if (
                                 err is None
                                 and src_used is not None
@@ -870,6 +917,20 @@ async def sync_sheet(
                                 )
                                 newly_indexed += 1
                                 total_landmarks_added += added
+                                if rips:
+                                    # Before the dedupe below, which would keep the rip instead.
+                                    db.delete_tracks_bulk({int(r["id"]) for r in rips})
+                                    pruned_stale += len(rips)
+                                    pruned_stale_tracks.extend(
+                                        {
+                                            "source_key": r["source_key"],
+                                            "name": r["name"],
+                                            "era": r["era"] or "",
+                                            "sheet_tab": "Released",
+                                            "available_length": "Released",
+                                        }
+                                        for r in rips
+                                    )
                                 newly_indexed_tracks.append(
                                     {
                                         "source_key": entry.source_key,
